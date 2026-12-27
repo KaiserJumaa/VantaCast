@@ -87,12 +87,12 @@ impl RustCastApp {
             activities: vec![
                 ActivityEvent {
                     user: "System".to_owned(),
-                    action: "WGC engine ready".to_owned(),
+                    action: "WGC capture ready".to_owned(),
                     age: "now".to_owned(),
                 },
                 ActivityEvent {
                     user: "Phase 5".to_owned(),
-                    action: "Connect Twitch/YouTube events".to_owned(),
+                    action: "Twitch/YT feed".to_owned(),
                     age: "--".to_owned(),
                 },
             ],
@@ -298,39 +298,42 @@ impl RustCastApp {
                             .corner_radius(CornerRadius::same(5))
                             .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:5.1} FPS", self.metrics.fps()))
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:5.1} FPS", self.metrics.fps()))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(if self.is_capturing() {
+                                                    theme::OK
+                                                } else {
+                                                    theme::MUTED
+                                                }),
+                                        );
+                                        ui.label(RichText::new("|").color(theme::LINE));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:4.1} ms",
+                                                self.metrics.avg_latency_ms()
+                                            ))
                                             .monospace()
                                             .size(12.0)
-                                            .color(if self.is_capturing() {
-                                                theme::OK
-                                            } else {
-                                                theme::MUTED
-                                            }),
-                                    );
-                                    ui.label(RichText::new("|").color(theme::LINE));
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:4.1} ms",
-                                            self.metrics.avg_latency_ms()
-                                        ))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(theme::INK),
-                                    );
-                                    ui.label(RichText::new("|").color(theme::LINE));
-                                    ui.label(
-                                        RichText::new(format!("DROP {}", dropped))
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(if dropped == 0 {
-                                                theme::MUTED
-                                            } else {
-                                                theme::WARN
-                                            }),
-                                    );
-                                });
+                                            .color(theme::INK),
+                                        );
+                                        ui.label(RichText::new("|").color(theme::LINE));
+                                        ui.label(
+                                            RichText::new(format!("DROP {}", dropped))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(if dropped == 0 {
+                                                    theme::MUTED
+                                                } else {
+                                                    theme::WARN
+                                                }),
+                                        );
+                                    },
+                                );
                             });
                     });
                 });
@@ -459,8 +462,8 @@ impl RustCastApp {
                 });
                 ui.separator();
 
-                let input_height = 34.0;
-                let scroll_height = (ui.available_height() - input_height - 8.0).max(80.0);
+                let input_height = 36.0;
+                let scroll_height = (ui.available_height() - input_height - 20.0).max(120.0);
 
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -468,7 +471,9 @@ impl RustCastApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(ui.available_width(), scroll_height));
                         egui::ScrollArea::vertical()
+                            .min_scrolled_height(scroll_height)
                             .max_height(scroll_height)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
@@ -526,172 +531,193 @@ impl RustCastApp {
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height();
                 let gap = 8.0;
-                let col_w = ((avail_w - gap * 3.0) / 4.0).max(120.0);
+                let [w_scenes, w_sources, w_audio, w_controls] =
+                    layout::compute_dock_widths(avail_w, gap);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
 
                     // Dock 1: Scenes (OBS style)
-                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
-                        theme::dock_frame().show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
-                            ui.label(
-                                RichText::new("SCENES")
-                                    .strong()
-                                    .size(11.5)
-                                    .color(theme::MUTED),
-                            );
-                            ui.separator();
-                            for (idx, name) in self.scenes.iter().enumerate() {
-                                let selected = idx == self.active_scene;
-                                let btn = egui::Button::new(
-                                    RichText::new(name)
-                                        .size(12.5)
-                                        .color(if selected { theme::ACCENT } else { theme::INK }),
-                                )
-                                .fill(if selected {
-                                    theme::ACCENT_SOFT
-                                } else {
-                                    theme::ELEVATED
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if selected { theme::ACCENT } else { theme::LINE },
-                                ))
-                                .min_size(egui::vec2(ui.available_width(), 24.0));
-                                if ui.add(btn).clicked() {
-                                    self.active_scene = idx;
-                                }
-                            }
-                        });
-                    });
-
-                    // Dock 2: Sources (OBS style)
-                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
-                        theme::dock_frame().show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
-                            ui.label(
-                                RichText::new("SOURCES")
-                                    .strong()
-                                    .size(11.5)
-                                    .color(theme::MUTED),
-                            );
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                icons::monitor(ui, 13.0, theme::ACCENT);
-                                ui.checkbox(&mut self.source_display_enabled, "Display Capture (WGC)");
-                            });
-                            ui.checkbox(&mut self.source_cam_enabled, "Camera (Phase 2)");
-                            ui.checkbox(&mut self.source_overlay_enabled, "Alert Overlay");
-                        });
-                    });
-
-                    // Dock 3: Audio Mixer (OBS style)
-                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
-                        theme::dock_frame().show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
-                            ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w_scenes, avail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            theme::dock_frame().show(ui, |ui| {
+                                ui.set_min_size(egui::vec2((w_scenes - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
+                                ui.set_max_width((w_scenes - 22.0).max(60.0));
                                 ui.label(
-                                    RichText::new("AUDIO MIXER")
+                                    RichText::new("SCENES")
                                         .strong()
                                         .size(11.5)
                                         .color(theme::MUTED),
                                 );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new("Phase 3")
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                    );
-                                });
+                                ui.separator();
+                                for (idx, name) in self.scenes.iter().enumerate() {
+                                    let selected = idx == self.active_scene;
+                                    let btn = egui::Button::new(
+                                        RichText::new(name)
+                                            .size(12.5)
+                                            .color(if selected { theme::ACCENT } else { theme::INK }),
+                                    )
+                                    .fill(if selected {
+                                        theme::ACCENT_SOFT
+                                    } else {
+                                        theme::ELEVATED
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected { theme::ACCENT } else { theme::LINE },
+                                    ))
+                                    .min_size(egui::vec2(ui.available_width(), 24.0));
+                                    if ui.add(btn).clicked() {
+                                        self.active_scene = idx;
+                                    }
+                                }
                             });
-                            ui.separator();
+                        },
+                    );
 
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Desktop Audio").size(12.0));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Dock 2: Sources (OBS style)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w_sources, avail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            theme::dock_frame().show(ui, |ui| {
+                                ui.set_min_size(egui::vec2((w_sources - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
+                                ui.set_max_width((w_sources - 22.0).max(60.0));
+                                ui.label(
+                                    RichText::new("SOURCES")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    icons::monitor(ui, 13.0, theme::ACCENT);
+                                    ui.checkbox(&mut self.source_display_enabled, "Display Capture (WGC)");
+                                });
+                                ui.checkbox(&mut self.source_cam_enabled, "Camera (Phase 2)");
+                                ui.checkbox(&mut self.source_overlay_enabled, "Alert Overlay");
+                            });
+                        },
+                    );
+
+                    // Dock 3: Audio Mixer (OBS style)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w_audio, avail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            theme::dock_frame().show(ui, |ui| {
+                                ui.set_min_size(egui::vec2((w_audio - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
+                                ui.set_max_width((w_audio - 22.0).max(60.0));
+                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("{:3.0}%", self.desktop_volume * 100.0))
-                                            .monospace()
+                                        RichText::new("AUDIO MIXER")
+                                            .strong()
                                             .size(11.5)
                                             .color(theme::MUTED),
                                     );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new("Phase 3")
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    });
                                 });
-                            });
-                            ui.add(
-                                egui::Slider::new(&mut self.desktop_volume, 0.0..=1.0)
-                                    .show_value(false),
-                            );
+                                ui.separator();
 
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Microphone").size(12.0));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:3.0}%", self.mic_volume * 100.0))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(theme::MUTED),
-                                    );
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Desktop Audio").size(12.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:3.0}%", self.desktop_volume * 100.0))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    });
                                 });
+                                ui.add(
+                                    egui::Slider::new(&mut self.desktop_volume, 0.0..=1.0)
+                                        .show_value(false),
+                                );
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Microphone").size(12.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:3.0}%", self.mic_volume * 100.0))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    });
+                                });
+                                ui.add(
+                                    egui::Slider::new(&mut self.mic_volume, 0.0..=1.0)
+                                        .show_value(false),
+                                );
                             });
-                            ui.add(
-                                egui::Slider::new(&mut self.mic_volume, 0.0..=1.0)
-                                    .show_value(false),
-                            );
-                        });
-                    });
+                        },
+                    );
 
                     // Dock 4: Controls (OBS style)
-                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
-                        theme::dock_frame().show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
-                            ui.label(
-                                RichText::new("CONTROLS")
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w_controls, avail_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            theme::dock_frame().show(ui, |ui| {
+                                ui.set_min_size(egui::vec2((w_controls - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
+                                ui.set_max_width((w_controls - 22.0).max(60.0));
+                                ui.label(
+                                    RichText::new("CONTROLS")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.separator();
+
+                                let capturing = self.is_capturing();
+                                let cap_btn = egui::Button::new(
+                                    RichText::new(if capturing {
+                                        "Stop Capture"
+                                    } else {
+                                        "Start Capture"
+                                    })
                                     .strong()
-                                    .size(11.5)
-                                    .color(theme::MUTED),
-                            );
-                            ui.separator();
+                                    .color(if capturing {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(5, 7, 10)
+                                    }),
+                                )
+                                .fill(if capturing { theme::LIVE } else { theme::ACCENT })
+                                .min_size(egui::vec2(ui.available_width(), 28.0));
 
-                            let capturing = self.is_capturing();
-                            let cap_btn = egui::Button::new(
-                                RichText::new(if capturing {
-                                    "Stop Capture"
-                                } else {
-                                    "Start Capture"
-                                })
-                                .strong()
-                                .color(if capturing {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(5, 7, 10)
-                                }),
-                            )
-                            .fill(if capturing { theme::LIVE } else { theme::ACCENT })
-                            .min_size(egui::vec2(ui.available_width(), 28.0));
-
-                            if ui.add(cap_btn).clicked() {
-                                if capturing {
-                                    self.stop_capture();
-                                } else {
-                                    self.start_capture();
+                                if ui.add(cap_btn).clicked() {
+                                    if capturing {
+                                        self.stop_capture();
+                                    } else {
+                                        self.start_capture();
+                                    }
                                 }
-                            }
 
-                            ui.add_enabled(
-                                false,
-                                egui::Button::new("Start Recording (Phase 4)")
-                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
-                            );
-                            ui.add_enabled(
-                                false,
-                                egui::Button::new("Start Stream RTMP (Phase 5)")
-                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
-                            );
-                        });
-                    });
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("Record (Phase 4)")
+                                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                                );
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("Stream RTMP (Phase 5)")
+                                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                                );
+                            });
+                        },
+                    );
                 });
             });
     }

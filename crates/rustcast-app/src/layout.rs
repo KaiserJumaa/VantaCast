@@ -1,4 +1,4 @@
-//! Pure layout math helpers for the RustCast preview viewport.
+//! Pure layout math helpers for the RustCast preview viewport and OBS docks.
 
 /// Computes the largest `[width, height]` rectangle that fits inside `available`
 /// while preserving `frame`'s exact aspect ratio. Returns `[0.0, 0.0]` for invalid inputs.
@@ -21,6 +21,17 @@ pub fn fit_rect_preserving_aspect(available: [f32; 2], frame: [u32; 2]) -> [f32;
         let h = w / frame_aspect;
         [w, h]
     }
+}
+
+/// Computes exact widths for the 4 OBS bottom docks (Scenes, Sources, Audio Mixer, Controls)
+/// so their sum plus 3 gaps fits exactly inside `available_width` without overflowing.
+pub fn compute_dock_widths(available_width: f32, gap: f32) -> [f32; 4] {
+    let usable = (available_width - gap * 3.0).max(0.0);
+    let w0 = usable * 0.22;
+    let w1 = usable * 0.26;
+    let w2 = usable * 0.30;
+    let w3 = (usable - w0 - w1 - w2).max(0.0);
+    [w0, w1, w2, w3]
 }
 
 #[cfg(test)]
@@ -47,5 +58,15 @@ mod tests {
         assert_eq!(fit_rect_preserving_aspect([0.0, 500.0], [1920, 1080]), [0.0, 0.0]);
         assert_eq!(fit_rect_preserving_aspect([800.0, -10.0], [1920, 1080]), [0.0, 0.0]);
         assert_eq!(fit_rect_preserving_aspect([800.0, 600.0], [0, 1080]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn dock_widths_plus_gaps_never_exceed_available_width() {
+        let avail = 1040.0;
+        let gap = 8.0;
+        let widths = compute_dock_widths(avail, gap);
+        let total: f32 = widths.iter().sum::<f32>() + gap * 3.0;
+        assert!((total - avail).abs() < 0.01, "total {} vs avail {}", total, avail);
+        assert!(widths.iter().all(|&w| w > 100.0));
     }
 }
