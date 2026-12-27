@@ -193,4 +193,5 @@ D:\Projects\rustcast\
 - [ ] **Step 6.1:** Global hotkeys (switch scenes, mute mic, toggle stream/record, save replay clip).
 - [ ] **Step 6.2:** Lightweight native alert/overlay engine (WebSocket listener for Twitch EventSub / StreamElements alerts rendered directly by `wgpu`—no Chromium process).
 - [ ] **Step 6.3:** Profiles, settings persistence, and one-click export/backup of scenes.
-- [ ] **Step 6.4:** Release packaging (`cargo build --release` with LTO) and performance benchmark vs OBS Studio (RAM, CPU %, GPU %, capture-to-stream latency).
+- [ ] **Step 6.4:** Original branding & naming pass — brainstorm unique, unused app names (verified via web/GitHub/crate search), let user pick the final name, and rebrand binary/UI/metadata.
+- [ ] **Step 6.5:** Release packaging (`cargo build --release` with LTO) and performance benchmark vs OBS Studio (RAM, CPU %, GPU %, in-game 1% low FPS, and input delay).
