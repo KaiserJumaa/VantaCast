@@ -2,16 +2,20 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement each phase task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build **RustCast**, an ultra-low-latency, potato-PC-friendly Windows capture, recording, and streaming app written 100% in Rust—engineered for **zero in-game input delay**, tiny RAM/CPU usage (< 50 MB RAM, < 2% CPU), and sub-second stream delay on everything from integrated GPUs to an RTX 3070 Ti.
+**Goal:** Build **RustCast**, a featherweight, potato-PC-friendly Windows capture, recording, and streaming app written 100% in Rust—engineered specifically for **zero in-game input delay**, **zero FPS drops**, and tiny RAM/CPU overhead (< 50 MB RAM, < 2% CPU) across low-end integrated GPUs up to an RTX 3070 Ti.
 
-**Architecture:** Modular pure-Rust Cargo workspace (no Electron, no Qt, no `libobs` bloat) separating shared types/timing (`rustcast-core`), Windows Graphics Capture (`rustcast-capture`), lightweight GPU scene compositing (`rustcast-compositor` via `wgpu`), low-latency WASAPI audio mixing (`rustcast-audio`), universal hardware encoding (`rustcast-encode`: NVIDIA NVENC, AMD AMF, Intel QuickSync via Media Foundation/native APIs), recording & WHIP/RTMP streaming (`rustcast-output`), and a featherweight native UI (`rustcast-app` via `eframe`/`egui` on `wgpu`). Frames flow through single-slot latest-frame handoffs so pipeline delay never builds up, and **Gaming Mode (Pause Preview)** drops UI GPU work to ~0% while you play.
+**Architecture:** Modular pure-Rust Cargo workspace (no Electron, no Qt, no `libobs` bloat, no garbage-collector pauses) separating shared types/timing (`rustcast-core`), Windows Graphics Capture (`rustcast-capture`), lightweight GPU scene compositing (`rustcast-compositor` via `wgpu`), low-latency WASAPI audio mixing (`rustcast-audio`), universal hardware encoding (`rustcast-encode`: NVIDIA NVENC, AMD AMF, Intel QuickSync), recording & Twitch/YouTube/Kick RTMP streaming (`rustcast-output`), and a featherweight native UI (`rustcast-app` via `eframe`/`egui` on `wgpu`). Frames flow through single-slot latest-frame handoffs with pre-allocated reusable buffers, and **Gaming Mode (Pause Preview)** drops UI GPU usage to ~0% while you play so the game's render & input pipeline is never disturbed.
 
-**Tech Stack:** Rust (stable MSVC, edition 2024), `eframe`/`egui` (`wgpu` backend), `wgpu`, `windows-capture` (Windows Graphics Capture API), `wasapi` + `ringbuf`, Hardware Encoding (NVENC / AMF / QuickSync), WHIP (WebRTC) + RTMP.
+**Tech Stack:** Rust (stable MSVC, edition 2024), `eframe`/`egui` (`wgpu` backend), `wgpu`, `windows-capture` (Windows Graphics Capture API), `wasapi` + `ringbuf`, Hardware Encoding (NVENC / AMF / QuickSync), RTMP / RTMPS (Twitch, YouTube, Kick).
 
 ## Global Constraints
 
 - **Target OS:** Windows 10/11 x64 (`x86_64-pc-windows-msvc`), tuned for both low-spec PCs (Intel iGPU / older GTX/RX cards) and high-end GPUs (RTX 3070 Ti).
-- **Performance Budgets:** Target **< 50 MB RAM**, **< 2% CPU**, and **0% wasted GPU work** when minimized or in **Gaming Mode (Preview Paused)** so in-game FPS and mouse/keyboard input delay are untouched.
+- **Zero Input Delay & Performance Budgets:**
+  - Target **< 50 MB RAM**, **< 2% CPU**, and **0% wasted GPU work** when minimized or in **Gaming Mode (Preview Paused)** so in-game FPS, frame pacing (1% lows), and mouse/keyboard input delay stay untouched.
+  - Zero-allocation hot loops on capture/audio/encode threads (reuse buffers, never trigger frame-pacing spikes).
+  - Never starve game threads: keep capture/network workers lightweight and bounded; drop stale frames rather than backing up memory or CPU.
+  - Stream mirror delay is not a priority—optimize encoding/streaming strictly for **minimum game impact** and crisp quality over standard **RTMP / RTMPS**.
 - **Storage Split:**
   - `C:` (Samsung NVMe SSD, ~12.4 GB free): Rust compiler toolchain (`rustc`/`cargo`) only—never bloat `C:` with large caches, SDKs, or build targets.
   - `D:` (1 TB HDD, ~98.8 GB free): Project repo (`D:\Projects\rustcast`), Cargo build `target/`, Cargo crate cache (`D:\DevTools\cargo-cache`), Visual Studio Build Tools (`D:\DevTools\VSBuildTools`), and recordings (`D:\Projects\rustcast\recordings`).
@@ -163,23 +167,22 @@ D:\Projects\rustcast\
 
 ## Phase 4: Hardware Encoding (NVENC / AMF / QuickSync) & Local Recording (MVP #4)
 
-**Goal:** Encode composited video on dedicated GPU silicon (**NVIDIA NVENC**, **AMD AMF**, or **Intel QuickSync** via Windows Media Foundation / native APIs) so even low-spec PCs get near-zero CPU hit and zero in-game input delay, and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
+**Goal:** Encode composited video on dedicated GPU silicon (**NVIDIA NVENC**, **AMD AMF**, or **Intel QuickSync**) with **zero game FPS/input-delay impact** even on low-spec PCs, and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
 
-- [ ] **Step 4.1:** Create `crates/rustcast-encode` supporting hardware H.264/HEVC encoding across **NVIDIA NVENC**, **AMD AMF**, and **Intel QuickSync** (auto-detecting the best GPU encoder on the user's machine) configured for Ultra-Low-Latency (zero B-frames, strict CBR/VBR, 1–2 s keyframe interval) plus **Opus** / **AAC** audio encoding.
-- [ ] **Step 4.2:** Feed the compositor's GPU texture directly into NVENC (D3D11/D3D12 interop) to avoid GPU→CPU→GPU roundtrips.
+- [ ] **Step 4.1:** Create `crates/rustcast-encode` supporting hardware H.264/HEVC encoding across **NVIDIA NVENC**, **AMD AMF**, and **Intel QuickSync** (auto-detecting the best GPU encoder on the user's machine) tuned specifically for **minimum GPU 3D-engine contention** (offloading 100% of encoding to the dedicated video chip, zero lookahead/psycho-visual GPU shader overhead) plus **AAC** audio encoding.
+- [ ] **Step 4.2:** Feed the compositor's GPU texture directly into the hardware encoder (D3D11/D3D12 interop) to avoid GPU→CPU→GPU roundtrips.
 - [ ] **Step 4.3:** Create `crates/rustcast-output` with a crash-safe fragmented `.mp4` / `.mkv` muxer writing to `D:\Projects\rustcast\recordings`.
 - [ ] **Step 4.4:** Add **Start/Stop Recording** controls and an **Instant Replay Buffer** (keeps the last 30–60 s of compressed packets in RAM and dumps to disk on hotkey).
 
 ---
 
-## Phase 5: Sub-Second Streaming (WHIP / WebRTC + RTMP) (MVP #5)
+## Phase 5: Lightweight RTMP / RTMPS Streaming (Twitch, YouTube, Kick) (MVP #5)
 
-**Goal:** Stream live with ~200–500 ms glass-to-glass delay over **WHIP (WebRTC)**, plus **RTMP/RTMPS** compatibility for Twitch, YouTube, and Kick.
+**Goal:** Stream reliably to Twitch, YouTube, and Kick over **RTMP / RTMPS** with rock-solid stability and minimal CPU/memory overhead (no WebRTC complexity needed).
 
-- [ ] **Step 5.1:** Add **WHIP (WebRTC-HTTP Ingestion Protocol)** output (`webrtc` / `str0m` in Rust) sending NVENC H.264 + Opus directly over RTP/UDP with no HLS segment delay.
-- [ ] **Step 5.2:** Test locally against a self-hosted **MediaMTX** or **LiveKit** server on `localhost` to measure true glass-to-glass millisecond latency.
-- [ ] **Step 5.3:** Add **RTMP / RTMPS** output (`rml_rtmp` or native FLV/RTMP muxer) for standard Twitch / YouTube / Kick stream keys.
-- [ ] **Step 5.4:** Add live telemetry bar in `rustcast-app`: upload bitrate (kbps), encoder time (ms), dropped frames, and connection health.
+- [ ] **Step 5.1:** Add native **RTMP / RTMPS** output (`rml_rtmp` + lightweight FLV muxer) supporting Twitch, YouTube, and Kick ingest URLs & stream keys.
+- [ ] **Step 5.2:** Add non-blocking network upload buffer + automatic reconnect so network hiccups never stall the capture or game pipeline.
+- [ ] **Step 5.3:** Add live telemetry bar in `rustcast-app`: upload bitrate (kbps), encoder time (ms), dropped frames, CPU %, and RAM MB.
 
 ---
 
