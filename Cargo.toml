@@ -26,6 +26,10 @@ ringbuf = "0.6.1"
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rml_rtmp = "0.8.0"
+native-tls = "0.2.18"
+bytes = "1.12.2"
+tungstenite = { version = "0.30.0", features = ["native-tls"] }
 
 [profile.dev]
 opt-level = 1

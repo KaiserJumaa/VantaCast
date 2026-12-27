@@ -1,0 +1,1071 @@
+//! Zero-extra-GPU multi-stream RTMP/RTMPS fan-out engine.
+//!
+//! Architecture:
+//! - ONE shared hardware `LiveH264Encoder` + `LiveAacEncoder` worker encodes each frame/audio packet once.
+//! - Encoded FLV video/audio payloads are wrapped in `Bytes` (cheap atomic ref-count clone) and
+//!   fanned out to N independent per-target RTMP/RTMPS (`TcpStream` or Windows Schannel TLS)
+//!   publisher threads.
+//! - Each target has its own bounded queue and auto-reconnect loop so a slow or dropped ingest
+//!   server never stalls the encoder, other platforms, or the game.
+
+use crate::OutputError;
+use bytes::{BufMut, Bytes, BytesMut};
+use native_tls::{TlsConnector, TlsStream};
+use rml_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use rml_rtmp::sessions::{
+    ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
+    PublishRequestType, StreamMetadata,
+};
+use rml_rtmp::time::RtmpTimestamp;
+use rustcast_core::MixedAudioPacket;
+use rustcast_encode::{
+    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc,
+    build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
+    rgba_to_nv12,
+};
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Supported RTMP/RTMPS streaming platforms with built-in ingest presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamPlatform {
+    Twitch,
+    TikTok,
+    YouTube,
+    Kick,
+    Custom,
+}
+
+impl StreamPlatform {
+    pub const ALL: [Self; 5] = [
+        Self::Twitch,
+        Self::TikTok,
+        Self::YouTube,
+        Self::Kick,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Twitch => "Twitch",
+            Self::TikTok => "TikTok",
+            Self::YouTube => "YouTube",
+            Self::Kick => "Kick",
+            Self::Custom => "Custom RTMP",
+        }
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Twitch => "TW",
+            Self::TikTok => "TT",
+            Self::YouTube => "YT",
+            Self::Kick => "KK",
+            Self::Custom => "RT",
+        }
+    }
+
+    pub fn default_ingest_url(self) -> &'static str {
+        match self {
+            Self::Twitch => "rtmp://live.twitch.tv/app",
+            Self::TikTok => "rtmps://push-rtmp-l11-va01.tiktokcdn.com/game",
+            Self::YouTube => "rtmp://a.rtmp.youtube.com/live2",
+            Self::Kick => "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+            Self::Custom => "rtmp://127.0.0.1:1935/live",
+        }
+    }
+}
+
+/// Configuration for one RTMP/RTMPS streaming destination.
+#[derive(Debug, Clone)]
+pub struct StreamTarget {
+    pub id: u64,
+    pub platform: StreamPlatform,
+    pub name: String,
+    pub ingest_url: String,
+    pub stream_key: String,
+    pub enabled: bool,
+}
+
+/// Live connection state of a single streaming destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetState {
+    Idle,
+    Connecting,
+    Live,
+    Reconnecting(String),
+    Error(String),
+}
+
+/// Snapshot telemetry for one active streaming target.
+#[derive(Debug, Clone)]
+pub struct TargetTelemetry {
+    pub id: u64,
+    pub name: String,
+    pub platform: StreamPlatform,
+    pub state: TargetState,
+    pub bitrate_kbps: f32,
+    pub bytes_sent: u64,
+    pub dropped_packets: u64,
+}
+
+/// Aggregate telemetry for an active multi-stream session.
+#[derive(Debug, Clone)]
+pub struct MultiStreamStats {
+    pub encoder_name: String,
+    pub elapsed_secs: f32,
+    pub encoded_video_frames: u64,
+    pub dropped_encoder_frames: u64,
+    pub targets: Vec<TargetTelemetry>,
+}
+
+/// Parsed RTMP/RTMPS endpoint components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRtmpEndpoint {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub app: String,
+    pub stream_key: String,
+    pub tc_url: String,
+}
+
+/// Parses an RTMP or RTMPS ingest URL + stream key into host, port, app, and tcUrl.
+pub fn parse_rtmp_url(ingest_url: &str, stream_key: &str) -> Result<ParsedRtmpEndpoint, OutputError> {
+    let url = ingest_url.trim().trim_end_matches('/');
+    let key = stream_key.trim();
+    if key.is_empty() {
+        return Err(OutputError::Rtmp("stream key cannot be empty".to_owned()));
+    }
+
+    let (tls, scheme, rest, default_port) = if let Some(r) = url.strip_prefix("rtmps://") {
+        (true, "rtmps", r, 443u16)
+    } else if let Some(r) = url.strip_prefix("rtmp://") {
+        (false, "rtmp", r, 1935u16)
+    } else {
+        return Err(OutputError::Rtmp(
+            "ingest URL must start with rtmp:// or rtmps://".to_owned(),
+        ));
+    };
+
+    let (authority, app_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx + 1..].trim_matches('/')),
+        None => (rest, "live"),
+    };
+
+    if authority.is_empty() {
+        return Err(OutputError::Rtmp("missing host in ingest URL".to_owned()));
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) if !h.is_empty() => {
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|_| OutputError::Rtmp(format!("invalid port in URL: {p_str}")))?;
+            (h.to_owned(), p)
+        }
+        _ => (authority.to_owned(), default_port),
+    };
+
+    let app = if app_part.is_empty() {
+        "live".to_owned()
+    } else {
+        app_part.to_owned()
+    };
+
+    let tc_url = if port == default_port {
+        format!("{scheme}://{host}/{app}")
+    } else {
+        format!("{scheme}://{host}:{port}/{app}")
+    };
+
+    Ok(ParsedRtmpEndpoint {
+        tls,
+        host,
+        port,
+        app,
+        stream_key: key.to_owned(),
+        tc_url,
+    })
+}
+
+/// Builds the FLV VideoData payload for an AVC sequence header (`AVCDecoderConfigurationRecord`).
+pub fn build_flv_video_seq_header(avc_config: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(5 + avc_config.len());
+    buf.put_u8(0x17); // Keyframe (1) | AVC (7)
+    buf.put_u8(0x00); // AVCPacketType = Sequence Header
+    buf.put_u8(0x00); // CompositionTime (24-bit signed = 0)
+    buf.put_u8(0x00);
+    buf.put_u8(0x00);
+    buf.put_slice(avc_config);
+    buf.freeze()
+}
+
+/// Builds the FLV VideoData payload for one AVCC H.264 access unit.
+pub fn build_flv_video_frame(avcc: &[u8], is_keyframe: bool) -> Bytes {
+    let mut buf = BytesMut::with_capacity(5 + avcc.len());
+    buf.put_u8(if is_keyframe { 0x17 } else { 0x27 }); // Keyframe/Inter | AVC (7)
+    buf.put_u8(0x01); // AVCPacketType = NALU
+    buf.put_u8(0x00); // CompositionTime = 0 (no B-frames in low-latency stream)
+    buf.put_u8(0x00);
+    buf.put_u8(0x00);
+    buf.put_slice(avcc);
+    buf.freeze()
+}
+
+/// Builds the FLV AudioData payload for an AAC sequence header (`AudioSpecificConfig`).
+pub fn build_flv_audio_seq_header(audio_specific_config: [u8; 2]) -> Bytes {
+    Bytes::copy_from_slice(&[
+        0xAF, // AAC (10) | 44kHz flag (3) | 16-bit (1) | Stereo (1)
+        0x00, // AACPacketType = Sequence Header
+        audio_specific_config[0],
+        audio_specific_config[1],
+    ])
+}
+
+/// Builds the FLV AudioData payload for one raw AAC-LC frame.
+pub fn build_flv_audio_frame(raw_aac: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(2 + raw_aac.len());
+    buf.put_u8(0xAF);
+    buf.put_u8(0x01); // AACPacketType = Raw
+    buf.put_slice(raw_aac);
+    buf.freeze()
+}
+
+enum RtmpTransport {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl RtmpTransport {
+    fn connect(ep: &ParsedRtmpEndpoint) -> Result<Self, OutputError> {
+        let addr_str = format!("{}:{}", ep.host, ep.port);
+        let addr = addr_str
+            .to_socket_addrs()
+            .map_err(|e| OutputError::Rtmp(format!("DNS resolve failed for {addr_str}: {e}")))?
+            .next()
+            .ok_or_else(|| OutputError::Rtmp(format!("no address found for {addr_str}")))?;
+
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(6))
+            .map_err(|e| OutputError::Rtmp(format!("TCP connect failed ({addr_str}): {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+
+        if ep.tls {
+            let connector = TlsConnector::new()
+                .map_err(|e| OutputError::Rtmp(format!("TLS init failed: {e}")))?;
+            let tls_stream = connector
+                .connect(&ep.host, tcp)
+                .map_err(|e| OutputError::Rtmp(format!("TLS handshake failed: {e}")))?;
+            Ok(Self::Tls(Box::new(tls_stream)))
+        } else {
+            Ok(Self::Plain(tcp))
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+            Self::Tls(s) => {
+                let _ = s.get_ref().set_read_timeout(dur);
+            }
+        }
+    }
+}
+
+impl Read for RtmpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for RtmpTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FanoutPacket {
+    VideoSeqHeader(Bytes),
+    AudioSeqHeader(Bytes),
+    Video {
+        timestamp_ms: u32,
+        is_keyframe: bool,
+        flv_data: Bytes,
+    },
+    Audio {
+        timestamp_ms: u32,
+        flv_data: Bytes,
+    },
+}
+
+struct TargetSharedState {
+    id: u64,
+    name: String,
+    platform: StreamPlatform,
+    state: Mutex<TargetState>,
+    bytes_sent: AtomicU64,
+    dropped_packets: AtomicU64,
+    bitrate_kbps_bits: AtomicU64,
+}
+
+impl TargetSharedState {
+    fn set_state(&self, new_state: TargetState) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = new_state;
+        }
+    }
+
+    fn snapshot(&self) -> TargetTelemetry {
+        let state = self
+            .state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(TargetState::Idle);
+        let kbps = f64::from_bits(self.bitrate_kbps_bits.load(Ordering::Relaxed)) as f32;
+        TargetTelemetry {
+            id: self.id,
+            name: self.name.clone(),
+            platform: self.platform,
+            state,
+            bitrate_kbps: kbps,
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            dropped_packets: self.dropped_packets.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct VideoFrameJob {
+    width: u32,
+    height: u32,
+    pts_us: u64,
+    rgba: Vec<u8>,
+}
+
+/// Active multi-stream session: 1 hardware encoder feeding N independent RTMP/RTMPS publishers.
+pub struct MultiStreamSession {
+    started_at: Instant,
+    encoder_name: String,
+    video_tx: Option<SyncSender<VideoFrameJob>>,
+    stop_flag: Arc<AtomicBool>,
+    encoded_video_frames: Arc<AtomicU64>,
+    dropped_encoder_frames: Arc<AtomicU64>,
+    target_states: Vec<Arc<TargetSharedState>>,
+    encoder_worker: Option<JoinHandle<()>>,
+    target_workers: Vec<JoinHandle<()>>,
+}
+
+impl MultiStreamSession {
+    /// Starts encoding once and fanning out to all enabled `targets`.
+    pub fn start(
+        targets: Vec<StreamTarget>,
+        config: Mp4EncoderConfig,
+        audio_rx: Option<Receiver<MixedAudioPacket>>,
+    ) -> Result<Self, OutputError> {
+        let enabled_targets: Vec<StreamTarget> =
+            targets.into_iter().filter(|t| t.enabled).collect();
+        if enabled_targets.is_empty() {
+            return Err(OutputError::Rtmp(
+                "enable at least one stream destination in Settings before going live".to_owned(),
+            ));
+        }
+
+        // Validate all target URLs & stream keys upfront before starting encoder/threads.
+        let mut parsed_targets = Vec::with_capacity(enabled_targets.len());
+        for t in enabled_targets {
+            let ep = parse_rtmp_url(&t.ingest_url, &t.stream_key)
+                .map_err(|e| OutputError::Rtmp(format!("{}: {e}", t.name)))?;
+            parsed_targets.push((t, ep));
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let encoded_video_frames = Arc::new(AtomicU64::new(0));
+        let dropped_encoder_frames = Arc::new(AtomicU64::new(0));
+
+        // Spawn one publisher thread per enabled target
+        let mut target_senders: Vec<(SyncSender<FanoutPacket>, Arc<TargetSharedState>)> =
+            Vec::with_capacity(parsed_targets.len());
+        let mut target_states = Vec::with_capacity(parsed_targets.len());
+        let mut target_workers = Vec::with_capacity(parsed_targets.len());
+
+        let metadata = StreamMetadata {
+            video_width: Some(config.width),
+            video_height: Some(config.height),
+            video_codec_id: Some(7), // H.264 / AVC
+            video_frame_rate: Some(config.fps as f32),
+            video_bitrate_kbps: Some(config.video_bitrate_bps / 1000),
+            audio_codec_id: Some(10), // AAC
+            audio_bitrate_kbps: Some(config.audio_bitrate_bps / 1000),
+            audio_sample_rate: Some(config.audio_sample_rate),
+            audio_channels: Some(config.audio_channels as u32),
+            audio_is_stereo: Some(config.audio_channels >= 2),
+            encoder: Some("RustCast Native Hardware RTMP".to_owned()),
+        };
+
+        for (target, endpoint) in parsed_targets {
+            let (tx, rx) = mpsc::sync_channel::<FanoutPacket>(96);
+            let shared = Arc::new(TargetSharedState {
+                id: target.id,
+                name: target.name.clone(),
+                platform: target.platform,
+                state: Mutex::new(TargetState::Connecting),
+                bytes_sent: AtomicU64::new(0),
+                dropped_packets: AtomicU64::new(0),
+                bitrate_kbps_bits: AtomicU64::new(0.0f64.to_bits()),
+            });
+            target_senders.push((tx, Arc::clone(&shared)));
+            target_states.push(Arc::clone(&shared));
+
+            let stop_bg = Arc::clone(&stop_flag);
+            let meta_bg = metadata.clone();
+            let worker_name = format!("rustcast-rtmp-{}", target.id);
+            let handle = thread::Builder::new()
+                .name(worker_name)
+                .spawn(move || {
+                    run_rtmp_target_loop(endpoint, meta_bg, rx, stop_bg, shared);
+                })
+                .map_err(|e| OutputError::Thread(e.to_string()))?;
+            target_workers.push(handle);
+        }
+
+        // Spawn the SINGLE shared encoder worker
+        let (video_tx, video_rx) = mpsc::sync_channel::<VideoFrameJob>(4);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, OutputError>>(1);
+        let stop_enc = Arc::clone(&stop_flag);
+        let vf_enc = Arc::clone(&encoded_video_frames);
+
+        let encoder_worker = thread::Builder::new()
+            .name("rustcast-multistream-encoder".to_owned())
+            .spawn(move || {
+                let mut h264 = match LiveH264Encoder::create(config) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(OutputError::Encode(e.to_string())));
+                        return;
+                    }
+                };
+                let mut aac = match LiveAacEncoder::create(
+                    config.audio_sample_rate,
+                    config.audio_channels,
+                    config.audio_bitrate_bps,
+                ) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(OutputError::Encode(e.to_string())));
+                        return;
+                    }
+                };
+
+                let enc_name = h264.encoder_name().to_owned();
+                let _ = init_tx.send(Ok(enc_name));
+
+                let aac_seq = build_flv_audio_seq_header(build_aac_audio_specific_config(
+                    config.audio_sample_rate,
+                    config.audio_channels,
+                ));
+                broadcast_packet(&target_senders, FanoutPacket::AudioSeqHeader(aac_seq));
+
+                let frame_dur_us = 1_000_000u64 / (config.fps.max(1) as u64);
+                let mut nv12_buf = Vec::new();
+                let mut pcm_buf = Vec::new();
+                let mut base_pts_us: Option<u64> = None;
+                let mut sent_avc_seq = false;
+
+                loop {
+                    if let Some(rx) = &audio_rx {
+                        while let Ok(pkt) = rx.try_recv() {
+                            let origin = *base_pts_us.get_or_insert(pkt.pts_us);
+                            f32_pcm_to_i16_le(&pkt.samples, &mut pcm_buf);
+                            let frames = pkt.samples.len() / (pkt.channels.max(1) as usize);
+                            let dur_us =
+                                ((frames as u64) * 1_000_000) / (pkt.sample_rate.max(1) as u64);
+
+                            if let Ok(encoded_pkts) =
+                                aac.encode_pcm_i16(&pcm_buf, pkt.pts_us, dur_us)
+                            {
+                                for epkt in encoded_pkts {
+                                    let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
+                                    let flv = build_flv_audio_frame(&epkt.raw_aac);
+                                    broadcast_packet(
+                                        &target_senders,
+                                        FanoutPacket::Audio {
+                                            timestamp_ms: ts_ms,
+                                            flv_data: flv,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    match video_rx.recv_timeout(Duration::from_millis(12)) {
+                        Ok(job) => {
+                            if job.width != config.width || job.height != config.height {
+                                continue;
+                            }
+                            let origin = *base_pts_us.get_or_insert(job.pts_us);
+                            if rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf).is_err()
+                            {
+                                continue;
+                            }
+
+                            if let Ok(encoded_pkts) =
+                                h264.encode_nv12(&nv12_buf, job.pts_us, frame_dur_us)
+                            {
+                                for epkt in encoded_pkts {
+                                    if (!sent_avc_seq || epkt.is_keyframe)
+                                        && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
+                                    {
+                                        let cfg = build_avc_decoder_config(&sps, &pps);
+                                        let seq = build_flv_video_seq_header(&cfg);
+                                        broadcast_packet(
+                                            &target_senders,
+                                            FanoutPacket::VideoSeqHeader(seq),
+                                        );
+                                        sent_avc_seq = true;
+                                    }
+
+                                    let avcc = annex_b_to_avcc(&epkt.annex_b);
+                                    if avcc.is_empty() {
+                                        continue;
+                                    }
+                                    let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
+                                    let flv = build_flv_video_frame(&avcc, epkt.is_keyframe);
+                                    broadcast_packet(
+                                        &target_senders,
+                                        FanoutPacket::Video {
+                                            timestamp_ms: ts_ms,
+                                            is_keyframe: epkt.is_keyframe,
+                                            flv_data: flv,
+                                        },
+                                    );
+                                    vf_enc.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stop_enc.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .map_err(|e| OutputError::Thread(e.to_string()))?;
+
+        let encoder_name = match init_rx.recv() {
+            Ok(Ok(name)) => name,
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = encoder_worker.join();
+                for w in target_workers {
+                    let _ = w.join();
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = encoder_worker.join();
+                for w in target_workers {
+                    let _ = w.join();
+                }
+                return Err(OutputError::Thread(
+                    "multi-stream encoder exited during startup".to_owned(),
+                ));
+            }
+        };
+
+        Ok(Self {
+            started_at: Instant::now(),
+            encoder_name,
+            video_tx: Some(video_tx),
+            stop_flag,
+            encoded_video_frames,
+            dropped_encoder_frames,
+            target_states,
+            encoder_worker: Some(encoder_worker),
+            target_workers,
+        })
+    }
+
+    /// Submits one composited RGBA frame without ever blocking the caller/UI thread.
+    pub fn try_submit_video_frame(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
+        if let Some(tx) = &self.video_tx {
+            let job = VideoFrameJob {
+                width,
+                height,
+                pts_us,
+                rgba: rgba.to_vec(),
+            };
+            if let Err(TrySendError::Full(_)) = tx.try_send(job) {
+                self.dropped_encoder_frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Returns a live snapshot of encoder + per-platform streaming telemetry.
+    pub fn stats(&self) -> MultiStreamStats {
+        MultiStreamStats {
+            encoder_name: self.encoder_name.clone(),
+            elapsed_secs: self.started_at.elapsed().as_secs_f32(),
+            encoded_video_frames: self.encoded_video_frames.load(Ordering::Relaxed),
+            dropped_encoder_frames: self.dropped_encoder_frames.load(Ordering::Relaxed),
+            targets: self.target_states.iter().map(|s| s.snapshot()).collect(),
+        }
+    }
+
+    /// Gracefully stops encoding and disconnects all RTMP/RTMPS publishers.
+    pub fn stop(mut self) {
+        self.shutdown_internal();
+    }
+
+    fn shutdown_internal(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.video_tx.take();
+        if let Some(worker) = self.encoder_worker.take() {
+            let _ = worker.join();
+        }
+        for w in self.target_workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Drop for MultiStreamSession {
+    fn drop(&mut self) {
+        self.shutdown_internal();
+    }
+}
+
+fn broadcast_packet(
+    senders: &[(SyncSender<FanoutPacket>, Arc<TargetSharedState>)],
+    pkt: FanoutPacket,
+) {
+    for (tx, state) in senders {
+        if let Err(TrySendError::Full(_)) = tx.try_send(pkt.clone()) {
+            state.dropped_packets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn run_rtmp_target_loop(
+    ep: ParsedRtmpEndpoint,
+    metadata: StreamMetadata,
+    rx: Receiver<FanoutPacket>,
+    stop_flag: Arc<AtomicBool>,
+    shared: Arc<TargetSharedState>,
+) {
+    let mut cached_video_seq: Option<Bytes> = None;
+    let mut cached_audio_seq: Option<Bytes> = None;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        shared.set_state(TargetState::Connecting);
+        shared
+            .bitrate_kbps_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
+
+        match run_single_rtmp_connection(
+            &ep,
+            &metadata,
+            &rx,
+            &stop_flag,
+            &shared,
+            &mut cached_video_seq,
+            &mut cached_audio_seq,
+        ) {
+            Ok(()) => break,
+            Err(err) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let msg = err.to_string();
+                tracing::warn!(target = %shared.name, error = %msg, "RTMP connection dropped, retrying");
+                shared.set_state(TargetState::Reconnecting(msg));
+                shared
+                    .bitrate_kbps_bits
+                    .store(0.0f64.to_bits(), Ordering::Relaxed);
+
+                // Wait up to 2.5 seconds before reconnecting while draining sequence headers
+                let retry_until = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < retry_until && !stop_flag.load(Ordering::Acquire) {
+                    if let Ok(pkt) = rx.recv_timeout(Duration::from_millis(80)) {
+                        match pkt {
+                            FanoutPacket::VideoSeqHeader(b) => cached_video_seq = Some(b),
+                            FanoutPacket::AudioSeqHeader(b) => cached_audio_seq = Some(b),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    shared.set_state(TargetState::Idle);
+}
+
+fn run_single_rtmp_connection(
+    ep: &ParsedRtmpEndpoint,
+    metadata: &StreamMetadata,
+    rx: &Receiver<FanoutPacket>,
+    stop_flag: &Arc<AtomicBool>,
+    shared: &Arc<TargetSharedState>,
+    cached_video_seq: &mut Option<Bytes>,
+    cached_audio_seq: &mut Option<Bytes>,
+) -> Result<(), OutputError> {
+    let mut transport = RtmpTransport::connect(ep)?;
+
+    // 1. RTMP Handshake (C0+C1 -> S0+S1+S2 -> C2)
+    let mut handshake = Handshake::new(PeerType::Client);
+    let c0_c1 = handshake
+        .generate_outbound_p0_and_p1()
+        .map_err(|e| OutputError::Rtmp(format!("handshake init: {e:?}")))?;
+    transport
+        .write_all(&c0_c1)
+        .map_err(|e| OutputError::Rtmp(format!("handshake write: {e}")))?;
+
+    let mut read_buf = [0u8; 4096];
+    let leftover = loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let n = transport
+            .read(&mut read_buf)
+            .map_err(|e| OutputError::Rtmp(format!("handshake read: {e}")))?;
+        if n == 0 {
+            return Err(OutputError::Rtmp("server closed during handshake".to_owned()));
+        }
+        match handshake
+            .process_bytes(&read_buf[..n])
+            .map_err(|e| OutputError::Rtmp(format!("handshake process: {e:?}")))?
+        {
+            HandshakeProcessResult::InProgress { response_bytes } => {
+                if !response_bytes.is_empty() {
+                    transport
+                        .write_all(&response_bytes)
+                        .map_err(|e| OutputError::Rtmp(format!("handshake resp: {e}")))?;
+                }
+            }
+            HandshakeProcessResult::Completed {
+                response_bytes,
+                remaining_bytes,
+            } => {
+                if !response_bytes.is_empty() {
+                    transport
+                        .write_all(&response_bytes)
+                        .map_err(|e| OutputError::Rtmp(format!("handshake C2: {e}")))?;
+                }
+                break remaining_bytes;
+            }
+        }
+    };
+
+    // 2. RTMP ClientSession connect -> createStream -> publish
+    let mut cfg = ClientSessionConfig::new();
+    cfg.tc_url = Some(ep.tc_url.clone());
+    let (mut session, init_results) = ClientSession::new(cfg)
+        .map_err(|e| OutputError::Rtmp(format!("session init: {e:?}")))?;
+    flush_results(&mut transport, init_results, shared)?;
+
+    if !leftover.is_empty() {
+        let res = session
+            .handle_input(&leftover)
+            .map_err(|e| OutputError::Rtmp(format!("post-handshake input: {e:?}")))?;
+        flush_results(&mut transport, res, shared)?;
+    }
+
+    let connect_res = session
+        .request_connection(ep.app.clone())
+        .map_err(|e| OutputError::Rtmp(format!("request_connection: {e:?}")))?;
+    flush_results(&mut transport, vec![connect_res], shared)?;
+
+    let mut connected = false;
+    let mut publishing = false;
+    let connect_deadline = Instant::now() + Duration::from_secs(10);
+
+    while !publishing {
+        if stop_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if Instant::now() > connect_deadline {
+            return Err(OutputError::Rtmp("RTMP publish negotiation timed out".to_owned()));
+        }
+
+        let n = transport
+            .read(&mut read_buf)
+            .map_err(|e| OutputError::Rtmp(format!("negotiation read: {e}")))?;
+        if n == 0 {
+            return Err(OutputError::Rtmp(
+                "server closed connection during publish setup".to_owned(),
+            ));
+        }
+
+        let results = session
+            .handle_input(&read_buf[..n])
+            .map_err(|e| OutputError::Rtmp(format!("negotiation parse: {e:?}")))?;
+        for r in results {
+            match r {
+                ClientSessionResult::OutboundResponse(pkt) => {
+                    write_packet(&mut transport, &pkt.bytes, shared)?;
+                }
+                ClientSessionResult::RaisedEvent(ev) => match ev {
+                    ClientSessionEvent::ConnectionRequestAccepted => {
+                        connected = true;
+                        let pub_req = session
+                            .request_publishing(ep.stream_key.clone(), PublishRequestType::Live)
+                            .map_err(|e| OutputError::Rtmp(format!("request_publishing: {e:?}")))?;
+                        flush_results(&mut transport, vec![pub_req], shared)?;
+                    }
+                    ClientSessionEvent::ConnectionRequestRejected { description } => {
+                        return Err(OutputError::Rtmp(format!("connect rejected: {description}")));
+                    }
+                    ClientSessionEvent::PublishRequestAccepted => {
+                        publishing = true;
+                    }
+                    _ => {}
+                },
+                ClientSessionResult::UnhandleableMessageReceived(_) => {}
+            }
+        }
+        let _ = connected;
+    }
+
+    // 3. Publish stream metadata & mark LIVE!
+    if let Ok(meta_res) = session.publish_metadata(metadata) {
+        flush_results(&mut transport, vec![meta_res], shared)?;
+    }
+
+    transport.set_read_timeout(Some(Duration::from_millis(4)));
+    shared.set_state(TargetState::Live);
+
+    let mut sent_video_seq = false;
+    let mut sent_audio_seq = false;
+    let mut waiting_for_keyframe = true;
+
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
+
+    // Send cached sequence headers immediately if already available
+    if let Some(vseq) = cached_video_seq.clone() {
+        let res = session
+            .publish_video_data(vseq, RtmpTimestamp::new(0), false)
+            .map_err(|e| OutputError::Rtmp(format!("video seq header: {e:?}")))?;
+        window_bytes += flush_results(&mut transport, vec![res], shared)?;
+        sent_video_seq = true;
+    }
+    if let Some(aseq) = cached_audio_seq.clone() {
+        let res = session
+            .publish_audio_data(aseq, RtmpTimestamp::new(0), false)
+            .map_err(|e| OutputError::Rtmp(format!("audio seq header: {e:?}")))?;
+        window_bytes += flush_results(&mut transport, vec![res], shared)?;
+        sent_audio_seq = true;
+    }
+
+    let mut last_read_poll = Instant::now();
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            if let Ok(stop_res) = session.stop_publishing() {
+                let _ = flush_results(&mut transport, stop_res, shared);
+            }
+            return Ok(());
+        }
+
+        // Service incoming RTMP pings / window ACKs every ~250ms without blocking video writes
+        if last_read_poll.elapsed() >= Duration::from_millis(250) {
+            last_read_poll = Instant::now();
+            match transport.read(&mut read_buf) {
+                Ok(0) => {
+                    return Err(OutputError::Rtmp("RTMP ingest server disconnected".to_owned()));
+                }
+                Ok(n) => {
+                    let res = session
+                        .handle_input(&read_buf[..n])
+                        .map_err(|e| OutputError::Rtmp(format!("server msg: {e:?}")))?;
+                    window_bytes += flush_results(&mut transport, res, shared)?;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    return Err(OutputError::Rtmp(format!("socket read error: {e}")));
+                }
+            }
+        }
+
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(pkt) => match pkt {
+                FanoutPacket::VideoSeqHeader(seq) => {
+                    *cached_video_seq = Some(seq.clone());
+                    if !sent_video_seq {
+                        let res = session
+                            .publish_video_data(seq, RtmpTimestamp::new(0), false)
+                            .map_err(|e| OutputError::Rtmp(format!("video seq: {e:?}")))?;
+                        window_bytes += flush_results(&mut transport, vec![res], shared)?;
+                        sent_video_seq = true;
+                    }
+                }
+                FanoutPacket::AudioSeqHeader(seq) => {
+                    *cached_audio_seq = Some(seq.clone());
+                    if !sent_audio_seq {
+                        let res = session
+                            .publish_audio_data(seq, RtmpTimestamp::new(0), false)
+                            .map_err(|e| OutputError::Rtmp(format!("audio seq: {e:?}")))?;
+                        window_bytes += flush_results(&mut transport, vec![res], shared)?;
+                        sent_audio_seq = true;
+                    }
+                }
+                FanoutPacket::Video {
+                    timestamp_ms,
+                    is_keyframe,
+                    flv_data,
+                } => {
+                    if !sent_video_seq {
+                        continue;
+                    }
+                    if waiting_for_keyframe {
+                        if !is_keyframe {
+                            continue;
+                        }
+                        waiting_for_keyframe = false;
+                    }
+                    let res = session
+                        .publish_video_data(flv_data, RtmpTimestamp::new(timestamp_ms), !is_keyframe)
+                        .map_err(|e| OutputError::Rtmp(format!("publish video: {e:?}")))?;
+                    window_bytes += flush_results(&mut transport, vec![res], shared)?;
+                }
+                FanoutPacket::Audio {
+                    timestamp_ms,
+                    flv_data,
+                } => {
+                    if !sent_audio_seq || waiting_for_keyframe {
+                        continue;
+                    }
+                    let res = session
+                        .publish_audio_data(flv_data, RtmpTimestamp::new(timestamp_ms), true)
+                        .map_err(|e| OutputError::Rtmp(format!("publish audio: {e:?}")))?;
+                    window_bytes += flush_results(&mut transport, vec![res], shared)?;
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+
+        let elapsed = window_start.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            let kbps = (window_bytes as f64 * 8.0) / (elapsed * 1000.0);
+            shared
+                .bitrate_kbps_bits
+                .store(kbps.to_bits(), Ordering::Relaxed);
+            window_start = Instant::now();
+            window_bytes = 0;
+        }
+    }
+}
+
+fn write_packet(
+    transport: &mut RtmpTransport,
+    bytes: &[u8],
+    shared: &Arc<TargetSharedState>,
+) -> Result<u64, OutputError> {
+    transport
+        .write_all(bytes)
+        .map_err(|e| OutputError::Rtmp(format!("socket write error: {e}")))?;
+    let n = bytes.len() as u64;
+    shared.bytes_sent.fetch_add(n, Ordering::Relaxed);
+    Ok(n)
+}
+
+fn flush_results(
+    transport: &mut RtmpTransport,
+    results: Vec<ClientSessionResult>,
+    shared: &Arc<TargetSharedState>,
+) -> Result<u64, OutputError> {
+    let mut written = 0u64;
+    for r in results {
+        if let ClientSessionResult::OutboundResponse(pkt) = r {
+            written += write_packet(transport, &pkt.bytes, shared)?;
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rtmp_and_rtmps_urls_with_default_and_custom_ports() {
+        let tw = parse_rtmp_url("rtmp://live.twitch.tv/app/", "live_12345_secret").unwrap();
+        assert!(!tw.tls);
+        assert_eq!(tw.host, "live.twitch.tv");
+        assert_eq!(tw.port, 1935);
+        assert_eq!(tw.app, "app");
+        assert_eq!(tw.stream_key, "live_12345_secret");
+        assert_eq!(tw.tc_url, "rtmp://live.twitch.tv/app");
+
+        let tt = parse_rtmp_url(
+            "rtmps://push-rtmp-l11-va01.tiktokcdn.com/game",
+            "stream-key-999",
+        )
+        .unwrap();
+        assert!(tt.tls);
+        assert_eq!(tt.host, "push-rtmp-l11-va01.tiktokcdn.com");
+        assert_eq!(tt.port, 443);
+        assert_eq!(tt.app, "game");
+        assert_eq!(tt.tc_url, "rtmps://push-rtmp-l11-va01.tiktokcdn.com/game");
+
+        let custom = parse_rtmp_url("rtmp://127.0.0.1:1936/custom/live", "abc").unwrap();
+        assert_eq!(custom.port, 1936);
+        assert_eq!(custom.app, "custom/live");
+        assert_eq!(custom.tc_url, "rtmp://127.0.0.1:1936/custom/live");
+    }
+
+    #[test]
+    fn rejects_empty_key_or_invalid_scheme() {
+        assert!(parse_rtmp_url("rtmp://live.twitch.tv/app", "   ").is_err());
+        assert!(parse_rtmp_url("https://live.twitch.tv/app", "key").is_err());
+    }
+
+    #[test]
+    fn builds_valid_flv_video_and_audio_tags() {
+        let vseq = build_flv_video_seq_header(&[0x01, 0x64, 0x00, 0x2A]);
+        assert_eq!(&vseq[..5], &[0x17, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&vseq[5..], &[0x01, 0x64, 0x00, 0x2A]);
+
+        let key = build_flv_video_frame(&[0, 0, 0, 2, 0x65, 0x88], true);
+        assert_eq!(key[0], 0x17);
+        assert_eq!(key[1], 0x01);
+
+        let inter = build_flv_video_frame(&[0, 0, 0, 2, 0x41, 0x9A], false);
+        assert_eq!(inter[0], 0x27);
+
+        let aseq = build_flv_audio_seq_header([0x11, 0x90]);
+        assert_eq!(&aseq[..], &[0xAF, 0x00, 0x11, 0x90]);
+
+        let aframe = build_flv_audio_frame(&[0xDE, 0xAD]);
+        assert_eq!(&aframe[..], &[0xAF, 0x01, 0xDE, 0xAD]);
+    }
+}
