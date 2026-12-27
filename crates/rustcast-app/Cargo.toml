@@ -1,0 +1,10 @@
+[package]
+name = "rustcast-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-core = { path = "../rustcast-core" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

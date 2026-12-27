@@ -1,0 +1,188 @@
+# RustCast — Phased Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement each phase task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build **RustCast**, a lightweight, ultra-low-latency Windows screen-capture, recording, and streaming desktop app (OBS/Streamlabs alternative) written entirely in Rust, tuned for an NVIDIA RTX 3070 Ti (NVENC).
+
+**Architecture:** Modular Cargo workspace separating shared types/timing (`rustcast-core`), Windows Graphics Capture (`rustcast-capture`), GPU scene compositing (`rustcast-compositor` via `wgpu`), low-latency WASAPI audio mixing (`rustcast-audio`), hardware NVENC encoding (`rustcast-encode`), recording & WHIP/RTMP streaming (`rustcast-output`), and a native desktop UI (`rustcast-app` via `eframe`/`egui` on `wgpu`). Frames flow through bounded / latest-frame lock-free handoffs instead of unbounded queues so pipeline delay never builds up.
+
+**Tech Stack:** Rust (stable MSVC, edition 2024), `eframe`/`egui` (`wgpu` backend), `wgpu`, `windows-capture` (Windows Graphics Capture API), `wasapi` + `ringbuf`, NVIDIA NVENC (hardware H.264/HEVC), WHIP (WebRTC) + RTMP.
+
+## Global Constraints
+
+- **Target OS:** Windows 10/11 x64 (`x86_64-pc-windows-msvc`), optimized for NVIDIA RTX 3070 Ti (NVENC).
+- **Storage Split:**
+  - `C:` (Samsung NVMe SSD, ~14.8 GB free): Rust compiler toolchain (`rustc`/`cargo`) only—never bloat `C:` with large caches, SDKs, or build targets.
+  - `D:` (1 TB HDD, ~102 GB free): Project repo (`D:\Projects\rustcast`), Cargo build `target/`, Cargo crate cache (`D:\DevTools\cargo-cache`), Visual Studio Build Tools (`D:\DevTools\VSBuildTools`), and recordings (`D:\Projects\rustcast\recordings`).
+- **Low-Latency Rule:** Never buffer unbounded video frames in memory; use latest-frame / single-slot or small-ring drop-oldest handoffs so latency stays flat under load.
+- **No Electron / No WebView Core UI:** Native Rust GPU-accelerated UI (`egui`/`wgpu`) only.
+- **Milestone Discipline:** Every phase produces a runnable, testable desktop app with measurable performance metrics (FPS, frame time, latency).
+
+## Review Focus
+
+- **Display scaling & non-standard resolutions (e.g., 1440p, 4K, ultrawide, 125%/150% DPI):** Capture dimensions and preview aspect ratio must never crash, stretch awkwardly, or panic on row-pitch padding.
+- **Capture target disappears (window closed, monitor unplugged, UAC screen, sleep/resume):** Capture thread must stop or pause cleanly and report an error to the UI instead of panicking the app.
+- **Backpressure when UI or encoder is slower than capture:** Drop stale frames cleanly (latest-frame mailbox) rather than growing RAM or introducing multi-second lag.
+- **Invalid/empty frame buffers or zero dimensions:** `VideoFrame` validation rejects zero-sized or mismatched-byte buffers before GPU upload.
+- **Clean shutdown on window close:** Closing the window cleanly stops capture/audio/encode threads without hanging or leaking OS capture sessions.
+
+---
+
+## Storage & Workspace Map
+
+```text
+D:\Projects\rustcast\
+├── Cargo.toml                     # Workspace root
+├── docs\plans\                    # Phased plans & architecture notes
+└── crates\
+    ├── rustcast-core\             # Phase 1: Shared types, latest-frame mailbox, FPS/latency stats
+    ├── rustcast-capture\          # Phase 1: Windows Graphics Capture (monitors -> windows)
+    ├── rustcast-app\              # Phase 1+: Native egui/wgpu desktop GUI
+    ├── rustcast-compositor\       # Phase 2: wgpu GPU scene compositor & shaders
+    ├── rustcast-audio\            # Phase 3: WASAPI desktop loopback + mic mixer
+    ├── rustcast-encode\           # Phase 4: NVENC hardware H.264/HEVC + Opus/AAC encoding
+    └── rustcast-output\           # Phase 4–5: Crash-safe MKV/MP4 recorder + WHIP (WebRTC) & RTMP
+```
+
+---
+
+## Phase 0: Environment & Toolchain Verification (Ready to Run)
+
+**Deliverable:** A working Rust + MSVC C++ toolchain on Windows where `cargo test` and `cargo run` succeed cleanly on `D:\Projects\rustcast`.
+
+- [x] **Step 0.1:** Install Rust (`rustup`, `rustc 1.101.0`, `cargo 1.101.0`) onto the NVMe SSD (`C:\Users\PC\.rustup`).
+- [x] **Step 0.2:** Create workspace at `D:\Projects\rustcast`, initialize Git (`main`), and redirect `%USERPROFILE%\.cargo\registry` and `%USERPROFILE%\.cargo\git` to `D:\DevTools\cargo-cache` via NTFS junctions.
+- [x] **Step 0.3:** Run `D:\DevTools\install-vs-build-tools.ps1` (accept UAC prompt) to install Visual Studio 2022 C++ Build Tools + Windows SDK into `D:\DevTools\VSBuildTools` (cache in `D:\DevTools\VSCache`).
+- [x] **Step 0.4:** Verify toolchain builds and passes tests:
+  - Run: `cd D:\Projects\rustcast; cargo test --workspace; cargo run -p rustcast-app`
+  - Expected: `video_frame_validation_checks_rgba_byte_length ... ok` and log line `RustCast starter workspace initialized`.
+- [x] **Step 0.5:** Commit initial workspace (`git add . && git commit -m "chore: initialize rustcast workspace and phased plan"`).
+
+---
+
+## Phase 1: Live 60 FPS Screen Preview App (MVP #1)
+
+**Goal:** Open a native Rust window showing your live Windows monitor at 60 FPS with a monitor picker, Start/Stop button, and a live FPS + capture-to-preview latency HUD.
+
+### Task 1.1: Lock-Free Latest-Frame Mailbox & Latency Metrics (`rustcast-core`)
+
+**Files:**
+- Modify: `crates/rustcast-core/src/lib.rs`
+- Create: `crates/rustcast-core/src/mailbox.rs`
+- Create: `crates/rustcast-core/src/metrics.rs`
+
+**Interfaces:**
+- Produces:
+  - `LatestFrameMailbox::new() -> (FrameProducer, FrameConsumer)`
+  - `FrameProducer::publish(&self, frame: VideoFrame)` (overwrites unread stale frame, increments `dropped_count`)
+  - `FrameConsumer::take_latest(&self) -> Option<VideoFrame>`
+  - `FrameConsumer::dropped_count(&self) -> u64`
+  - `PipelineMetrics::record_frame(&mut self, capture_to_display_ms: f64)`
+  - `PipelineMetrics::fps(&self) -> f64`, `PipelineMetrics::avg_latency_ms(&self) -> f64`
+
+- [ ] **Step 1:** Write unit tests in `crates/rustcast-core/src/mailbox.rs` verifying:
+  - publishing 3 frames before taking returns only the 3rd (newest) frame and reports `dropped_count() == 2`
+  - taking from an empty mailbox returns `None`
+  - invalid/zero-dimension frames are rejected
+- [ ] **Step 2:** Run `cargo test -p rustcast-core` and confirm tests fail before implementation.
+- [ ] **Step 3:** Implement `LatestFrameMailbox` (using `Arc<Mutex<Option<VideoFrame>>>` + `AtomicU64` drop counter, zero heap queue growth) and `PipelineMetrics` (rolling 60-sample window).
+- [ ] **Step 4:** Run `cargo test -p rustcast-core` and confirm all tests pass.
+- [ ] **Step 5:** Commit: `git commit -m "feat(core): add latest-frame mailbox and pipeline metrics"`.
+
+### Task 1.2: Windows Graphics Capture Crate (`rustcast-capture`)
+
+**Files:**
+- Modify: `Cargo.toml` (add `crates/rustcast-capture` to workspace members)
+- Create: `crates/rustcast-capture/Cargo.toml` (depends on `rustcast-core`, `windows-capture`, `thiserror`, `tracing`)
+- Create: `crates/rustcast-capture/src/lib.rs`
+
+**Interfaces:**
+- Consumes: `rustcast_core::{CaptureSource, FrameProducer, VideoFrame}`
+- Produces:
+  - `list_monitors() -> Result<Vec<CaptureSource>, CaptureError>`
+  - `CaptureSession::start_monitor(monitor_index: usize, producer: FrameProducer) -> Result<CaptureSession, CaptureError>`
+  - `CaptureSession::stop(self)` (cleanly stops capture thread on button click or `Drop`)
+  - `convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>)` (pure helper function, unit-tested without GPU)
+
+- [ ] **Step 1:** Write unit tests in `crates/rustcast-capture/src/lib.rs` for `convert_bgra_to_rgba` (verifying B/R swap, alpha preservation, and non-4-aligned input rejection) and `list_monitors()` returning at least 1 monitor with non-zero dimensions.
+- [ ] **Step 2:** Run `cargo test -p rustcast-capture` to verify failure before implementation.
+- [ ] **Step 3:** Implement `list_monitors()`, `convert_bgra_to_rgba()`, and `CaptureSession` backed by `windows_capture::capture::GraphicsCaptureApiHandler` (using `frame.buffer()?.as_nopadding_buffer(...)`, stamping `Instant::now()`, and publishing into `FrameProducer`). Ensure `Drop` signals clean stop so the window never hangs on close.
+- [ ] **Step 4:** Run `cargo test -p rustcast-capture` and verify all tests pass.
+- [ ] **Step 5:** Commit: `git commit -m "feat(capture): add Windows Graphics Capture monitor session"`.
+
+### Task 1.3: Native `egui`/`wgpu` Live Preview Window (`rustcast-app`)
+
+**Files:**
+- Modify: `crates/rustcast-app/Cargo.toml` (add `eframe` with `wgpu` feature, `egui`, `rustcast-capture`)
+- Modify: `crates/rustcast-app/src/main.rs`
+- Create: `crates/rustcast-app/src/app.rs`
+
+**Interfaces:**
+- Consumes: `rustcast_core::{CaptureSource, LatestFrameMailbox, PipelineMetrics}`, `rustcast_capture::{list_monitors, CaptureSession}`
+- Produces: `RustCastApp` implementing `eframe::App`
+
+- [ ] **Step 1:** Add unit test in `crates/rustcast-app/src/app.rs` for aspect-ratio fit calculation `fit_rect_preserving_aspect(available: [f32; 2], frame: [u32; 2]) -> [f32; 2]` (testing 16:9, ultrawide 21:9, and zero-size safety).
+- [ ] **Step 2:** Run `cargo test -p rustcast-app` to verify failure.
+- [ ] **Step 3:** Implement `RustCastApp`:
+  - Top bar: Monitor dropdown, **Start / Stop Capture** button, live **FPS**, **Latency (ms)**, and **Dropped Frames** counters.
+  - Center canvas: Aspect-ratio-preserving live texture updated via `egui::TextureHandle::set` whenever `consumer.take_latest()` yields a frame; requests continuous repaint only while capturing.
+  - Clean shutdown: `Drop` stops active `CaptureSession`.
+- [ ] **Step 4:** Run `cargo test --workspace` and `cargo run --release -p rustcast-app`.
+  - Expected: Native dark window opens instantly (<100 ms), selecting your monitor and clicking **Start Capture** shows smooth 60 FPS live preview with low single-digit millisecond capture-to-display latency.
+- [ ] **Step 5:** Commit: `git commit -m "feat(app): add native egui/wgpu live screen preview"`.
+
+---
+
+## Phase 2: Zero-Copy GPU Scene Compositor & Overlays (MVP #2)
+
+**Goal:** Replace CPU frame copies with a pure GPU scene compositor (`wgpu`) supporting multiple layers (monitors, windows, webcam, images, text) with drag/resize/crop—OBS-style scenes with minimal CPU usage.
+
+- [ ] **Step 2.1:** Create `crates/rustcast-compositor` with a `wgpu` offscreen RGBA8 canvas (1920x1080 @ 60 FPS) registered directly into `egui` via `egui_wgpu::Renderer::register_native_texture`.
+- [ ] **Step 2.2:** Upgrade `rustcast-capture` to expose direct `ID3D11Texture2D` shared handles (`frame.as_raw_texture()`) and add **Window Capture** alongside Monitor Capture.
+- [ ] **Step 2.3:** Add `Scene` and `Layer` models (position, scale, crop, opacity, z-order, visibility toggle) in `rustcast-core` with JSON/TOML save & load.
+- [ ] **Step 2.4:** Add Webcam source (`nokhwa`), static PNG/WebP overlay source (`image`), and GPU shader effects (rounded corners, chroma key / green screen).
+- [ ] **Step 2.5:** Add interactive Scene & Source panels + drag-to-move/resize handles in `rustcast-app`.
+
+---
+
+## Phase 3: Ultra-Low-Latency Audio Engine (MVP #3)
+
+**Goal:** Capture game/desktop audio + microphone with minimal buffer latency and mix them cleanly in real time.
+
+- [ ] **Step 3.1:** Create `crates/rustcast-audio` using Windows **WASAPI** (shared-mode loopback for desktop/game audio + input device capture for mic).
+- [ ] **Step 3.2:** Route each audio source through a lock-free SPSC ring buffer (`ringbuf`) into a dedicated real-time mixer thread (zero allocations on the audio callback thread).
+- [ ] **Step 3.3:** Add per-track gain/volume, mute, peak dB meters, noise gate, and push-to-talk.
+- [ ] **Step 3.4:** Align audio & video packets onto a single shared monotonic master clock (`Instant` origin) so A/V drift stays under ±5 ms over hours.
+
+---
+
+## Phase 4: Hardware NVENC Encoding & Local Recording (MVP #4)
+
+**Goal:** Encode composited video on your **RTX 3070 Ti NVENC** chip (near-zero CPU usage) and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
+
+- [ ] **Step 4.1:** Create `crates/rustcast-encode` wrapping NVIDIA **NVENC** (H.264 & HEVC) configured for Ultra-Low-Latency (`P1`–`P4` presets, zero B-frames, strict CBR/VBR, 1–2 s keyframe interval) plus **Opus** / **AAC** audio encoding.
+- [ ] **Step 4.2:** Feed the compositor's GPU texture directly into NVENC (D3D11/D3D12 interop) to avoid GPU→CPU→GPU roundtrips.
+- [ ] **Step 4.3:** Create `crates/rustcast-output` with a crash-safe fragmented `.mp4` / `.mkv` muxer writing to `D:\Projects\rustcast\recordings`.
+- [ ] **Step 4.4:** Add **Start/Stop Recording** controls and an **Instant Replay Buffer** (keeps the last 30–60 s of compressed packets in RAM and dumps to disk on hotkey).
+
+---
+
+## Phase 5: Sub-Second Streaming (WHIP / WebRTC + RTMP) (MVP #5)
+
+**Goal:** Stream live with ~200–500 ms glass-to-glass delay over **WHIP (WebRTC)**, plus **RTMP/RTMPS** compatibility for Twitch, YouTube, and Kick.
+
+- [ ] **Step 5.1:** Add **WHIP (WebRTC-HTTP Ingestion Protocol)** output (`webrtc` / `str0m` in Rust) sending NVENC H.264 + Opus directly over RTP/UDP with no HLS segment delay.
+- [ ] **Step 5.2:** Test locally against a self-hosted **MediaMTX** or **LiveKit** server on `localhost` to measure true glass-to-glass millisecond latency.
+- [ ] **Step 5.3:** Add **RTMP / RTMPS** output (`rml_rtmp` or native FLV/RTMP muxer) for standard Twitch / YouTube / Kick stream keys.
+- [ ] **Step 5.4:** Add live telemetry bar in `rustcast-app`: upload bitrate (kbps), encoder time (ms), dropped frames, and connection health.
+
+---
+
+## Phase 6: Streamlabs-Style Features & Release Polish (MVP #6)
+
+**Goal:** Make it a daily-driver streaming studio without Electron bloat.
+
+- [ ] **Step 6.1:** Global hotkeys (switch scenes, mute mic, toggle stream/record, save replay clip).
+- [ ] **Step 6.2:** Lightweight native alert/overlay engine (WebSocket listener for Twitch EventSub / StreamElements alerts rendered directly by `wgpu`—no Chromium process).
+- [ ] **Step 6.3:** Profiles, settings persistence, and one-click export/backup of scenes.
+- [ ] **Step 6.4:** Release packaging (`cargo build --release` with LTO) and performance benchmark vs OBS Studio (RAM, CPU %, GPU %, capture-to-stream latency).
