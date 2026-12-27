@@ -1,12 +1,14 @@
 //! Core shared data types, timing primitives, and lock-free frame handoff
 //! for the RustCast zero-input-delay capture and streaming engine.
 
+pub mod clock;
 pub mod mailbox;
 pub mod metrics;
 pub mod scene;
 
 use std::time::Instant;
 
+pub use clock::{MasterClock, MixedAudioPacket};
 pub use mailbox::{FrameConsumer, FrameProducer, LatestFrameMailbox};
 pub use metrics::PipelineMetrics;
 pub use scene::{CanvasPreset, Layer, LayerKind, LayerTransform, Scene};
