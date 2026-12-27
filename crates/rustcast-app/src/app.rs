@@ -2,10 +2,17 @@
 //! + Gaming Mode (0% UI GPU preview pause) + live Windows Graphics Capture preview.
 
 use crate::{icons, layout, theme};
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureId};
+use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_capture::{CaptureSession, list_monitors};
 use rustcast_core::{CaptureSource, FrameConsumer, LatestFrameMailbox, PipelineMetrics};
 use std::time::{Duration, Instant};
+
+struct GpuPreviewTexture {
+    texture: wgpu::Texture,
+    texture_id: TextureId,
+    size: [u32; 2],
+}
 
 struct ChatMessage {
     author: String,
@@ -25,7 +32,8 @@ pub struct RustCastApp {
 
     capture_session: Option<CaptureSession>,
     frame_consumer: Option<FrameConsumer>,
-    preview_texture: Option<TextureHandle>,
+    wgpu_state: Option<RenderState>,
+    gpu_preview: Option<GpuPreviewTexture>,
     last_frame_size: [u32; 2],
     metrics: PipelineMetrics,
     capture_error: Option<String>,
@@ -66,7 +74,8 @@ impl RustCastApp {
             selected_monitor: 0,
             capture_session: None,
             frame_consumer: None,
-            preview_texture: None,
+            wgpu_state: cc.wgpu_render_state.clone(),
+            gpu_preview: None,
             last_frame_size: [1920, 1080],
             metrics: PipelineMetrics::new(60),
             capture_error,
@@ -166,7 +175,7 @@ impl RustCastApp {
         }
     }
 
-    fn poll_latest_frame(&mut self, ctx: &egui::Context) {
+    fn poll_latest_frame(&mut self) {
         if self.gaming_mode || !self.source_display_enabled {
             return;
         }
@@ -177,11 +186,15 @@ impl RustCastApp {
         {
             self.capture_session = None;
             self.frame_consumer = None;
-            self.capture_error = Some("Capture session ended (target closed or disconnected).".to_owned());
+            self.capture_error =
+                Some("Capture session ended (target closed or disconnected).".to_owned());
             return;
         }
 
         let Some(consumer) = &self.frame_consumer else {
+            return;
+        };
+        let Some(wgpu_state) = &self.wgpu_state else {
             return;
         };
 
@@ -190,19 +203,76 @@ impl RustCastApp {
             self.metrics.record_frame(latency_ms);
             self.last_frame_size = [frame.width, frame.height];
 
-            let color_image = ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
+            let needs_realloc = self
+                .gpu_preview
+                .as_ref()
+                .map(|p| p.size != [frame.width, frame.height])
+                .unwrap_or(true);
 
-            match &mut self.preview_texture {
-                Some(handle) => handle.set(color_image, TextureOptions::LINEAR),
-                None => {
-                    let handle =
-                        ctx.load_texture("live_preview", color_image, TextureOptions::LINEAR);
-                    self.preview_texture = Some(handle);
-                }
+            if needs_realloc {
+                let texture = wgpu_state.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rustcast_live_preview"),
+                    size: wgpu::Extent3d {
+                        width: frame.width,
+                        height: frame.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut renderer = wgpu_state.renderer.write();
+                let texture_id = match &self.gpu_preview {
+                    Some(existing) => {
+                        renderer.update_egui_texture_from_wgpu_texture(
+                            &wgpu_state.device,
+                            &view,
+                            wgpu::FilterMode::Linear,
+                            existing.texture_id,
+                        );
+                        existing.texture_id
+                    }
+                    None => renderer.register_native_texture(
+                        &wgpu_state.device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                    ),
+                };
+                self.gpu_preview = Some(GpuPreviewTexture {
+                    texture,
+                    texture_id,
+                    size: [frame.width, frame.height],
+                });
             }
+
+            if let Some(preview) = &self.gpu_preview {
+                wgpu_state.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &preview.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(frame.width * 4),
+                        rows_per_image: Some(frame.height),
+                    },
+                    wgpu::Extent3d {
+                        width: frame.width,
+                        height: frame.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+
+            // Recycle the 8 MB pixel buffer right back to the capture thread (zero heap churn).
+            consumer.recycle_buffer(frame.rgba);
         }
     }
 
@@ -639,6 +709,8 @@ impl RustCastApp {
                                         );
                                     });
                                 });
+                                ui.style_mut().spacing.slider_width =
+                                    (ui.available_width() - 6.0).max(80.0);
                                 ui.add(
                                     egui::Slider::new(&mut self.desktop_volume, 0.0..=1.0)
                                         .show_value(false),
@@ -768,13 +840,13 @@ impl RustCastApp {
                 }
 
                 if self.is_capturing() && self.source_display_enabled {
-                    if let Some(tex) = &self.preview_texture {
+                    if let Some(preview) = &self.gpu_preview {
                         let fitted = layout::fit_rect_preserving_aspect(
                             [avail.x, avail.y],
                             self.last_frame_size,
                         );
                         ui.centered_and_justified(|ui| {
-                            ui.image((tex.id(), egui::vec2(fitted[0], fitted[1])));
+                            ui.image((preview.texture_id, egui::vec2(fitted[0], fitted[1])));
                         });
                     } else {
                         ui.centered_and_justified(|ui| {
@@ -841,7 +913,7 @@ impl RustCastApp {
 
 impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_latest_frame(ui.ctx());
+        self.poll_latest_frame();
 
         self.draw_top_bar(ui);
         self.draw_status_bar(ui);

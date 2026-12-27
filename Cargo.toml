@@ -18,6 +18,9 @@ tracing-subscriber = "0.3"
 windows-capture = "2.0.1"
 eframe = "0.38.1"
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

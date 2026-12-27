@@ -1,4 +1,5 @@
-//! Single-slot latest-frame mailbox so capture never builds a laggy queue.
+//! Single-slot latest-frame mailbox with zero-allocation buffer recycling
+//! so capture never builds a laggy queue or triggers per-frame heap churn.
 
 use crate::VideoFrame;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 struct MailboxInner {
     latest: Mutex<Option<VideoFrame>>,
+    recycled_buffer: Mutex<Option<Vec<u8>>>,
     dropped: AtomicU64,
     preview_paused: AtomicBool,
 }
@@ -30,6 +32,7 @@ impl LatestFrameMailbox {
     pub fn new() -> (FrameProducer, FrameConsumer) {
         let inner = Arc::new(MailboxInner {
             latest: Mutex::new(None),
+            recycled_buffer: Mutex::new(None),
             dropped: AtomicU64::new(0),
             preview_paused: AtomicBool::new(false),
         });
@@ -43,17 +46,41 @@ impl LatestFrameMailbox {
 }
 
 impl FrameProducer {
+    /// Takes a previously recycled pixel buffer to avoid 8 MB heap allocations every frame.
+    pub fn take_recycled_buffer(&self) -> Vec<u8> {
+        let mut pool = self
+            .inner
+            .recycled_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut buf = pool.take().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
     /// Publishes a validated frame into the single slot.
     ///
     /// Returns `false` and leaves the existing frame untouched if `frame` is invalid.
-    /// If an unread frame was already waiting, it is overwritten and `dropped_count` increments.
+    /// If an unread frame was already waiting, it is overwritten, its buffer is recycled,
+    /// and `dropped_count` increments.
     pub fn publish(&self, frame: VideoFrame) -> bool {
         if !frame.is_valid() {
             return false;
         }
-        let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.replace(frame).is_some() {
+        let displaced = {
+            let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
+            slot.replace(frame)
+        };
+        if let Some(old_frame) = displaced {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            let mut pool = self
+                .inner
+                .recycled_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pool.is_none() {
+                *pool = Some(old_frame.rgba);
+            }
         }
         true
     }
@@ -69,6 +96,17 @@ impl FrameConsumer {
     pub fn take_latest(&self) -> Option<VideoFrame> {
         let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
         slot.take()
+    }
+
+    /// Returns a consumed pixel buffer to the producer for reuse on the next frame.
+    pub fn recycle_buffer(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let mut pool = self
+            .inner
+            .recycled_buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pool = Some(buf);
     }
 
     /// Total frames overwritten before being consumed.
@@ -152,5 +190,18 @@ mod tests {
         assert!(rx.is_preview_paused());
         rx.set_preview_paused(false);
         assert!(!tx.is_preview_paused());
+    }
+
+    #[test]
+    fn recycled_buffer_reuses_allocation_capacity() {
+        let (tx, rx) = LatestFrameMailbox::new();
+        let buf = Vec::with_capacity(4096);
+        let expected_ptr = buf.as_ptr();
+        rx.recycle_buffer(buf);
+
+        let reused = tx.take_recycled_buffer();
+        assert_eq!(reused.capacity(), 4096);
+        assert_eq!(reused.as_ptr(), expected_ptr);
+        assert!(reused.is_empty());
     }
 }

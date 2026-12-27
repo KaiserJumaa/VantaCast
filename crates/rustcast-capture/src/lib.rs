@@ -1,7 +1,7 @@
 //! Windows Graphics Capture (WGC) session management for RustCast.
 
 use rustcast_core::{CaptureSource, FrameProducer, VideoFrame};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
@@ -117,10 +117,13 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             .map_err(|e| CaptureError::FrameFailed(e.to_string()))?;
         let packed = buffer.as_nopadding_buffer(&mut self.scratch);
 
+        let mut rgba = self.producer.take_recycled_buffer();
+        rgba.extend_from_slice(packed);
+
         let video_frame = VideoFrame {
             width,
             height,
-            rgba: packed.to_vec(),
+            rgba,
             captured_at,
         };
         self.producer.publish(video_frame);
@@ -161,7 +164,7 @@ impl CaptureSession {
             CursorCaptureSettings::WithCursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16)),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             producer,
