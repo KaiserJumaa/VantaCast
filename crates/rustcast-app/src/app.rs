@@ -6,9 +6,63 @@ use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureId};
 use eframe::egui_wgpu::{RenderState, wgpu};
+use rustcast_audio::{
+    AudioDeviceInfo, AudioDeviceKind, AudioMeterStream, linear_to_meter_level, list_devices,
+    smooth_meter,
+};
 use rustcast_capture::{CaptureSession, list_monitors};
 use rustcast_core::{CaptureSource, FrameConsumer, LatestFrameMailbox, PipelineMetrics};
 use std::time::{Duration, Instant};
+
+struct AudioTrack {
+    id: u64,
+    label: String,
+    kind: AudioDeviceKind,
+    /// `None` means Windows System Default for this kind.
+    selected_device_id: Option<String>,
+    volume: f32,
+    muted: bool,
+    smoothed_meter: f32,
+    stream: Option<AudioMeterStream>,
+}
+
+impl AudioTrack {
+    fn new(id: u64, label: String, kind: AudioDeviceKind, device_id: Option<String>, volume: f32) -> Self {
+        let stream = AudioMeterStream::start(kind, device_id.clone()).ok();
+        Self {
+            id,
+            label,
+            kind,
+            selected_device_id: device_id,
+            volume,
+            muted: false,
+            smoothed_meter: 0.0,
+            stream,
+        }
+    }
+
+    fn restart_stream(&mut self) {
+        if let Some(s) = self.stream.take() {
+            s.stop();
+        }
+        self.smoothed_meter = 0.0;
+        self.stream = AudioMeterStream::start(self.kind, self.selected_device_id.clone()).ok();
+    }
+
+    fn update_meter(&mut self, dt_secs: f32) {
+        let raw_peak = if self.muted {
+            0.0
+        } else {
+            self.stream
+                .as_ref()
+                .map(AudioMeterStream::peak_linear)
+                .unwrap_or(0.0)
+                * self.volume
+        };
+        let target = linear_to_meter_level(raw_peak);
+        self.smoothed_meter = smooth_meter(self.smoothed_meter, target, dt_secs);
+    }
+}
 
 struct GpuPreviewTexture {
     texture: wgpu::Texture,
@@ -52,9 +106,12 @@ pub struct RustCastApp {
     source_border_enabled: bool,
     source_overlay_enabled: bool,
 
-    // Audio mixer placeholder state (wired to WASAPI in Phase 3)
-    desktop_volume: f32,
-    mic_volume: f32,
+    // Live WASAPI Audio Mixer state (multiple outputs + multiple microphones)
+    output_devices: Vec<AudioDeviceInfo>,
+    input_devices: Vec<AudioDeviceInfo>,
+    audio_tracks: Vec<AudioTrack>,
+    next_track_id: u64,
+    last_meter_tick: Instant,
     status_toast: Option<(String, Instant)>,
 
     // Creator rail (Activity Feed + Live Chat)
@@ -72,6 +129,26 @@ impl RustCastApp {
             Ok(list) => (list, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
         };
+
+        let output_devices = list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
+        let input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
+
+        let audio_tracks = vec![
+            AudioTrack::new(
+                1,
+                "Desktop Audio".to_owned(),
+                AudioDeviceKind::OutputLoopback,
+                None,
+                0.85,
+            ),
+            AudioTrack::new(
+                2,
+                "Microphone".to_owned(),
+                AudioDeviceKind::InputMic,
+                None,
+                0.90,
+            ),
+        ];
 
         Self {
             monitors,
@@ -96,8 +173,11 @@ impl RustCastApp {
             source_cam_enabled: true,
             source_border_enabled: true,
             source_overlay_enabled: true,
-            desktop_volume: 0.82,
-            mic_volume: 0.90,
+            output_devices,
+            input_devices,
+            audio_tracks,
+            next_track_id: 3,
+            last_meter_tick: Instant::now(),
             status_toast: None,
             activities: vec![
                 ActivityEvent {
@@ -326,6 +406,10 @@ impl RustCastApp {
 
                     if ui.button("Refresh").clicked() {
                         self.refresh_monitors();
+                        self.output_devices =
+                            list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
+                        self.input_devices =
+                            list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -596,8 +680,8 @@ impl RustCastApp {
     fn draw_obs_bottom_docks(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("obs_docks")
             .resizable(true)
-            .default_size(214.0)
-            .size_range(190.0..=300.0)
+            .default_size(242.0)
+            .size_range(205.0..=340.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -752,7 +836,7 @@ impl RustCastApp {
                         },
                     );
 
-                    // Dock 3: Audio Mixer (OBS style)
+                    // Dock 3: Live WASAPI Audio Mixer (multiple outputs + multiple microphones)
                     ui.allocate_ui_with_layout(
                         egui::vec2(w_audio, avail_h),
                         egui::Layout::top_down(egui::Align::Min),
@@ -773,37 +857,139 @@ impl RustCastApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new("WASAPI 48kHz")
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(theme::MUTED),
-                                            );
+                                            if ui
+                                                .small_button("+ Audio")
+                                                .on_hover_text("Add another desktop/output audio track")
+                                                .clicked()
+                                            {
+                                                let count = self
+                                                    .audio_tracks
+                                                    .iter()
+                                                    .filter(|t| t.kind == AudioDeviceKind::OutputLoopback)
+                                                    .count()
+                                                    + 1;
+                                                let id = self.next_track_id;
+                                                self.next_track_id += 1;
+                                                self.audio_tracks.push(AudioTrack::new(
+                                                    id,
+                                                    format!("Audio Output {}", count),
+                                                    AudioDeviceKind::OutputLoopback,
+                                                    None,
+                                                    0.85,
+                                                ));
+                                            }
+                                            if ui
+                                                .small_button("+ Mic")
+                                                .on_hover_text("Add another microphone input track")
+                                                .clicked()
+                                            {
+                                                let count = self
+                                                    .audio_tracks
+                                                    .iter()
+                                                    .filter(|t| t.kind == AudioDeviceKind::InputMic)
+                                                    .count()
+                                                    + 1;
+                                                let id = self.next_track_id;
+                                                self.next_track_id += 1;
+                                                self.audio_tracks.push(AudioTrack::new(
+                                                    id,
+                                                    format!("Microphone {}", count),
+                                                    AudioDeviceKind::InputMic,
+                                                    None,
+                                                    0.90,
+                                                ));
+                                            }
                                         },
                                     );
                                 });
                                 ui.separator();
 
-                                // Static idle level preview until Phase 3 live WASAPI meters
-                                let idle_desktop = if self.is_capturing() { 0.62 } else { 0.0 };
-                                let idle_mic = if self.is_capturing() { 0.44 } else { 0.0 };
+                                let mut remove_idx: Option<usize> = None;
+                                let scroll_h = (inner_h - 30.0).max(90.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("audio_mixer_scroll")
+                                    .max_height(scroll_h)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        let can_remove_any = self.audio_tracks.len() > 1;
 
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                widgets::audio_channel(
-                                    ui,
-                                    IconKind::Speaker,
-                                    "Desktop Audio",
-                                    &mut self.desktop_volume,
-                                    idle_desktop,
-                                );
-                                ui.add_space(6.0);
-                                widgets::audio_channel(
-                                    ui,
-                                    IconKind::Mic,
-                                    "Microphone",
-                                    &mut self.mic_volume,
-                                    idle_mic,
-                                );
+                                        for (idx, track) in self.audio_tracks.iter_mut().enumerate()
+                                        {
+                                            let icon = match track.kind {
+                                                AudioDeviceKind::OutputLoopback => IconKind::Speaker,
+                                                AudioDeviceKind::InputMic => IconKind::Mic,
+                                            };
+
+                                            if widgets::audio_channel_controls(
+                                                ui,
+                                                icon,
+                                                &track.label,
+                                                &mut track.volume,
+                                                &mut track.muted,
+                                                track.smoothed_meter,
+                                                can_remove_any && idx >= 2,
+                                            ) {
+                                                remove_idx = Some(idx);
+                                            }
+
+                                            // Compact device picker right under the slider
+                                            let devices = match track.kind {
+                                                AudioDeviceKind::OutputLoopback => {
+                                                    &self.output_devices
+                                                }
+                                                AudioDeviceKind::InputMic => &self.input_devices,
+                                            };
+                                            let selected_label = match &track.selected_device_id {
+                                                None => "System Default".to_owned(),
+                                                Some(id) => devices
+                                                    .iter()
+                                                    .find(|d| &d.id == id)
+                                                    .map(|d| d.name.clone())
+                                                    .unwrap_or_else(|| "Selected Device".to_owned()),
+                                            };
+
+                                            let mut changed = false;
+                                            egui::ComboBox::from_id_salt(("audio_dev", track.id))
+                                                .width((ui.available_width() - 2.0).max(100.0))
+                                                .selected_text(
+                                                    RichText::new(selected_label)
+                                                        .size(11.0)
+                                                        .color(theme::MUTED),
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut track.selected_device_id,
+                                                            None,
+                                                            "System Default",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                    for dev in devices {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut track.selected_device_id,
+                                                                Some(dev.id.clone()),
+                                                                &dev.name,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            if changed {
+                                                track.restart_stream();
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+
+                                if let Some(idx) = remove_idx {
+                                    self.audio_tracks.remove(idx);
+                                }
                             });
                         },
                     );
@@ -1058,20 +1244,33 @@ impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_latest_frame();
 
+        let now = Instant::now();
+        let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
+        self.last_meter_tick = now;
+        if !self.gaming_mode {
+            for track in &mut self.audio_tracks {
+                track.update_meter(dt_secs);
+            }
+        }
+
         self.draw_top_bar(ui);
         self.draw_status_bar(ui);
         self.draw_creator_rail(ui);
         self.draw_obs_bottom_docks(ui);
         self.draw_viewport(ui);
 
-        // Zero-input-delay rule: only request continuous repaints while actively
-        // previewing a live stream (or showing a temporary alert/toast). Idle & Gaming Mode
-        // sleep at 0% GPU/CPU until user interaction.
-        if (self.is_capturing() && !self.gaming_mode && self.source_display_enabled)
-            || self.alert_until.is_some()
-            || self.status_toast.is_some()
-        {
-            ui.ctx().request_repaint();
+        // Zero-input-delay rule: Gaming Mode halts ALL UI repaints (0% GPU/CPU).
+        // When Gaming Mode is off, repaint at full speed during live preview,
+        // or at a gentle 30 Hz so live WASAPI audio meters stay responsive.
+        if !self.gaming_mode {
+            if (self.is_capturing() && self.source_display_enabled)
+                || self.alert_until.is_some()
+                || self.status_toast.is_some()
+            {
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
         }
     }
 }
@@ -1079,5 +1278,6 @@ impl eframe::App for RustCastApp {
 impl Drop for RustCastApp {
     fn drop(&mut self) {
         self.stop_capture();
+        self.audio_tracks.clear();
     }
 }

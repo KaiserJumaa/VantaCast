@@ -111,41 +111,115 @@ pub fn source_row(ui: &mut egui::Ui, icon: IconKind, name: &str, enabled: &mut b
     resp
 }
 
-/// Sleek studio audio channel: icon + label + dB readout, segmented VU meter bar, and slim slider.
-pub fn audio_channel(
+/// Sleek studio audio channel: clickable mute icon, label, dB readout, optional remove,
+/// device picker slot, live segmented VU meter bar, and slim solid-cyan slider.
+#[allow(clippy::too_many_arguments)]
+pub fn audio_channel_controls(
     ui: &mut egui::Ui,
     icon: IconKind,
     label: &str,
     volume: &mut f32,
+    muted: &mut bool,
     meter_level: f32,
-) {
+    can_remove: bool,
+) -> bool {
     let width = ui.available_width();
+    let mut remove_clicked = false;
 
-    // Header row: icon + label on left, dB on right
+    // Header row: clickable mute icon + label on left, dB + optional remove on right
     let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+
+    let mute_hit = Rect::from_min_size(hdr_rect.min, Vec2::new(18.0, 18.0));
+    let mute_resp = ui.interact(
+        mute_hit,
+        ui.scope_id().with(label).with("mute"),
+        Sense::click(),
+    );
+    if mute_resp.clicked() {
+        *muted = !*muted;
+    }
+
+    let right_margin = if can_remove { 20.0 } else { 0.0 };
+    if can_remove {
+        let rm_hit = Rect::from_min_size(
+            Pos2::new(hdr_rect.right() - 16.0, hdr_rect.top() + 1.0),
+            Vec2::splat(16.0),
+        );
+        let rm_resp = ui.interact(
+            rm_hit,
+            ui.scope_id().with(label).with("rm"),
+            Sense::click(),
+        );
+        if rm_resp.clicked() {
+            remove_clicked = true;
+        }
+        let rm_col = if rm_resp.hovered() {
+            theme::LIVE
+        } else {
+            theme::MUTED
+        };
+        let p = ui.painter();
+        p.line_segment(
+            [
+                Pos2::new(rm_hit.left() + 4.0, rm_hit.top() + 4.0),
+                Pos2::new(rm_hit.right() - 4.0, rm_hit.bottom() - 4.0),
+            ],
+            Stroke::new(1.3, rm_col),
+        );
+        p.line_segment(
+            [
+                Pos2::new(rm_hit.right() - 4.0, rm_hit.top() + 4.0),
+                Pos2::new(rm_hit.left() + 4.0, rm_hit.bottom() - 4.0),
+            ],
+            Stroke::new(1.3, rm_col),
+        );
+    }
+
     let p = ui.painter();
-    let ic_rect = Rect::from_center_size(Pos2::new(hdr_rect.left() + 7.0, hdr_rect.center().y), Vec2::splat(13.0));
-    icons::paint(p, ic_rect, icon, theme::MUTED);
+    let ic_rect = Rect::from_center_size(
+        Pos2::new(hdr_rect.left() + 7.0, hdr_rect.center().y),
+        Vec2::splat(13.0),
+    );
+    let ic_color = if *muted {
+        theme::LIVE
+    } else if mute_resp.hovered() {
+        theme::ACCENT
+    } else {
+        theme::MUTED
+    };
+    icons::paint(p, ic_rect, icon, ic_color);
+    if *muted {
+        p.line_segment(
+            [
+                Pos2::new(ic_rect.left(), ic_rect.top()),
+                Pos2::new(ic_rect.right(), ic_rect.bottom()),
+            ],
+            Stroke::new(1.5, theme::LIVE),
+        );
+    }
+
     p.text(
         Pos2::new(hdr_rect.left() + 20.0, hdr_rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.5),
-        theme::INK,
+        FontId::proportional(12.0),
+        if *muted { theme::MUTED } else { theme::INK },
     );
 
-    let db_text = if *volume <= 0.005 {
+    let db_text = if *muted {
+        "MUTED".to_owned()
+    } else if *volume <= 0.005 {
         "-inf dB".to_owned()
     } else {
         let db = 20.0 * volume.log10();
         format!("{:+.1} dB", db)
     };
     p.text(
-        Pos2::new(hdr_rect.right(), hdr_rect.center().y),
+        Pos2::new(hdr_rect.right() - right_margin, hdr_rect.center().y),
         Align2::RIGHT_CENTER,
         db_text,
-        FontId::monospace(11.5),
-        theme::MUTED,
+        FontId::monospace(11.0),
+        if *muted { theme::LIVE } else { theme::MUTED },
     );
 
     // VU meter bar (sleek 5px pill with emerald -> cyan -> amber zones)
@@ -153,17 +227,22 @@ pub fn audio_channel(
     let p = ui.painter();
     p.rect_filled(meter_rect, CornerRadius::same(3), theme::BG_DEEP);
 
-    let clamped = (meter_level * *volume).clamp(0.0, 1.0);
+    let clamped = if *muted {
+        0.0
+    } else {
+        meter_level.clamp(0.0, 1.0)
+    };
     if clamped > 0.01 {
         let fill_w = meter_rect.width() * clamped;
-        let g_end = (meter_rect.width() * 0.58).min(fill_w);
+        let g_end = (meter_rect.width() * 0.62).min(fill_w);
         if g_end > 0.0 {
             let r = Rect::from_min_size(meter_rect.min, Vec2::new(g_end, meter_rect.height()));
             p.rect_filled(r, CornerRadius::same(3), theme::OK);
         }
-        if fill_w > meter_rect.width() * 0.55 {
-            let c_start = meter_rect.left() + meter_rect.width() * 0.55;
-            let c_end = (meter_rect.left() + meter_rect.width() * 0.85).min(meter_rect.left() + fill_w);
+        if fill_w > meter_rect.width() * 0.58 {
+            let c_start = meter_rect.left() + meter_rect.width() * 0.58;
+            let c_end = (meter_rect.left() + meter_rect.width() * 0.86)
+                .min(meter_rect.left() + fill_w);
             if c_end > c_start {
                 let r = Rect::from_min_max(
                     Pos2::new(c_start, meter_rect.top()),
@@ -172,8 +251,8 @@ pub fn audio_channel(
                 p.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
             }
         }
-        if fill_w > meter_rect.width() * 0.83 {
-            let w_start = meter_rect.left() + meter_rect.width() * 0.83;
+        if fill_w > meter_rect.width() * 0.84 {
+            let w_start = meter_rect.left() + meter_rect.width() * 0.84;
             let w_end = meter_rect.left() + fill_w;
             let r = Rect::from_min_max(
                 Pos2::new(w_start, meter_rect.top()),
@@ -184,13 +263,16 @@ pub fn audio_channel(
     }
 
     // Custom slim slider (4px track + solid cyan thumb)
-    let (sl_rect, sl_resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+    let (sl_rect, sl_resp) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::click_and_drag());
     if (sl_resp.clicked() || sl_resp.dragged())
         && let Some(pos) = sl_resp.interact_pointer_pos()
     {
         let pad = 6.0;
         let t = ((pos.x - (sl_rect.left() + pad)) / (sl_rect.width() - pad * 2.0)).clamp(0.0, 1.0);
         *volume = t;
+        if t > 0.0 && *muted {
+            *muted = false;
+        }
     }
 
     let p = ui.painter();
@@ -204,24 +286,27 @@ pub fn audio_channel(
     );
     p.rect_filled(track_rect, CornerRadius::same(2), theme::ELEVATED);
 
+    let active_col = if *muted { theme::MUTED } else { theme::ACCENT };
     let thumb_x = track_left + (track_right - track_left) * volume.clamp(0.0, 1.0);
     let active_track = Rect::from_min_max(
         Pos2::new(track_left, track_y - 2.0),
         Pos2::new(thumb_x, track_y + 2.0),
     );
-    p.rect_filled(active_track, CornerRadius::same(2), theme::ACCENT);
+    p.rect_filled(active_track, CornerRadius::same(2), active_col);
 
     let thumb_r = if sl_resp.hovered() || sl_resp.dragged() {
-        6.5
+        6.0
     } else {
-        5.5
+        5.0
     };
-    p.circle_filled(Pos2::new(thumb_x, track_y), thumb_r, theme::ACCENT);
+    p.circle_filled(Pos2::new(thumb_x, track_y), thumb_r, active_col);
     p.circle_stroke(
         Pos2::new(thumb_x, track_y),
         thumb_r,
         Stroke::new(1.5, theme::BG_DEEP),
     );
+
+    remove_clicked
 }
 
 #[derive(Debug, Clone, Copy)]

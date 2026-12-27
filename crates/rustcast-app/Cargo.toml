@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 eframe.workspace = true
+rustcast-audio = { path = "../rustcast-audio" }
 rustcast-capture = { path = "../rustcast-capture" }
 rustcast-core = { path = "../rustcast-core" }
 tracing.workspace = true
