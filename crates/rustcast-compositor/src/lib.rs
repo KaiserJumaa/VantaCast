@@ -2,6 +2,10 @@
 //! Composites multiple display/window capture layers, image overlays, and solid backdrops
 //! directly on the GPU in a single render pass with rounded corners and alpha blending.
 
+pub mod readback;
+
+pub use readback::{CanvasReadback, aligned_bytes_per_row, strip_row_padding};
+
 use bytemuck::{Pod, Zeroable};
 use rustcast_core::{Layer, LayerKind, Scene};
 use std::collections::HashMap;
