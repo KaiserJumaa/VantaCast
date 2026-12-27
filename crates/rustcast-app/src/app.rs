@@ -81,12 +81,14 @@ pub struct RustCastApp {
     readback_scratch: Vec<u8>,
     canvas_preset: CanvasPreset,
 
-    // Hardware Recording & 30s Instant Replay (D:\Projects\rustcast\recordings)
+    // Hardware Recording & Save Last 30s Clip (D:\Projects\rustcast\recordings)
     master_clock: MasterClock,
     hw_encoder_name: String,
     recordings_dir: PathBuf,
     recording_session: Option<RecordingSession>,
+    recording_audio_sink_id: Option<u64>,
     replay_session: Option<RecordingSession>,
+    replay_audio_sink_id: Option<u64>,
     replay_temp_path: Option<PathBuf>,
 
     // Per-layer live WGC capture sessions
@@ -287,7 +289,9 @@ impl RustCastApp {
             hw_encoder_name,
             recordings_dir,
             recording_session: None,
+            recording_audio_sink_id: None,
             replay_session: None,
+            replay_audio_sink_id: None,
             replay_temp_path: None,
             capturing_enabled: false,
             active_captures: HashMap::new(),
@@ -415,10 +419,17 @@ impl RustCastApp {
         let dim = self.canvas_preset.dimensions();
         let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
         let out_path = make_timestamped_mp4_path(&self.recordings_dir, "rustcast");
-        let audio_rx = self.audio_mixer.as_ref().map(AudioMixer::attach_sink);
+        let (sink_id, audio_rx) = match &self.audio_mixer {
+            Some(m) => {
+                let (id, rx) = m.attach_sink();
+                (Some(id), Some(rx))
+            }
+            None => (None, None),
+        };
 
         match RecordingSession::start(out_path.clone(), cfg, audio_rx) {
             Ok(session) => {
+                self.recording_audio_sink_id = sink_id;
                 self.recording_session = Some(session);
                 self.toast(format!(
                     "Recording started ({})",
@@ -426,16 +437,21 @@ impl RustCastApp {
                 ));
             }
             Err(err) => {
+                if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                    m.detach_sink(id);
+                }
                 self.capture_error = Some(format!("Failed to start recording: {err}"));
             }
         }
     }
 
     fn stop_recording(&mut self) {
+        if let Some(id) = self.recording_audio_sink_id.take()
+            && let Some(mixer) = &self.audio_mixer
+        {
+            mixer.detach_sink(id);
+        }
         if let Some(session) = self.recording_session.take() {
-            if let Some(mixer) = &self.audio_mixer {
-                mixer.detach_sink();
-            }
             match session.stop() {
                 Ok(path) => {
                     let name = path
@@ -469,36 +485,42 @@ impl RustCastApp {
         }
         let dim = self.canvas_preset.dimensions();
         let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
-        let temp_path = make_timestamped_mp4_path(&self.recordings_dir, ".replay_buf");
-        let audio_rx = if self.recording_session.is_none() {
-            self.audio_mixer.as_ref().map(AudioMixer::attach_sink)
-        } else {
-            None
+        let temp_path = make_timestamped_mp4_path(&self.recordings_dir, ".clip_buf");
+        let (sink_id, audio_rx) = match &self.audio_mixer {
+            Some(m) => {
+                let (id, rx) = m.attach_sink();
+                (Some(id), Some(rx))
+            }
+            None => (None, None),
         };
 
         match RecordingSession::start(temp_path.clone(), cfg, audio_rx) {
             Ok(session) => {
+                self.replay_audio_sink_id = sink_id;
                 self.replay_temp_path = Some(temp_path);
                 self.replay_session = Some(session);
-                self.toast("Replay Buffer armed — click again to save clip!");
+                self.toast("Save Last 30s enabled — click Save Last 30s anytime!");
             }
             Err(err) => {
-                self.capture_error = Some(format!("Replay Buffer error: {err}"));
+                if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                    m.detach_sink(id);
+                }
+                self.capture_error = Some(format!("Clip buffer error: {err}"));
             }
         }
     }
 
     fn save_replay_clip(&mut self) {
+        if let Some(id) = self.replay_audio_sink_id.take()
+            && let Some(mixer) = &self.audio_mixer
+        {
+            mixer.detach_sink(id);
+        }
         if let Some(session) = self.replay_session.take() {
-            if self.recording_session.is_none()
-                && let Some(mixer) = &self.audio_mixer
-            {
-                mixer.detach_sink();
-            }
             let temp_path = self.replay_temp_path.take();
             match session.stop() {
                 Ok(finished_tmp) => {
-                    let final_path = make_timestamped_mp4_path(&self.recordings_dir, "replay");
+                    let final_path = make_timestamped_mp4_path(&self.recordings_dir, "clip30s");
                     let saved = if std::fs::rename(&finished_tmp, &final_path).is_ok() {
                         final_path
                     } else {
@@ -507,25 +529,24 @@ impl RustCastApp {
                     let name = saved
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("replay.mp4")
+                        .unwrap_or("clip30s.mp4")
                         .to_owned();
-                    self.toast(format!("Saved replay clip: {}", name));
+                    self.toast(format!("Saved clip: {}", name));
                     self.activities.insert(
                         0,
                         ActivityEvent {
-                            user: "Replay".to_owned(),
+                            user: "Clip".to_owned(),
                             action: format!("Saved {}", name),
                             age: "now".to_owned(),
                         },
                     );
-                    // Immediately re-arm a fresh rolling replay buffer
                     self.arm_replay_buffer();
                 }
                 Err(err) => {
                     if let Some(p) = temp_path {
                         let _ = std::fs::remove_file(p);
                     }
-                    self.capture_error = Some(format!("Replay save failed: {err}"));
+                    self.capture_error = Some(format!("Clip save failed: {err}"));
                 }
             }
         } else {
@@ -534,6 +555,11 @@ impl RustCastApp {
     }
 
     fn stop_replay_buffer_discard(&mut self) {
+        if let Some(id) = self.replay_audio_sink_id.take()
+            && let Some(mixer) = &self.audio_mixer
+        {
+            mixer.detach_sink(id);
+        }
         if let Some(session) = self.replay_session.take() {
             let _ = session.stop();
         }
@@ -550,6 +576,8 @@ impl RustCastApp {
     }
 
     fn stop_capture(&mut self) {
+        self.stop_recording();
+        self.stop_replay_buffer_discard();
         self.capturing_enabled = false;
         for (_, cap) in self.active_captures.drain() {
             cap.session.stop();
@@ -844,7 +872,8 @@ impl RustCastApp {
                             });
                     }
 
-                    if self.replay_session.is_some() {
+                    if let Some(rep) = &self.replay_session {
+                        let secs = (rep.stats().elapsed_secs as u32).min(30);
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
                             .stroke(Stroke::new(1.0, theme::WARN))
@@ -852,7 +881,7 @@ impl RustCastApp {
                             .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new("REPLAY ARMED")
+                                    RichText::new(format!("CLIP READY · {}s", secs))
                                         .monospace()
                                         .strong()
                                         .size(11.0)
@@ -1762,25 +1791,53 @@ impl RustCastApp {
                                     }
                                 }
 
-                                let replay_armed = self.replay_session.is_some();
-                                if widgets::studio_button(
+                                if let Some(rep) = &self.replay_session {
+                                    let secs = (rep.stats().elapsed_secs as u32).min(30);
+                                    let mut do_save = false;
+                                    let mut do_off = false;
+                                    ui.horizontal(|ui| {
+                                        let save_w = (ui.available_width() - 36.0).max(80.0);
+                                        ui.allocate_ui(egui::vec2(save_w, 26.0), |ui| {
+                                            if widgets::studio_button(
+                                                ui,
+                                                &format!("Save Last 30s ({}s)", secs),
+                                                None,
+                                                StudioButtonStyle::ActiveWarn,
+                                                26.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                do_save = true;
+                                            }
+                                        });
+                                        if widgets::studio_button(
+                                            ui,
+                                            "Off",
+                                            None,
+                                            StudioButtonStyle::Subtle,
+                                            26.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            do_off = true;
+                                        }
+                                    });
+                                    if do_save {
+                                        self.save_replay_clip();
+                                    } else if do_off {
+                                        self.stop_replay_buffer_discard();
+                                        self.toast("Save Last 30s turned off");
+                                    }
+                                } else if widgets::studio_button(
                                     ui,
-                                    if replay_armed {
-                                        "Save Replay Clip"
-                                    } else {
-                                        "Start Replay Buffer"
-                                    },
+                                    "Enable Save Last 30s",
                                     None,
-                                    if replay_armed {
-                                        StudioButtonStyle::ActiveWarn
-                                    } else {
-                                        StudioButtonStyle::Subtle
-                                    },
+                                    StudioButtonStyle::Subtle,
                                     26.0,
                                 )
                                 .clicked()
                                 {
-                                    self.save_replay_clip();
+                                    self.arm_replay_buffer();
                                 }
 
                                 if widgets::studio_button(

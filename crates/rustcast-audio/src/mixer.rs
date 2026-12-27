@@ -6,7 +6,7 @@ use ringbuf::traits::{Consumer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use rustcast_core::{MasterClock, MixedAudioPacket};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -82,13 +82,16 @@ impl Drop for ActiveTrackState {
     }
 }
 
+type AudioSinkList = Arc<Mutex<Vec<(u64, SyncSender<MixedAudioPacket>)>>>;
+
 /// Real-time 48 kHz stereo mixer combining all desktop loopback & microphone tracks
 /// via lock-free SPSC ring buffers onto a single synchronized [`MasterClock`].
 pub struct AudioMixer {
     tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>>,
     controls: Arc<Mutex<HashMap<u64, Arc<TrackControl>>>>,
     master_peak_bits: Arc<AtomicU32>,
-    packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>>,
+    packet_sinks: AudioSinkList,
+    next_sink_id: AtomicU64,
     stop_flag: Arc<AtomicBool>,
     mixer_thread: Option<JoinHandle<()>>,
 }
@@ -100,19 +103,18 @@ impl AudioMixer {
         let controls: Arc<Mutex<HashMap<u64, Arc<TrackControl>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let master_peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
-        let packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>> =
-            Arc::new(Mutex::new(None));
+        let packet_sinks: AudioSinkList = Arc::new(Mutex::new(Vec::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let tracks_bg = Arc::clone(&tracks);
         let peak_bg = Arc::clone(&master_peak_bits);
-        let sink_bg = Arc::clone(&packet_sink);
+        let sinks_bg = Arc::clone(&packet_sinks);
         let stop_bg = Arc::clone(&stop_flag);
 
         let mixer_thread = thread::Builder::new()
             .name("rustcast-audio-mixer".to_owned())
             .spawn(move || {
-                run_mixer_loop(clock, tracks_bg, peak_bg, sink_bg, stop_bg);
+                run_mixer_loop(clock, tracks_bg, peak_bg, sinks_bg, stop_bg);
             })
             .map_err(|e| AudioError::InitFailed(e.to_string()))?;
 
@@ -120,7 +122,8 @@ impl AudioMixer {
             tracks,
             controls,
             master_peak_bits,
-            packet_sink,
+            packet_sinks,
+            next_sink_id: AtomicU64::new(1),
             stop_flag,
             mixer_thread: Some(mixer_thread),
         })
@@ -233,15 +236,23 @@ impl AudioMixer {
         f32::from_bits(self.master_peak_bits.load(Ordering::Relaxed))
     }
 
-    /// Attaches a bounded downstream receiver (e.g., Phase 4 AAC/Opus encoder) for mixed 20 ms packets.
-    pub fn attach_sink(&self) -> mpsc::Receiver<MixedAudioPacket> {
+    /// Attaches an independent downstream receiver (Recording, Save Last 30s, RTMP Stream)
+    /// so multiple outputs can receive mixed 48 kHz audio simultaneously without conflict.
+    pub fn attach_sink(&self) -> (u64, mpsc::Receiver<MixedAudioPacket>) {
+        let id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(32);
-        *self.packet_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        rx
+        self.packet_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, tx));
+        (id, rx)
     }
 
-    pub fn detach_sink(&self) {
-        *self.packet_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    pub fn detach_sink(&self, sink_id: u64) {
+        self.packet_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != sink_id);
     }
 }
 
@@ -263,7 +274,7 @@ fn run_mixer_loop(
     clock: MasterClock,
     tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>>,
     master_peak_bits: Arc<AtomicU32>,
-    packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>>,
+    packet_sinks: AudioSinkList,
     stop_flag: Arc<AtomicBool>,
 ) {
     let tick = Duration::from_millis(20);
@@ -334,15 +345,18 @@ fn run_mixer_loop(
         }
         master_peak_bits.store(master_peak.to_bits(), Ordering::Relaxed);
 
-        let sink_guard = packet_sink.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = sink_guard.as_ref() {
-            let pkt = MixedAudioPacket {
-                pts_us: clock.now_pts_us(),
-                sample_rate: MIXER_SAMPLE_RATE,
-                channels: MIXER_CHANNELS,
-                samples: master_buf.clone(),
-            };
-            let _ = tx.try_send(pkt);
+        let mut sinks = packet_sinks.lock().unwrap_or_else(|e| e.into_inner());
+        if !sinks.is_empty() {
+            let pts_us = clock.now_pts_us();
+            sinks.retain(|(_, tx)| {
+                let pkt = MixedAudioPacket {
+                    pts_us,
+                    sample_rate: MIXER_SAMPLE_RATE,
+                    channels: MIXER_CHANNELS,
+                    samples: master_buf.clone(),
+                };
+                !matches!(tx.try_send(pkt), Err(mpsc::TrySendError::Disconnected(_)))
+            });
         }
     }
 }
