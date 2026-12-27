@@ -1,0 +1,25 @@
+//! Hardware video (NVIDIA NVENC / AMD AMF / Intel QuickSync) and AAC audio encoding
+//! via Windows Media Foundation for RustCast.
+
+pub mod convert;
+pub mod mf_writer;
+
+pub use convert::{f32_pcm_to_i16_le, pack_u64, rgba_to_nv12};
+pub use mf_writer::{Mp4EncoderConfig, Mp4HardwareWriter, detect_hardware_h264_encoder};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum EncodeError {
+    #[error("video dimensions {width}x{height} must be non-zero and even")]
+    InvalidDimensions { width: u32, height: u32 },
+
+    #[error("invalid frame buffer length: expected {expected}, got {actual}")]
+    InvalidFrameBuffer { expected: usize, actual: usize },
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
+    #[error("Windows Media Foundation error: {0}")]
+    MediaFoundation(String),
+}
