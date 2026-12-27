@@ -1,0 +1,12 @@
+[package]
+name = "rustcast-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+image.workspace = true
+rustcast-core = { path = "../rustcast-core" }
+thiserror.workspace = true
+wgpu.workspace = true

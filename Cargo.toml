@@ -4,6 +4,7 @@ members = [
     "crates/rustcast-core",
     "crates/rustcast-capture",
     "crates/rustcast-audio",
+    "crates/rustcast-compositor",
     "crates/rustcast-app",
 ]
 
@@ -19,6 +20,9 @@ tracing-subscriber = "0.3"
 windows-capture = "2.0.1"
 eframe = "0.38.1"
 wasapi = "0.28.0"
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [profile.dev.package."*"]
 opt-level = 2
