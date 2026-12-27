@@ -21,13 +21,20 @@ use rustcast_capture::{
     CaptureSession, ThumbnailImage, WindowTarget, capture_monitor_thumbnail,
     capture_window_thumbnail, list_monitors, list_windows,
 };
+use rustcast_chat::{
+    ChatEvent, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent, UnifiedChatManager,
+    UnifiedChatMessage,
+};
 use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
     CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
     LayerTransform, MasterClock, PipelineMetrics, Scene,
 };
 use rustcast_encode::{Mp4EncoderConfig, detect_hardware_h264_encoder};
-use rustcast_output::{RecordingSession, make_timestamped_mp4_path};
+use rustcast_output::{
+    MultiStreamSession, RecordingSession, StreamPlatform, StreamTarget, TargetState,
+    make_timestamped_mp4_path,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -56,16 +63,28 @@ struct AudioTrackUi {
     smoothed_meter: f32,
 }
 
-struct ChatMessage {
-    author: String,
-    color: Color32,
-    body: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    MultiStream,
+    LiveChat,
 }
 
-struct ActivityEvent {
-    user: String,
-    action: String,
-    age: String,
+fn platform_color(platform: ChatPlatform) -> Color32 {
+    match platform {
+        ChatPlatform::Twitch => theme::TWITCH,
+        ChatPlatform::TikTok => theme::TIKTOK,
+        ChatPlatform::System => theme::MUTED,
+    }
+}
+
+fn stream_platform_color(platform: StreamPlatform) -> Color32 {
+    match platform {
+        StreamPlatform::Twitch => theme::TWITCH,
+        StreamPlatform::TikTok => theme::TIKTOK,
+        StreamPlatform::YouTube => theme::YOUTUBE,
+        StreamPlatform::Kick => theme::KICK,
+        StreamPlatform::Custom => theme::ACCENT,
+    }
 }
 
 pub struct RustCastApp {
@@ -81,7 +100,7 @@ pub struct RustCastApp {
     readback_scratch: Vec<u8>,
     canvas_preset: CanvasPreset,
 
-    // Hardware Recording & Save Last 30s Clip (D:\Projects\rustcast\recordings)
+    // Hardware Recording, Save Last 30s Clip & Multi-Stream RTMP/RTMPS
     master_clock: MasterClock,
     hw_encoder_name: String,
     recordings_dir: PathBuf,
@@ -90,6 +109,16 @@ pub struct RustCastApp {
     replay_session: Option<RecordingSession>,
     replay_audio_sink_id: Option<u64>,
     replay_temp_path: Option<PathBuf>,
+    stream_targets: Vec<StreamTarget>,
+    stream_bitrate_kbps: u32,
+    stream_session: Option<MultiStreamSession>,
+    stream_audio_sink_id: Option<u64>,
+    show_stream_keys: bool,
+    next_target_id: u64,
+
+    // Settings Modal
+    show_settings_modal: bool,
+    settings_tab: SettingsTab,
 
     // Per-layer live WGC capture sessions
     capturing_enabled: bool,
@@ -124,9 +153,16 @@ pub struct RustCastApp {
     last_meter_tick: Instant,
     status_toast: Option<(String, Instant)>,
 
-    // Creator rail (Activity Feed + Live Chat)
-    activities: Vec<ActivityEvent>,
-    chat_messages: Vec<ChatMessage>,
+    // Creator rail (Unified Twitch + TikTok Activity Feed & Live Chat)
+    chat_manager: UnifiedChatManager,
+    chat_filter: Option<ChatPlatform>,
+    twitch_channel_draft: String,
+    twitch_username_draft: String,
+    twitch_oauth_draft: String,
+    tiktok_username_draft: String,
+    tiktok_bridge_draft: String,
+    activities: Vec<UnifiedActivityEvent>,
+    chat_messages: Vec<UnifiedChatMessage>,
     chat_draft: String,
     alert_until: Option<Instant>,
 }
@@ -293,6 +329,47 @@ impl RustCastApp {
             replay_session: None,
             replay_audio_sink_id: None,
             replay_temp_path: None,
+            stream_targets: vec![
+                StreamTarget {
+                    id: 1,
+                    platform: StreamPlatform::Twitch,
+                    name: "Twitch".to_owned(),
+                    ingest_url: StreamPlatform::Twitch.default_ingest_url().to_owned(),
+                    stream_key: String::new(),
+                    enabled: true,
+                },
+                StreamTarget {
+                    id: 2,
+                    platform: StreamPlatform::TikTok,
+                    name: "TikTok Live".to_owned(),
+                    ingest_url: StreamPlatform::TikTok.default_ingest_url().to_owned(),
+                    stream_key: String::new(),
+                    enabled: false,
+                },
+                StreamTarget {
+                    id: 3,
+                    platform: StreamPlatform::YouTube,
+                    name: "YouTube".to_owned(),
+                    ingest_url: StreamPlatform::YouTube.default_ingest_url().to_owned(),
+                    stream_key: String::new(),
+                    enabled: false,
+                },
+                StreamTarget {
+                    id: 4,
+                    platform: StreamPlatform::Kick,
+                    name: "Kick".to_owned(),
+                    ingest_url: StreamPlatform::Kick.default_ingest_url().to_owned(),
+                    stream_key: String::new(),
+                    enabled: false,
+                },
+            ],
+            stream_bitrate_kbps: 6000,
+            stream_session: None,
+            stream_audio_sink_id: None,
+            show_stream_keys: false,
+            next_target_id: 10,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::MultiStream,
             capturing_enabled: false,
             active_captures: HashMap::new(),
             metrics: PipelineMetrics::new(60),
@@ -316,22 +393,33 @@ impl RustCastApp {
             next_track_id: 3,
             last_meter_tick: Instant::now(),
             status_toast: None,
+            chat_manager: UnifiedChatManager::new(),
+            chat_filter: None,
+            twitch_channel_draft: String::new(),
+            twitch_username_draft: String::new(),
+            twitch_oauth_draft: String::new(),
+            tiktok_username_draft: String::new(),
+            tiktok_bridge_draft: String::new(),
             activities: vec![
-                ActivityEvent {
-                    user: "System".to_owned(),
-                    action: "GPU compositor ready".to_owned(),
+                UnifiedActivityEvent {
+                    platform: ChatPlatform::System,
+                    user: "Engine".to_owned(),
+                    action: "Hardware GPU compositor ready".to_owned(),
                     age: "now".to_owned(),
                 },
-                ActivityEvent {
-                    user: "Phase 5".to_owned(),
-                    action: "Twitch/TikTok feed".to_owned(),
-                    age: "--".to_owned(),
+                UnifiedActivityEvent {
+                    platform: ChatPlatform::System,
+                    user: "Chat".to_owned(),
+                    action: "Open Settings to link Twitch / TikTok".to_owned(),
+                    age: "now".to_owned(),
                 },
             ],
-            chat_messages: vec![ChatMessage {
+            chat_messages: vec![UnifiedChatMessage {
+                platform: ChatPlatform::System,
                 author: "RustCast".to_owned(),
-                color: theme::ACCENT,
-                body: "Phase 2 GPU Compositor active. Click + in Sources to add a Game Window or Image Overlay, and drag layers right on the canvas.".to_owned(),
+                author_rgb: [34, 211, 238],
+                badges: Vec::new(),
+                body: "Unified Twitch (TW) + TikTok (TT) chat ready. Click Connect or Settings -> Live Chat to join any live channel.".to_owned(),
             }],
             chat_draft: String::new(),
             alert_until: None,
@@ -381,8 +469,8 @@ impl RustCastApp {
         if self.canvas_preset == preset {
             return;
         }
-        if self.recording_session.is_some() || self.replay_session.is_some() {
-            self.toast("Stop Recording / Replay Buffer before switching canvas resolution");
+        if self.is_output_active() {
+            self.toast("Stop Streaming / Recording / Save Last 30s before switching canvas size");
             return;
         }
         self.canvas_preset = preset;
@@ -406,7 +494,126 @@ impl RustCastApp {
     }
 
     fn is_output_active(&self) -> bool {
-        self.recording_session.is_some() || self.replay_session.is_some()
+        self.recording_session.is_some()
+            || self.replay_session.is_some()
+            || self.stream_session.is_some()
+    }
+
+    fn start_stream(&mut self) {
+        if self.stream_session.is_some() {
+            return;
+        }
+
+        let enabled_ready: Vec<StreamTarget> = self
+            .stream_targets
+            .iter()
+            .filter(|t| t.enabled && !t.stream_key.trim().is_empty())
+            .cloned()
+            .collect();
+
+        if enabled_ready.is_empty() {
+            self.settings_tab = SettingsTab::MultiStream;
+            self.show_settings_modal = true;
+            self.toast("Add a Stream Key for at least one enabled platform in Settings");
+            return;
+        }
+
+        if !self.capturing_enabled {
+            self.start_capture();
+        }
+
+        let dim = self.canvas_preset.dimensions();
+        let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
+        cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
+
+        let (sink_id, audio_rx) = match &self.audio_mixer {
+            Some(m) => {
+                let (id, rx) = m.attach_sink();
+                (Some(id), Some(rx))
+            }
+            None => (None, None),
+        };
+
+        let target_count = enabled_ready.len();
+        match MultiStreamSession::start(enabled_ready, cfg, audio_rx) {
+            Ok(session) => {
+                self.stream_audio_sink_id = sink_id;
+                self.stream_session = Some(session);
+                self.toast(format!(
+                    "Multi-stream started ({} platform{})",
+                    target_count,
+                    if target_count == 1 { "" } else { "s" }
+                ));
+                self.push_activity(UnifiedActivityEvent {
+                    platform: ChatPlatform::System,
+                    user: "Stream".to_owned(),
+                    action: format!(
+                        "Went live to {} platform{} (single hardware encode)",
+                        target_count,
+                        if target_count == 1 { "" } else { "s" }
+                    ),
+                    age: "now".to_owned(),
+                });
+            }
+            Err(err) => {
+                if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                    m.detach_sink(id);
+                }
+                self.capture_error = Some(format!("Stream start failed: {err}"));
+            }
+        }
+    }
+
+    fn stop_stream(&mut self) {
+        if let Some(id) = self.stream_audio_sink_id.take()
+            && let Some(mixer) = &self.audio_mixer
+        {
+            mixer.detach_sink(id);
+        }
+        if let Some(session) = self.stream_session.take() {
+            session.stop();
+            self.toast("Stream ended");
+            self.push_activity(UnifiedActivityEvent {
+                platform: ChatPlatform::System,
+                user: "Stream".to_owned(),
+                action: "Broadcast stopped".to_owned(),
+                age: "now".to_owned(),
+            });
+        }
+    }
+
+    fn push_activity(&mut self, ev: UnifiedActivityEvent) {
+        self.activities.insert(0, ev);
+        if self.activities.len() > 30 {
+            self.activities.truncate(30);
+        }
+    }
+
+    fn push_chat_message(&mut self, msg: UnifiedChatMessage) {
+        self.chat_messages.push(msg);
+        if self.chat_messages.len() > 250 {
+            let drain = self.chat_messages.len() - 250;
+            self.chat_messages.drain(0..drain);
+        }
+    }
+
+    fn drain_chat_events(&mut self) {
+        for ev in self.chat_manager.drain_events() {
+            match ev {
+                ChatEvent::Message(msg) => self.push_chat_message(msg),
+                ChatEvent::Activity(act) => self.push_activity(act),
+                ChatEvent::Status { platform, state } => {
+                    if let PlatformConnectionState::Connected(detail) = state {
+                        self.push_activity(UnifiedActivityEvent {
+                            platform,
+                            user: platform.label().to_owned(),
+                            action: format!("Connected ({detail})"),
+                            age: "now".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn start_recording(&mut self) {
@@ -460,14 +667,12 @@ impl RustCastApp {
                         .unwrap_or("recording.mp4")
                         .to_owned();
                     self.toast(format!("Saved recording: {}", name));
-                    self.activities.insert(
-                        0,
-                        ActivityEvent {
-                            user: "Recorder".to_owned(),
-                            action: format!("Saved {}", name),
-                            age: "now".to_owned(),
-                        },
-                    );
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: ChatPlatform::System,
+                        user: "Recorder".to_owned(),
+                        action: format!("Saved {}", name),
+                        age: "now".to_owned(),
+                    });
                 }
                 Err(err) => {
                     self.capture_error = Some(format!("Recording finalize error: {err}"));
@@ -532,14 +737,12 @@ impl RustCastApp {
                         .unwrap_or("clip30s.mp4")
                         .to_owned();
                     self.toast(format!("Saved clip: {}", name));
-                    self.activities.insert(
-                        0,
-                        ActivityEvent {
-                            user: "Clip".to_owned(),
-                            action: format!("Saved {}", name),
-                            age: "now".to_owned(),
-                        },
-                    );
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: ChatPlatform::System,
+                        user: "Clip".to_owned(),
+                        action: format!("Saved {}", name),
+                        age: "now".to_owned(),
+                    });
                     self.arm_replay_buffer();
                 }
                 Err(err) => {
@@ -576,6 +779,7 @@ impl RustCastApp {
     }
 
     fn stop_capture(&mut self) {
+        self.stop_stream();
         self.stop_recording();
         self.stop_replay_buffer_discard();
         self.capturing_enabled = false;
@@ -732,6 +936,9 @@ impl RustCastApp {
                 if let Some(rep) = &self.replay_session {
                     rep.push_video_frame(w, h, frame_pts, self.readback_scratch.clone());
                 }
+                if let Some(stream) = &self.stream_session {
+                    stream.try_submit_video_frame(w, h, frame_pts, &self.readback_scratch);
+                }
             }
 
             // Auto-roll replay buffer every 60s so temp disk usage stays tiny (~60 MB max)
@@ -825,9 +1032,60 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand + clear live status pills (CAPTURE / REC / REPLAY)
+                    // Brand + clear live status pills (STREAM / REC / CAPTURE / CLIP)
                     icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
                     ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
+
+                    if let Some(stream) = &self.stream_session {
+                        let st = stream.stats();
+                        let secs_total = st.elapsed_secs as u32;
+                        let live_n = st
+                            .targets
+                            .iter()
+                            .filter(|t| t.state == TargetState::Live)
+                            .count();
+                        let total_n = st.targets.len();
+                        let pill_text = if live_n > 0 {
+                            format!(
+                                "LIVE {}/{} · {:02}:{:02}",
+                                live_n,
+                                total_n,
+                                secs_total / 60,
+                                secs_total % 60
+                            )
+                        } else {
+                            format!(
+                                "CONNECTING ({}) · {:02}:{:02}",
+                                total_n,
+                                secs_total / 60,
+                                secs_total % 60
+                            )
+                        };
+                        let pill_col = if live_n > 0 { theme::LIVE } else { theme::WARN };
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(
+                                pill_col.r(),
+                                pill_col.g(),
+                                pill_col.b(),
+                                38,
+                            ))
+                            .stroke(Stroke::new(1.0, pill_col))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    icons::status_dot(ui, 3.5, pill_col);
+                                    ui.label(
+                                        RichText::new(pill_text)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                            });
+                    }
 
                     if let Some(rec) = &self.recording_session {
                         let secs_total = rec.stats().elapsed_secs as u32;
@@ -1048,13 +1306,46 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let dot_color = if self.is_capturing() {
+                    let dot_color = if self.stream_session.is_some() || self.recording_session.is_some()
+                    {
+                        theme::LIVE
+                    } else if self.is_capturing() {
                         theme::OK
                     } else {
                         theme::MUTED
                     };
                     icons::status_dot(ui, 3.5, dot_color);
-                    let status = if let Some(rec) = &self.recording_session {
+                    let status = if let Some(stream) = &self.stream_session {
+                        let st = stream.stats();
+                        let mins = (st.elapsed_secs as u32) / 60;
+                        let secs = (st.elapsed_secs as u32) % 60;
+                        let summary: Vec<String> = st
+                            .targets
+                            .iter()
+                            .map(|t| match &t.state {
+                                TargetState::Live => format!(
+                                    "{} Live {:.0}k",
+                                    t.platform.short_code(),
+                                    t.bitrate_kbps
+                                ),
+                                TargetState::Connecting => {
+                                    format!("{} Connecting", t.platform.short_code())
+                                }
+                                TargetState::Reconnecting(_) => {
+                                    format!("{} Retrying", t.platform.short_code())
+                                }
+                                TargetState::Error(_) => format!("{} Error", t.platform.short_code()),
+                                TargetState::Idle => format!("{} Idle", t.platform.short_code()),
+                            })
+                            .collect();
+                        format!(
+                            "LIVE {:02}:{:02} · {} · {}",
+                            mins,
+                            secs,
+                            summary.join(" | "),
+                            st.encoder_name
+                        )
+                    } else if let Some(rec) = &self.recording_session {
                         let st = rec.stats();
                         let mins = (st.elapsed_secs as u32) / 60;
                         let secs = (st.elapsed_secs as u32) % 60;
@@ -1063,7 +1354,7 @@ impl RustCastApp {
                             mins, secs, self.hw_encoder_name, st.avg_encode_ms, st.dropped_frames
                         )
                     } else if self.replay_session.is_some() {
-                        format!("REPLAY BUFFER ARMED · {}", self.hw_encoder_name)
+                        format!("SAVE LAST 30S READY · {}", self.hw_encoder_name)
                     } else if self.is_capturing() && self.gaming_mode {
                         format!("CAPTURE ACTIVE · GAMING MODE · {}", self.hw_encoder_name)
                     } else if self.is_capturing() {
@@ -1118,14 +1409,12 @@ impl RustCastApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Test Alert").clicked() {
                             self.alert_until = Some(Instant::now() + Duration::from_secs(3));
-                            self.activities.insert(
-                                0,
-                                ActivityEvent {
-                                    user: "TestViewer".to_owned(),
-                                    action: "triggered alert".to_owned(),
-                                    age: "now".to_owned(),
-                                },
-                            );
+                            self.push_activity(UnifiedActivityEvent {
+                                platform: ChatPlatform::Twitch,
+                                user: "TestViewer".to_owned(),
+                                action: "triggered alert".to_owned(),
+                                age: "now".to_owned(),
+                            });
                         }
                     });
                 });
@@ -1135,23 +1424,33 @@ impl RustCastApp {
                     egui::Frame::new()
                         .fill(theme::ELEVATED)
                         .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .inner_margin(egui::Margin::symmetric(7, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                widgets::platform_badge(
+                                    ui,
+                                    ev.platform.badge(),
+                                    platform_color(ev.platform),
+                                );
                                 ui.label(
                                     RichText::new(&ev.user)
                                         .strong()
-                                        .size(12.0)
-                                        .color(theme::ACCENT),
+                                        .size(11.5)
+                                        .color(theme::INK),
                                 );
-                                ui.label(RichText::new(&ev.action).size(12.0).color(theme::INK));
+                                ui.label(
+                                    RichText::new(&ev.action)
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
                                             RichText::new(&ev.age)
                                                 .monospace()
-                                                .size(11.0)
+                                                .size(10.5)
                                                 .color(theme::MUTED),
                                         );
                                     },
@@ -1162,7 +1461,22 @@ impl RustCastApp {
 
                 ui.add_space(10.0);
 
-                // Live Chat
+                // Unified Live Chat Header (Twitch + TikTok connection status & quick Link button)
+                let tw_state = self.chat_manager.twitch_status();
+                let tt_state = self.chat_manager.tiktok_status();
+                let tw_col = match tw_state {
+                    PlatformConnectionState::Connected(_) => theme::TWITCH,
+                    PlatformConnectionState::Connecting => theme::WARN,
+                    PlatformConnectionState::Error(_) => theme::LIVE,
+                    PlatformConnectionState::Disconnected => theme::MUTED,
+                };
+                let tt_col = match tt_state {
+                    PlatformConnectionState::Connected(_) => theme::TIKTOK,
+                    PlatformConnectionState::Connecting => theme::WARN,
+                    PlatformConnectionState::Error(_) => theme::LIVE,
+                    PlatformConnectionState::Disconnected => theme::MUTED,
+                };
+
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("LIVE CHAT")
@@ -1171,13 +1485,50 @@ impl RustCastApp {
                             .color(theme::MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("TW / TT (Phase 5)")
-                                .monospace()
-                                .size(10.5)
-                                .color(theme::OK),
-                        );
+                        if ui
+                            .small_button("Link")
+                            .on_hover_text("Connect Twitch and TikTok live chat")
+                            .clicked()
+                        {
+                            self.settings_tab = SettingsTab::LiveChat;
+                            self.show_settings_modal = true;
+                        }
+                        ui.label(RichText::new("TT").monospace().size(10.0).color(tt_col));
+                        icons::status_dot(ui, 3.0, tt_col);
+                        ui.label(RichText::new("TW").monospace().size(10.0).color(tw_col));
+                        icons::status_dot(ui, 3.0, tw_col);
                     });
+                });
+
+                // Platform filter pills: All | TW | TT
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if widgets::filter_pill(ui, "All", self.chat_filter.is_none(), theme::ACCENT)
+                        .clicked()
+                    {
+                        self.chat_filter = None;
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "TW",
+                        self.chat_filter == Some(ChatPlatform::Twitch),
+                        theme::TWITCH,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::Twitch);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "TT",
+                        self.chat_filter == Some(ChatPlatform::TikTok),
+                        theme::TIKTOK,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::TikTok);
+                    }
                 });
                 ui.separator();
 
@@ -1198,39 +1549,82 @@ impl RustCastApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 for msg in &self.chat_messages {
+                                    if let Some(filter) = self.chat_filter
+                                        && msg.platform != filter
+                                    {
+                                        continue;
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
+                                        widgets::platform_badge(
+                                            ui,
+                                            msg.platform.badge(),
+                                            platform_color(msg.platform),
+                                        );
+                                        for badge in &msg.badges {
+                                            widgets::platform_badge(ui, badge, theme::ACCENT);
+                                        }
+                                        let author_col = Color32::from_rgb(
+                                            msg.author_rgb[0],
+                                            msg.author_rgb[1],
+                                            msg.author_rgb[2],
+                                        );
                                         ui.label(
                                             RichText::new(&msg.author)
                                                 .strong()
                                                 .size(12.0)
-                                                .color(msg.color),
+                                                .color(author_col),
                                         );
                                         ui.label(
                                             RichText::new(&msg.body).size(12.0).color(theme::INK),
                                         );
                                     });
-                                    ui.add_space(3.0);
+                                    ui.add_space(4.0);
                                 }
                             });
                     });
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let hint = if self.chat_manager.can_send_twitch() {
+                        "Send to Twitch chat..."
+                    } else {
+                        "Send local preview message..."
+                    };
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.chat_draft)
-                            .hint_text("Send message...")
+                            .hint_text(hint)
                             .desired_width((ui.available_width() - 62.0).max(60.0)),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui.button("Send").clicked() || enter) && !self.chat_draft.trim().is_empty()
                     {
                         let body = self.chat_draft.trim().to_owned();
-                        self.chat_messages.push(ChatMessage {
-                            author: "You".to_owned(),
-                            color: theme::OK,
-                            body,
-                        });
+                        if self.chat_manager.can_send_twitch() {
+                            if let Err(err) = self.chat_manager.send_twitch_message(&body) {
+                                self.toast(err.to_string());
+                            } else {
+                                self.push_chat_message(UnifiedChatMessage {
+                                    platform: ChatPlatform::Twitch,
+                                    author: if self.twitch_username_draft.trim().is_empty() {
+                                        "You".to_owned()
+                                    } else {
+                                        self.twitch_username_draft.trim().to_owned()
+                                    },
+                                    author_rgb: [16, 185, 129],
+                                    badges: vec!["HOST".to_owned()],
+                                    body,
+                                });
+                            }
+                        } else {
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::System,
+                                author: "You".to_owned(),
+                                author_rgb: [16, 185, 129],
+                                badges: Vec::new(),
+                                body,
+                            });
+                        }
                         self.chat_draft.clear();
                     }
                 });
@@ -1733,33 +2127,41 @@ impl RustCastApp {
                                         .color(theme::MUTED),
                                 );
                                 ui.separator();
-                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.spacing_mut().item_spacing.y = 4.0;
 
-                                let capturing = self.capturing_enabled;
+                                // 1. Multi-Stream RTMP/RTMPS (Start Stream / End Stream)
+                                let is_streaming = self.stream_session.is_some();
+                                let stream_label = if let Some(s) = &self.stream_session {
+                                    let secs_total = s.stats().elapsed_secs as u32;
+                                    format!(
+                                        "End Stream · {:02}:{:02}",
+                                        secs_total / 60,
+                                        secs_total % 60
+                                    )
+                                } else {
+                                    "Start Stream".to_owned()
+                                };
                                 if widgets::studio_button(
                                     ui,
-                                    if capturing {
-                                        "Stop Capture"
-                                    } else {
-                                        "Start Capture"
-                                    },
+                                    &stream_label,
                                     None,
-                                    if capturing {
+                                    if is_streaming {
                                         StudioButtonStyle::Danger
                                     } else {
                                         StudioButtonStyle::Primary
                                     },
-                                    28.0,
+                                    25.0,
                                 )
                                 .clicked()
                                 {
-                                    if capturing {
-                                        self.stop_capture();
+                                    if is_streaming {
+                                        self.stop_stream();
                                     } else {
-                                        self.start_capture();
+                                        self.start_stream();
                                     }
                                 }
 
+                                // 2. Hardware Local Recording
                                 let is_recording = self.recording_session.is_some();
                                 let rec_label = if let Some(rec) = &self.recording_session {
                                     let secs_total = rec.stats().elapsed_secs as u32;
@@ -1780,7 +2182,7 @@ impl RustCastApp {
                                     } else {
                                         StudioButtonStyle::Subtle
                                     },
-                                    27.0,
+                                    24.0,
                                 )
                                 .clicked()
                                 {
@@ -1791,19 +2193,20 @@ impl RustCastApp {
                                     }
                                 }
 
+                                // 3. Save Last 30s Instant Clip
                                 if let Some(rep) = &self.replay_session {
                                     let secs = (rep.stats().elapsed_secs as u32).min(30);
                                     let mut do_save = false;
                                     let mut do_off = false;
                                     ui.horizontal(|ui| {
                                         let save_w = (ui.available_width() - 36.0).max(80.0);
-                                        ui.allocate_ui(egui::vec2(save_w, 26.0), |ui| {
+                                        ui.allocate_ui(egui::vec2(save_w, 24.0), |ui| {
                                             if widgets::studio_button(
                                                 ui,
                                                 &format!("Save Last 30s ({}s)", secs),
                                                 None,
                                                 StudioButtonStyle::ActiveWarn,
-                                                26.0,
+                                                24.0,
                                             )
                                             .clicked()
                                             {
@@ -1815,7 +2218,7 @@ impl RustCastApp {
                                             "Off",
                                             None,
                                             StudioButtonStyle::Subtle,
-                                            26.0,
+                                            24.0,
                                         )
                                         .clicked()
                                         {
@@ -1833,23 +2236,50 @@ impl RustCastApp {
                                     "Enable Save Last 30s",
                                     None,
                                     StudioButtonStyle::Subtle,
-                                    26.0,
+                                    24.0,
                                 )
                                 .clicked()
                                 {
                                     self.arm_replay_buffer();
                                 }
 
+                                // 4. Capture Preview Toggle
+                                let capturing = self.capturing_enabled;
+                                if widgets::studio_button(
+                                    ui,
+                                    if capturing {
+                                        "Stop Capture"
+                                    } else {
+                                        "Start Capture"
+                                    },
+                                    None,
+                                    if capturing {
+                                        StudioButtonStyle::Danger
+                                    } else {
+                                        StudioButtonStyle::Subtle
+                                    },
+                                    24.0,
+                                )
+                                .clicked()
+                                {
+                                    if capturing {
+                                        self.stop_capture();
+                                    } else {
+                                        self.start_capture();
+                                    }
+                                }
+
+                                // 5. Settings (Multi-Stream + Unified Chat)
                                 if widgets::studio_button(
                                     ui,
                                     "Settings",
                                     Some(IconKind::Gear),
                                     StudioButtonStyle::Subtle,
-                                    26.0,
+                                    24.0,
                                 )
                                 .clicked()
                                 {
-                                    self.toast("Multi-Stream RTMP & Unified Twitch/TikTok Chat in Phase 5");
+                                    self.show_settings_modal = true;
                                 }
                             });
                         },
@@ -2115,6 +2545,376 @@ impl RustCastApp {
         if !open {
             self.thumb_rx = None;
         }
+    }
+
+    fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_modal {
+            return;
+        }
+
+        let mut open = self.show_settings_modal;
+        let mut toast_msg: Option<String> = None;
+
+        egui::Window::new("RustCast Studio Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(580.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if widgets::filter_pill(
+                        ui,
+                        "Multi-Stream (RTMP)",
+                        self.settings_tab == SettingsTab::MultiStream,
+                        theme::ACCENT,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::MultiStream;
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "Unified Live Chat",
+                        self.settings_tab == SettingsTab::LiveChat,
+                        theme::TWITCH,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::LiveChat;
+                    }
+                });
+                ui.separator();
+
+                match self.settings_tab {
+                    SettingsTab::MultiStream => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Encode ONCE on {} and fan out to every enabled platform (0% extra GPU load).",
+                                self.hw_encoder_name
+                            ))
+                            .size(12.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Video Bitrate:").size(12.0).color(theme::INK));
+                            for &(kbps, label) in &[
+                                (3500, "3500 kbps"),
+                                (6000, "6000 kbps (1080p60)"),
+                                (8000, "8000 kbps"),
+                            ] {
+                                if widgets::filter_pill(
+                                    ui,
+                                    label,
+                                    self.stream_bitrate_kbps == kbps,
+                                    theme::ACCENT,
+                                )
+                                .clicked()
+                                {
+                                    self.stream_bitrate_kbps = kbps;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.checkbox(&mut self.show_stream_keys, "Show Keys");
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        let is_live = self.stream_session.is_some();
+                        let mut remove_idx: Option<usize> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("stream_targets_scroll")
+                            .max_height(310.0)
+                            .show(ui, |ui| {
+                                for (idx, target) in self.stream_targets.iter_mut().enumerate() {
+                                    egui::Frame::new()
+                                        .fill(theme::ELEVATED)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if target.enabled {
+                                                stream_platform_color(target.platform)
+                                            } else {
+                                                theme::LINE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::Checkbox::without_text(&mut target.enabled),
+                                                );
+                                                widgets::platform_badge(
+                                                    ui,
+                                                    target.platform.short_code(),
+                                                    stream_platform_color(target.platform),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&target.name)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(theme::INK),
+                                                );
+                                                if idx >= 4 && !is_live {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui.small_button("Remove").clicked() {
+                                                                remove_idx = Some(idx);
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Server")
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::MUTED),
+                                                );
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::TextEdit::singleline(&mut target.ingest_url)
+                                                        .desired_width(ui.available_width()),
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Key   ")
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::MUTED),
+                                                );
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::TextEdit::singleline(&mut target.stream_key)
+                                                        .password(!self.show_stream_keys)
+                                                        .hint_text("Paste platform stream key...")
+                                                        .desired_width(ui.available_width()),
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
+
+                        if let Some(idx) = remove_idx {
+                            self.stream_targets.remove(idx);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!is_live, egui::Button::new("+ Add Custom RTMP"))
+                                .clicked()
+                            {
+                                let id = self.next_target_id;
+                                self.next_target_id += 1;
+                                self.stream_targets.push(StreamTarget {
+                                    id,
+                                    platform: StreamPlatform::Custom,
+                                    name: format!("Custom RTMP {}", id - 9),
+                                    ingest_url: StreamPlatform::Custom
+                                        .default_ingest_url()
+                                        .to_owned(),
+                                    stream_key: String::new(),
+                                    enabled: true,
+                                });
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Tip: Use top-bar Canvas 9:16 for vertical TikTok streams.",
+                                )
+                                .size(11.0)
+                                .color(theme::MUTED),
+                            );
+                        });
+                    }
+                    SettingsTab::LiveChat => {
+                        // Twitch IRC Card
+                        let tw_status = self.chat_manager.twitch_status();
+                        let tw_connected = !matches!(tw_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::TWITCH))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    widgets::platform_badge(ui, "TW", theme::TWITCH);
+                                    ui.label(
+                                        RichText::new("Twitch Live Chat (Zero-Login Read-Only or OAuth)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_channel_draft)
+                                            .hint_text("e.g. shroud or twitch.tv/yourname")
+                                            .desired_width(220.0),
+                                    );
+                                    if tw_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_twitch();
+                                            toast_msg = Some("Disconnected Twitch chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect Twitch").clicked() {
+                                        match self.chat_manager.connect_twitch(
+                                            &self.twitch_channel_draft,
+                                            Some(&self.twitch_username_draft),
+                                            Some(&self.twitch_oauth_draft),
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to Twitch chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Optional Reply Login:")
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_username_draft)
+                                            .hint_text("Twitch username")
+                                            .desired_width(130.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_oauth_draft)
+                                            .password(true)
+                                            .hint_text("oauth:token (optional)")
+                                            .desired_width(180.0),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", tw_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+
+                        // TikTok Live Card
+                        let tt_status = self.chat_manager.tiktok_status();
+                        let tt_connected = !matches!(tt_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::TIKTOK))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    widgets::platform_badge(ui, "TT", theme::TIKTOK);
+                                    ui.label(
+                                        RichText::new("TikTok Live Chat & Events")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("@Handle:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.tiktok_username_draft)
+                                            .hint_text("@yourhandle")
+                                            .desired_width(220.0),
+                                    );
+                                    if tt_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_tiktok();
+                                            toast_msg = Some("Disconnected TikTok Live".to_owned());
+                                        }
+                                    } else if ui.button("Connect TikTok").clicked() {
+                                        match self.chat_manager.connect_tiktok(
+                                            &self.tiktok_username_draft,
+                                            Some(&self.tiktok_bridge_draft),
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to TikTok Live...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Optional WS Relay:")
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.tiktok_bridge_draft)
+                                            .hint_text("ws://127.0.0.1:21213/ (TikFinity / local bridge)")
+                                            .desired_width(290.0),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", tt_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        if ui
+                            .button("Preview Merged TW + TT Chat Messages")
+                            .clicked()
+                        {
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::Twitch,
+                                author: "NightMod".to_owned(),
+                                author_rgb: [169, 112, 255],
+                                badges: vec!["MOD".to_owned()],
+                                body: "Twitch chat coming through clean!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::TikTok,
+                                author: "NovaTT".to_owned(),
+                                author_rgb: [254, 44, 85],
+                                badges: Vec::new(),
+                                body: "Watching from TikTok Live, zero lag!".to_owned(),
+                            });
+                            self.push_activity(UnifiedActivityEvent {
+                                platform: ChatPlatform::TikTok,
+                                user: "Rex".to_owned(),
+                                action: "sent Rose on TikTok".to_owned(),
+                                age: "now".to_owned(),
+                            });
+                            toast_msg = Some("Added sample TW + TT messages to Live Chat".to_owned());
+                        }
+                    }
+                }
+            });
+
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+        self.show_settings_modal = open;
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
@@ -2459,6 +3259,7 @@ impl RustCastApp {
 impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_and_composite();
+        self.drain_chat_events();
 
         let now = Instant::now();
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
@@ -2481,6 +3282,7 @@ impl eframe::App for RustCastApp {
         self.draw_obs_bottom_docks(ui);
         self.draw_viewport(ui);
         self.draw_add_source_modal(ui.ctx());
+        self.draw_settings_modal(ui.ctx());
 
         if !self.gaming_mode {
             if self.is_capturing()
@@ -2502,6 +3304,7 @@ impl eframe::App for RustCastApp {
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        self.stop_stream();
         self.stop_recording();
         self.stop_replay_buffer_discard();
         self.stop_capture();

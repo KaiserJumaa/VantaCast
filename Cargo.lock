@@ -3129,6 +3129,7 @@ dependencies = [
  "eframe",
  "rustcast-audio",
  "rustcast-capture",
+ "rustcast-chat",
  "rustcast-compositor",
  "rustcast-core",
  "rustcast-encode",

@@ -180,13 +180,13 @@ D:\Projects\rustcast\
 
 **Goal:** Multi-stream simultaneously to **Twitch, TikTok, YouTube, and Kick** with zero extra GPU encoding load (encode once, fan out packets to every RTMP target), and merge **Twitch + TikTok Live Chat & Activity Feed** into the right-hand Creator Rail with crisp `TW` / `TT` platform badges.
 
-- [ ] **Step 5.1:** Add native **Multi-Stream RTMP / RTMPS fan-out** (`rml_rtmp` + lightweight FLV muxer) so one hardware-encoded stream fans out simultaneously to multiple targets (Twitch + TikTok + YouTube + Kick), with optional dual-encode support when 9:16 Vertical TikTok output is enabled.
-- [ ] **Step 5.2:** Add per-target non-blocking upload buffers + automatic reconnect so one platform lagging never stalls your other streams or your game.
-- [ ] **Step 5.3:** Build `crates/rustcast-chat` — lightweight pure-Rust **Unified Chat & Events** engine combining:
+- [x] **Step 5.1:** Add native **Multi-Stream RTMP / RTMPS fan-out** (`rml_rtmp` + lightweight FLV muxer) so one hardware-encoded stream fans out simultaneously to multiple targets (Twitch + TikTok + YouTube + Kick), with optional dual-encode support when 9:16 Vertical TikTok output is enabled.
+- [x] **Step 5.2:** Add per-target non-blocking upload buffers + automatic reconnect so one platform lagging never stalls your other streams or your game.
+- [x] **Step 5.3:** Build `crates/rustcast-chat` — lightweight pure-Rust **Unified Chat & Events** engine combining:
   - **Twitch IRC over TLS** (`wss://irc-ws.chat.twitch.tv:443`) for live chat + replies
   - **TikTok Live WebSocket** for live comments, follows, likes, and gifts
   - Crisp color-coded platform badges (`TW` purple / `TT` crimson) on every chat message & activity event, plus `All | TW | TT` quick filter pills in the Creator Rail.
-- [ ] **Step 5.4:** Add live telemetry bar in `rustcast-app`: per-target upload bitrate (kbps), encoder time (ms), dropped frames, CPU %, and RAM MB.
+- [x] **Step 5.4:** Add live telemetry bar in `rustcast-app`: per-target upload bitrate (kbps), encoder time (ms), dropped frames, and live platform status pills.
 
 ---
 

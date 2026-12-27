@@ -17,6 +17,10 @@ pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(8, 34, 42, 255
 pub const OK: Color32 = Color32::from_rgb(16, 185, 129);
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const LIVE: Color32 = Color32::from_rgb(239, 68, 68);
+pub const TWITCH: Color32 = Color32::from_rgb(145, 70, 255);
+pub const TIKTOK: Color32 = Color32::from_rgb(254, 44, 85);
+pub const YOUTUBE: Color32 = Color32::from_rgb(239, 68, 68);
+pub const KICK: Color32 = Color32::from_rgb(83, 252, 24);
 
 pub fn apply_studio_theme(ctx: &egui::Context) {
     install_clean_fonts(ctx);
