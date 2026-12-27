@@ -89,14 +89,14 @@ D:\Projects\rustcast\
   - `PipelineMetrics::record_frame(&mut self, capture_to_display_ms: f64)`
   - `PipelineMetrics::fps(&self) -> f64`, `PipelineMetrics::avg_latency_ms(&self) -> f64`
 
-- [ ] **Step 1:** Write unit tests in `crates/rustcast-core/src/mailbox.rs` verifying:
+- [x] **Step 1:** Write unit tests in `crates/rustcast-core/src/mailbox.rs` verifying:
   - publishing 3 frames before taking returns only the 3rd (newest) frame and reports `dropped_count() == 2`
   - taking from an empty mailbox returns `None`
   - invalid/zero-dimension frames are rejected
-- [ ] **Step 2:** Run `cargo test -p rustcast-core` and confirm tests fail before implementation.
-- [ ] **Step 3:** Implement `LatestFrameMailbox` (using `Arc<Mutex<Option<VideoFrame>>>` + `AtomicU64` drop counter, zero heap queue growth) and `PipelineMetrics` (rolling 60-sample window).
-- [ ] **Step 4:** Run `cargo test -p rustcast-core` and confirm all tests pass.
-- [ ] **Step 5:** Commit: `git commit -m "feat(core): add latest-frame mailbox and pipeline metrics"`.
+- [x] **Step 2:** Run `cargo test -p rustcast-core` and confirm tests fail before implementation.
+- [x] **Step 3:** Implement `LatestFrameMailbox` (using `Arc<Mutex<Option<VideoFrame>>>` + `AtomicU64` drop counter, zero heap queue growth) and `PipelineMetrics` (rolling 60-sample window).
+- [x] **Step 4:** Run `cargo test -p rustcast-core` and confirm all tests pass.
+- [x] **Step 5:** Commit: `git commit -m "feat(core): add latest-frame mailbox and pipeline metrics"`.
 
 ### Task 1.2: Windows Graphics Capture Crate (`rustcast-capture`)
 
@@ -113,11 +113,11 @@ D:\Projects\rustcast\
   - `CaptureSession::stop(self)` (cleanly stops capture thread on button click or `Drop`)
   - `convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>)` (pure helper function, unit-tested without GPU)
 
-- [ ] **Step 1:** Write unit tests in `crates/rustcast-capture/src/lib.rs` for `convert_bgra_to_rgba` (verifying B/R swap, alpha preservation, and non-4-aligned input rejection) and `list_monitors()` returning at least 1 monitor with non-zero dimensions.
-- [ ] **Step 2:** Run `cargo test -p rustcast-capture` to verify failure before implementation.
-- [ ] **Step 3:** Implement `list_monitors()`, `convert_bgra_to_rgba()`, and `CaptureSession` backed by `windows_capture::capture::GraphicsCaptureApiHandler` (using `frame.buffer()?.as_nopadding_buffer(...)`, stamping `Instant::now()`, and publishing into `FrameProducer`). Ensure `Drop` signals clean stop so the window never hangs on close.
-- [ ] **Step 4:** Run `cargo test -p rustcast-capture` and verify all tests pass.
-- [ ] **Step 5:** Commit: `git commit -m "feat(capture): add Windows Graphics Capture monitor session"`.
+- [x] **Step 1:** Write unit tests in `crates/rustcast-capture/src/lib.rs` for `convert_bgra_to_rgba` (verifying B/R swap, alpha preservation, and non-4-aligned input rejection) and `list_monitors()` returning at least 1 monitor with non-zero dimensions.
+- [x] **Step 2:** Run `cargo test -p rustcast-capture` to verify failure before implementation.
+- [x] **Step 3:** Implement `list_monitors()`, `convert_bgra_to_rgba()`, and `CaptureSession` backed by `windows_capture::capture::GraphicsCaptureApiHandler` (using `frame.buffer()?.as_nopadding_buffer(...)`, stamping `Instant::now()`, and publishing into `FrameProducer`). Ensure `Drop` signals clean stop so the window never hangs on close.
+- [x] **Step 4:** Run `cargo test -p rustcast-capture` and verify all tests pass.
+- [x] **Step 5:** Commit: `git commit -m "feat(capture): add Windows Graphics Capture monitor session"`.
 
 ### Task 1.3: Native `egui`/`wgpu` Live Preview Window (`rustcast-app`)
 
@@ -130,15 +130,15 @@ D:\Projects\rustcast\
 - Consumes: `rustcast_core::{CaptureSource, LatestFrameMailbox, PipelineMetrics}`, `rustcast_capture::{list_monitors, CaptureSession}`
 - Produces: `RustCastApp` implementing `eframe::App`
 
-- [ ] **Step 1:** Add unit test in `crates/rustcast-app/src/app.rs` for aspect-ratio fit calculation `fit_rect_preserving_aspect(available: [f32; 2], frame: [u32; 2]) -> [f32; 2]` (testing 16:9, ultrawide 21:9, and zero-size safety).
-- [ ] **Step 2:** Run `cargo test -p rustcast-app` to verify failure.
-- [ ] **Step 3:** Implement `RustCastApp`:
+- [x] **Step 1:** Add unit test in `crates/rustcast-app/src/app.rs` for aspect-ratio fit calculation `fit_rect_preserving_aspect(available: [f32; 2], frame: [u32; 2]) -> [f32; 2]` (testing 16:9, ultrawide 21:9, and zero-size safety).
+- [x] **Step 2:** Run `cargo test -p rustcast-app` to verify failure.
+- [x] **Step 3:** Implement `RustCastApp`:
   - Top bar: Monitor dropdown, **Start / Stop Capture** button, **Gaming Mode (Pause Preview)** toggle (stops UI texture uploads/repaints while keeping capture alive for zero GPU overhead), live **FPS**, **Latency (ms)**, and **Dropped Frames** counters.
   - Center canvas: Aspect-ratio-preserving live texture updated via `egui::TextureHandle::set` whenever `consumer.take_latest()` yields a frame; zero idle repaints when not capturing or in Gaming Mode.
   - Clean shutdown: `Drop` stops active `CaptureSession`.
-- [ ] **Step 4:** Run `cargo test --workspace` and `cargo run --release -p rustcast-app`.
+- [x] **Step 4:** Run `cargo test --workspace` and `cargo run --release -p rustcast-app`.
   - Expected: Native dark window opens instantly (<100 ms), selecting your monitor and clicking **Start Capture** shows smooth 60 FPS live preview with low single-digit millisecond capture-to-display latency.
-- [ ] **Step 5:** Commit: `git commit -m "feat(app): add native egui/wgpu live screen preview"`.
+- [x] **Step 5:** Commit: `git commit -m "feat(app): add native egui/wgpu live screen preview"`.
 
 ---
 

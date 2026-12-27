@@ -1,0 +1,112 @@
+//! Obsidian Pro dark studio theme and clean Windows typography for RustCast.
+
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
+use std::path::Path;
+use std::sync::Arc;
+
+pub const BG_DEEP: Color32 = Color32::from_rgb(9, 11, 15);
+pub const VIEWPORT_BG: Color32 = Color32::from_rgb(6, 8, 11);
+pub const SURFACE: Color32 = Color32::from_rgb(16, 19, 25);
+pub const ELEVATED: Color32 = Color32::from_rgb(23, 27, 36);
+pub const HOVER: Color32 = Color32::from_rgb(30, 36, 48);
+pub const LINE: Color32 = Color32::from_rgb(35, 41, 54);
+pub const INK: Color32 = Color32::from_rgb(237, 241, 247);
+pub const MUTED: Color32 = Color32::from_rgb(127, 138, 159);
+pub const ACCENT: Color32 = Color32::from_rgb(34, 211, 238);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(8, 34, 42, 255);
+pub const OK: Color32 = Color32::from_rgb(16, 185, 129);
+pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
+pub const LIVE: Color32 = Color32::from_rgb(239, 68, 68);
+
+pub fn apply_studio_theme(ctx: &egui::Context) {
+    install_clean_fonts(ctx);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.dark_mode = true;
+    visuals.panel_fill = SURFACE;
+    visuals.window_fill = SURFACE;
+    visuals.extreme_bg_color = BG_DEEP;
+    visuals.faint_bg_color = ELEVATED;
+    visuals.override_text_color = Some(INK);
+
+    visuals.widgets.noninteractive.bg_fill = SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = ELEVATED;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = ELEVATED;
+    visuals.widgets.inactive.weak_bg_fill = ELEVATED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+
+    visuals.widgets.hovered.bg_fill = HOVER;
+    visuals.widgets.hovered.weak_bg_fill = HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(56, 66, 86));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, INK);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+
+    visuals.widgets.active.bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+
+    visuals.selection.bg_fill = ACCENT_SOFT;
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
+
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.window_margin = egui::Margin::same(8);
+    });
+}
+
+fn install_clean_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let sans_candidates = [
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(Path::new(path)) {
+            fonts
+                .font_data
+                .insert("studio_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                family.insert(0, "studio_sans".to_owned());
+            }
+            break;
+        }
+    }
+
+    let mono_candidates = [
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(Path::new(path)) {
+            fonts
+                .font_data
+                .insert("studio_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                family.insert(0, "studio_mono".to_owned());
+            }
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+pub fn dock_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::same(10))
+}

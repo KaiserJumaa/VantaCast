@@ -1,20 +1,27 @@
-use rustcast_core::VideoFrame;
-use std::time::Instant;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {
+mod app;
+mod icons;
+mod layout;
+mod theme;
+
+use app::RustCastApp;
+use eframe::egui;
+
+fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
 
-    let test_frame = VideoFrame {
-        width: 1920,
-        height: 1080,
-        rgba: vec![0; VideoFrame::expected_len(1920, 1080)],
-        captured_at: Instant::now(),
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RustCast")
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([960.0, 600.0]),
+        ..Default::default()
     };
 
-    tracing::info!(
-        width = test_frame.width,
-        height = test_frame.height,
-        valid = test_frame.is_valid(),
-        "RustCast starter workspace initialized"
-    );
+    eframe::run_native(
+        "RustCast",
+        options,
+        Box::new(|cc| Ok(Box::new(RustCastApp::new(cc)))),
+    )
 }

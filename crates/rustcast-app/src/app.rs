@@ -1,0 +1,841 @@
+//! Main RustCast hybrid desktop UI: OBS bottom docks + collapsible Creator/Chat rail
+//! + Gaming Mode (0% UI GPU preview pause) + live Windows Graphics Capture preview.
+
+use crate::{icons, layout, theme};
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions};
+use rustcast_capture::{CaptureSession, list_monitors};
+use rustcast_core::{CaptureSource, FrameConsumer, LatestFrameMailbox, PipelineMetrics};
+use std::time::{Duration, Instant};
+
+struct ChatMessage {
+    author: String,
+    color: Color32,
+    body: String,
+}
+
+struct ActivityEvent {
+    user: String,
+    action: String,
+    age: String,
+}
+
+pub struct RustCastApp {
+    monitors: Vec<CaptureSource>,
+    selected_monitor: usize,
+
+    capture_session: Option<CaptureSession>,
+    frame_consumer: Option<FrameConsumer>,
+    preview_texture: Option<TextureHandle>,
+    last_frame_size: [u32; 2],
+    metrics: PipelineMetrics,
+    capture_error: Option<String>,
+
+    // Performance & UI toggles
+    gaming_mode: bool,
+    show_creator_rail: bool,
+
+    // OBS-style Scenes & Sources state
+    scenes: Vec<String>,
+    active_scene: usize,
+    source_display_enabled: bool,
+    source_cam_enabled: bool,
+    source_overlay_enabled: bool,
+
+    // Audio mixer placeholder state (wired to WASAPI in Phase 3)
+    desktop_volume: f32,
+    mic_volume: f32,
+
+    // Creator rail (Activity Feed + Live Chat)
+    activities: Vec<ActivityEvent>,
+    chat_messages: Vec<ChatMessage>,
+    chat_draft: String,
+    alert_until: Option<Instant>,
+}
+
+impl RustCastApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_studio_theme(&cc.egui_ctx);
+
+        let (monitors, capture_error) = match list_monitors() {
+            Ok(list) => (list, None),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+
+        Self {
+            monitors,
+            selected_monitor: 0,
+            capture_session: None,
+            frame_consumer: None,
+            preview_texture: None,
+            last_frame_size: [1920, 1080],
+            metrics: PipelineMetrics::new(60),
+            capture_error,
+            gaming_mode: false,
+            show_creator_rail: true,
+            scenes: vec![
+                "Main Gameplay".to_owned(),
+                "Just Chatting".to_owned(),
+                "Starting Soon".to_owned(),
+                "Be Right Back".to_owned(),
+            ],
+            active_scene: 0,
+            source_display_enabled: true,
+            source_cam_enabled: false,
+            source_overlay_enabled: true,
+            desktop_volume: 0.85,
+            mic_volume: 0.90,
+            activities: vec![
+                ActivityEvent {
+                    user: "System".to_owned(),
+                    action: "WGC engine ready".to_owned(),
+                    age: "now".to_owned(),
+                },
+                ActivityEvent {
+                    user: "Phase 5".to_owned(),
+                    action: "Connect Twitch/YouTube events".to_owned(),
+                    age: "--".to_owned(),
+                },
+            ],
+            chat_messages: vec![ChatMessage {
+                author: "RustCast".to_owned(),
+                color: theme::ACCENT,
+                body: "Live chat panel ready. Select a monitor and click Start Capture.".to_owned(),
+            }],
+            chat_draft: String::new(),
+            alert_until: None,
+        }
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.capture_session
+            .as_ref()
+            .map(CaptureSession::is_running)
+            .unwrap_or(false)
+    }
+
+    fn refresh_monitors(&mut self) {
+        match list_monitors() {
+            Ok(list) => {
+                self.monitors = list;
+                if self.selected_monitor >= self.monitors.len() {
+                    self.selected_monitor = 0;
+                }
+                self.capture_error = None;
+            }
+            Err(err) => {
+                self.capture_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn start_capture(&mut self) {
+        self.stop_capture();
+        if self.monitors.is_empty() {
+            self.capture_error = Some("No active monitors detected.".to_owned());
+            return;
+        }
+
+        let (producer, consumer) = LatestFrameMailbox::new();
+        consumer.set_preview_paused(self.gaming_mode);
+
+        match CaptureSession::start_monitor(self.selected_monitor, producer) {
+            Ok(session) => {
+                self.capture_session = Some(session);
+                self.frame_consumer = Some(consumer);
+                self.metrics.reset();
+                self.capture_error = None;
+            }
+            Err(err) => {
+                self.capture_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn stop_capture(&mut self) {
+        if let Some(session) = self.capture_session.take() {
+            session.stop();
+        }
+        self.frame_consumer = None;
+        self.metrics.reset();
+    }
+
+    fn set_gaming_mode(&mut self, enabled: bool) {
+        self.gaming_mode = enabled;
+        if let Some(consumer) = &self.frame_consumer {
+            consumer.set_preview_paused(enabled);
+        }
+    }
+
+    fn poll_latest_frame(&mut self, ctx: &egui::Context) {
+        if self.gaming_mode || !self.source_display_enabled {
+            return;
+        }
+
+        // Detect if capture stopped unexpectedly (e.g., monitor disconnected).
+        if let Some(session) = &self.capture_session
+            && !session.is_running()
+        {
+            self.capture_session = None;
+            self.frame_consumer = None;
+            self.capture_error = Some("Capture session ended (target closed or disconnected).".to_owned());
+            return;
+        }
+
+        let Some(consumer) = &self.frame_consumer else {
+            return;
+        };
+
+        if let Some(frame) = consumer.take_latest() {
+            let latency_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
+            self.metrics.record_frame(latency_ms);
+            self.last_frame_size = [frame.width, frame.height];
+
+            let color_image = ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.rgba,
+            );
+
+            match &mut self.preview_texture {
+                Some(handle) => handle.set(color_image, TextureOptions::LINEAR),
+                None => {
+                    let handle =
+                        ctx.load_texture("live_preview", color_image, TextureOptions::LINEAR);
+                    self.preview_texture = Some(handle);
+                }
+            }
+        }
+    }
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand
+                    icons::bolt(ui, 16.0, theme::ACCENT);
+                    ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
+                    ui.add_space(6.0);
+
+                    // Monitor selector
+                    let current_label = self
+                        .monitors
+                        .get(self.selected_monitor)
+                        .map(|m| m.name.as_str())
+                        .unwrap_or("No Display");
+
+                    let mut restart_capture = false;
+                    let is_capturing = self.is_capturing();
+                    egui::ComboBox::from_id_salt("monitor_picker")
+                        .width(230.0)
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, mon) in self.monitors.iter().enumerate() {
+                                if ui
+                                    .selectable_value(&mut self.selected_monitor, idx, &mon.name)
+                                    .changed()
+                                    && is_capturing
+                                {
+                                    restart_capture = true;
+                                }
+                            }
+                        });
+                    if restart_capture {
+                        self.start_capture();
+                    }
+
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_monitors();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Creator Rail toggle
+                        let rail_label = if self.show_creator_rail {
+                            "Hide Creator Rail"
+                        } else {
+                            "Show Creator Rail"
+                        };
+                        if ui.button(rail_label).clicked() {
+                            self.show_creator_rail = !self.show_creator_rail;
+                        }
+
+                        // Gaming Mode toggle (0% UI GPU steal)
+                        let gm_text = if self.gaming_mode {
+                            "Gaming Mode: ON"
+                        } else {
+                            "Gaming Mode: OFF"
+                        };
+                        let gm_btn = egui::Button::new(
+                            RichText::new(gm_text)
+                                .color(if self.gaming_mode { theme::OK } else { theme::INK })
+                                .strong(),
+                        )
+                        .stroke(Stroke::new(
+                            1.0,
+                            if self.gaming_mode { theme::OK } else { theme::LINE },
+                        ));
+                        if ui
+                            .add(gm_btn)
+                            .on_hover_text("Pause UI preview rendering for 0% GPU impact while gaming")
+                            .clicked()
+                        {
+                            self.set_gaming_mode(!self.gaming_mode);
+                        }
+
+                        // Telemetry strip (tabular monospace)
+                        let dropped = self
+                            .frame_consumer
+                            .as_ref()
+                            .map(FrameConsumer::dropped_count)
+                            .unwrap_or(0);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:5.1} FPS", self.metrics.fps()))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(if self.is_capturing() {
+                                                theme::OK
+                                            } else {
+                                                theme::MUTED
+                                            }),
+                                    );
+                                    ui.label(RichText::new("|").color(theme::LINE));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:4.1} ms",
+                                            self.metrics.avg_latency_ms()
+                                        ))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(theme::INK),
+                                    );
+                                    ui.label(RichText::new("|").color(theme::LINE));
+                                    ui.label(
+                                        RichText::new(format!("DROP {}", dropped))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(if dropped == 0 {
+                                                theme::MUTED
+                                            } else {
+                                                theme::WARN
+                                            }),
+                                    );
+                                });
+                            });
+                    });
+                });
+            });
+    }
+
+    fn draw_status_bar(&self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_color = if self.is_capturing() {
+                        theme::OK
+                    } else {
+                        theme::MUTED
+                    };
+                    icons::status_dot(ui, 3.5, dot_color);
+                    let status = if self.is_capturing() && self.gaming_mode {
+                        "CAPTURE ACTIVE · GAMING MODE (PREVIEW PAUSED)"
+                    } else if self.is_capturing() {
+                        "CAPTURE ACTIVE · WGC RGBA8"
+                    } else {
+                        "IDLE · ZERO BACKGROUND LOAD"
+                    };
+                    ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Canvas {}x{} · Native Rust wgpu",
+                                self.last_frame_size[0], self.last_frame_size[1]
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::MUTED),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn draw_creator_rail(&mut self, ui: &mut egui::Ui) {
+        if !self.show_creator_rail {
+            return;
+        }
+
+        egui::Panel::right("creator_rail")
+            .resizable(true)
+            .default_size(270.0)
+            .size_range(220.0..=380.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                // Activity Feed section
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ACTIVITY FEED")
+                            .strong()
+                            .size(11.5)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Test Alert").clicked() {
+                            self.alert_until = Some(Instant::now() + Duration::from_secs(3));
+                            self.activities.insert(
+                                0,
+                                ActivityEvent {
+                                    user: "TestViewer".to_owned(),
+                                    action: "triggered alert".to_owned(),
+                                    age: "now".to_owned(),
+                                },
+                            );
+                        }
+                    });
+                });
+                ui.separator();
+
+                for ev in self.activities.iter().take(4) {
+                    egui::Frame::new()
+                        .fill(theme::ELEVATED)
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&ev.user).strong().size(12.0).color(theme::ACCENT));
+                                ui.label(RichText::new(&ev.action).size(12.0).color(theme::INK));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(&ev.age)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                            });
+                        });
+                }
+
+                ui.add_space(10.0);
+
+                // Live Chat section
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("LIVE CHAT")
+                            .strong()
+                            .size(11.5)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Local Preview")
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::OK),
+                        );
+                    });
+                });
+                ui.separator();
+
+                let input_height = 34.0;
+                let scroll_height = (ui.available_height() - input_height - 8.0).max(80.0);
+
+                egui::Frame::new()
+                    .fill(theme::BG_DEEP)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(scroll_height)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                for msg in &self.chat_messages {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.label(
+                                            RichText::new(&msg.author)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(msg.color),
+                                        );
+                                        ui.label(RichText::new(&msg.body).size(12.0).color(theme::INK));
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                            });
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_draft)
+                            .hint_text("Send message...")
+                            .desired_width((ui.available_width() - 62.0).max(60.0)),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Send").clicked() || enter) && !self.chat_draft.trim().is_empty()
+                    {
+                        let body = self.chat_draft.trim().to_owned();
+                        self.chat_messages.push(ChatMessage {
+                            author: "You".to_owned(),
+                            color: theme::OK,
+                            body,
+                        });
+                        self.chat_draft.clear();
+                    }
+                });
+            });
+    }
+
+    fn draw_obs_bottom_docks(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("obs_docks")
+            .resizable(true)
+            .default_size(205.0)
+            .size_range(165.0..=300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_DEEP)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let avail_h = ui.available_height();
+                let gap = 8.0;
+                let col_w = ((avail_w - gap * 3.0) / 4.0).max(120.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+
+                    // Dock 1: Scenes (OBS style)
+                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
+                        theme::dock_frame().show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
+                            ui.label(
+                                RichText::new("SCENES")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.separator();
+                            for (idx, name) in self.scenes.iter().enumerate() {
+                                let selected = idx == self.active_scene;
+                                let btn = egui::Button::new(
+                                    RichText::new(name)
+                                        .size(12.5)
+                                        .color(if selected { theme::ACCENT } else { theme::INK }),
+                                )
+                                .fill(if selected {
+                                    theme::ACCENT_SOFT
+                                } else {
+                                    theme::ELEVATED
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if selected { theme::ACCENT } else { theme::LINE },
+                                ))
+                                .min_size(egui::vec2(ui.available_width(), 24.0));
+                                if ui.add(btn).clicked() {
+                                    self.active_scene = idx;
+                                }
+                            }
+                        });
+                    });
+
+                    // Dock 2: Sources (OBS style)
+                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
+                        theme::dock_frame().show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
+                            ui.label(
+                                RichText::new("SOURCES")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                icons::monitor(ui, 13.0, theme::ACCENT);
+                                ui.checkbox(&mut self.source_display_enabled, "Display Capture (WGC)");
+                            });
+                            ui.checkbox(&mut self.source_cam_enabled, "Camera (Phase 2)");
+                            ui.checkbox(&mut self.source_overlay_enabled, "Alert Overlay");
+                        });
+                    });
+
+                    // Dock 3: Audio Mixer (OBS style)
+                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
+                        theme::dock_frame().show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("AUDIO MIXER")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Phase 3")
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                            });
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Desktop Audio").size(12.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:3.0}%", self.desktop_volume * 100.0))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.desktop_volume, 0.0..=1.0)
+                                    .show_value(false),
+                            );
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Microphone").size(12.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:3.0}%", self.mic_volume * 100.0))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.mic_volume, 0.0..=1.0)
+                                    .show_value(false),
+                            );
+                        });
+                    });
+
+                    // Dock 4: Controls (OBS style)
+                    ui.allocate_ui(egui::vec2(col_w, avail_h), |ui| {
+                        theme::dock_frame().show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(col_w - 22.0, avail_h - 22.0));
+                            ui.label(
+                                RichText::new("CONTROLS")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.separator();
+
+                            let capturing = self.is_capturing();
+                            let cap_btn = egui::Button::new(
+                                RichText::new(if capturing {
+                                    "Stop Capture"
+                                } else {
+                                    "Start Capture"
+                                })
+                                .strong()
+                                .color(if capturing {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(5, 7, 10)
+                                }),
+                            )
+                            .fill(if capturing { theme::LIVE } else { theme::ACCENT })
+                            .min_size(egui::vec2(ui.available_width(), 28.0));
+
+                            if ui.add(cap_btn).clicked() {
+                                if capturing {
+                                    self.stop_capture();
+                                } else {
+                                    self.start_capture();
+                                }
+                            }
+
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new("Start Recording (Phase 4)")
+                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+                            );
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new("Start Stream RTMP (Phase 5)")
+                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+                            );
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_viewport(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::VIEWPORT_BG)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                if let Some(err) = &self.capture_error {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(45, 16, 20))
+                        .stroke(Stroke::new(1.0, theme::LIVE))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(err).color(Color32::from_rgb(252, 165, 165)));
+                        });
+                    ui.add_space(8.0);
+                }
+
+                let avail = ui.available_size();
+
+                if self.gaming_mode {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((avail.y * 0.34).max(0.0));
+                            ui.label(
+                                RichText::new("GAMING MODE ACTIVE — PREVIEW PAUSED")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme::OK),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Preview uploads and UI repaints are halted (0% UI GPU usage).\nDisable Gaming Mode in the top bar anytime to view the canvas.",
+                                )
+                                .size(12.5)
+                                .color(theme::MUTED),
+                            );
+                        });
+                    });
+                    return;
+                }
+
+                if self.is_capturing() && self.source_display_enabled {
+                    if let Some(tex) = &self.preview_texture {
+                        let fitted = layout::fit_rect_preserving_aspect(
+                            [avail.x, avail.y],
+                            self.last_frame_size,
+                        );
+                        ui.centered_and_justified(|ui| {
+                            ui.image((tex.id(), egui::vec2(fitted[0], fitted[1])));
+                        });
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("Waiting for first frame from Windows Graphics Capture...")
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    }
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((avail.y * 0.36).max(0.0));
+                            let scene_name = self
+                                .scenes
+                                .get(self.active_scene)
+                                .map(String::as_str)
+                                .unwrap_or("Main Gameplay");
+                            ui.label(
+                                RichText::new(format!("SCENE: {}", scene_name))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::ACCENT),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Preview Idle — Click Start Capture to begin live display preview")
+                                    .size(13.5)
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    });
+                }
+
+                // Native test alert overlay (Phase 6 wires real Twitch/YouTube events)
+                if self.source_overlay_enabled
+                    && let Some(until) = self.alert_until
+                {
+                    if Instant::now() < until {
+                        let rect = ui.max_rect();
+                        let banner_pos = egui::pos2(rect.center().x - 125.0, rect.top() + 14.0);
+                        let banner_rect = egui::Rect::from_min_size(banner_pos, egui::vec2(250.0, 32.0));
+                        ui.painter().rect_filled(banner_rect, 6.0, Color32::from_rgba_unmultiplied(10, 14, 20, 235));
+                        ui.painter().rect_stroke(
+                            banner_rect,
+                            6.0,
+                            Stroke::new(1.0, theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            banner_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "TEST ALERT · NEW FOLLOWER",
+                            egui::FontId::monospace(12.0),
+                            theme::INK,
+                        );
+                    } else {
+                        self.alert_until = None;
+                    }
+                }
+            });
+    }
+}
+
+impl eframe::App for RustCastApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_latest_frame(ui.ctx());
+
+        self.draw_top_bar(ui);
+        self.draw_status_bar(ui);
+        self.draw_creator_rail(ui);
+        self.draw_obs_bottom_docks(ui);
+        self.draw_viewport(ui);
+
+        // Zero-input-delay rule: only request continuous repaints while actively
+        // previewing a live stream (or showing a temporary alert). Idle & Gaming Mode
+        // sleep at 0% GPU/CPU until user interaction.
+        if (self.is_capturing() && !self.gaming_mode && self.source_display_enabled)
+            || self.alert_until.is_some()
+        {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl Drop for RustCastApp {
+    fn drop(&mut self) {
+        self.stop_capture();
+    }
+}

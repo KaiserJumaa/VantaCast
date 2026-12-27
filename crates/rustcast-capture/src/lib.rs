@@ -37,7 +37,8 @@ pub fn convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>) -> Result<(), Capture
     }
     dst.clear();
     dst.reserve(src.len());
-    for px in src.chunks_exact(4) {
+    let (chunks, _) = src.as_chunks::<4>();
+    for px in chunks {
         dst.push(px[2]);
         dst.push(px[1]);
         dst.push(px[0]);

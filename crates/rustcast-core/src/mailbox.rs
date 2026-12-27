@@ -26,6 +26,7 @@ pub struct FrameConsumer {
 }
 
 impl LatestFrameMailbox {
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (FrameProducer, FrameConsumer) {
         let inner = Arc::new(MailboxInner {
             latest: Mutex::new(None),
