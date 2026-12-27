@@ -1,6 +1,17 @@
-//! Real-time Windows WASAPI audio capture & lock-free peak metering
+//! Real-time Windows WASAPI audio capture, lock-free ring buffers, DSP, and multi-track mixing
 //! (Desktop loopback + Microphone input) for RustCast.
 
+pub mod dsp;
+pub mod mixer;
+
+pub use dsp::{NoiseGate, db_to_linear, soft_clip_f32};
+pub use mixer::{
+    AudioMixer, MIXER_CHANNELS, MIXER_FRAME_COUNT, MIXER_PACKET_SAMPLES, MIXER_SAMPLE_RATE,
+    mix_frame_buffers,
+};
+
+use ringbuf::HeapProd;
+use ringbuf::traits::Producer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -290,6 +301,112 @@ fn run_meter_loop(
             Err(_) => {
                 // Loopback fires no events during complete silence — smoothly drop meter to 0.
                 peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    let _ = audio_client.stop_stream();
+    Ok(())
+}
+
+/// Captures 48 kHz stereo f32 PCM samples from a WASAPI endpoint and pushes them
+/// into a lock-free SPSC ring buffer with zero per-packet allocations.
+pub(crate) fn run_capture_to_ring(
+    kind: AudioDeviceKind,
+    device_id: Option<&str>,
+    mut prod: HeapProd<f32>,
+    stop_flag: &AtomicBool,
+) -> Result<(), AudioError> {
+    let _ = wasapi::initialize_mta();
+    let enumerator =
+        DeviceEnumerator::new().map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let device = match device_id {
+        Some(id) => enumerator
+            .get_device(id)
+            .map_err(|e| AudioError::DeviceNotFound(e.to_string()))?,
+        None => enumerator
+            .get_default_device(kind.wasapi_direction())
+            .map_err(|e| AudioError::DeviceNotFound(e.to_string()))?,
+    };
+
+    let mut audio_client = device
+        .get_iaudioclient()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let desired_format =
+        WaveFormat::new(32, 32, SampleType::Float, MIXER_SAMPLE_RATE as usize, 2, None);
+    let block_align = desired_format.get_blockalign() as usize;
+    let (def_time, _min_time) = audio_client
+        .get_device_period()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: def_time,
+    };
+
+    audio_client
+        .initialize_client(&desired_format, Direction::Capture, mode, None)
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let h_event = audio_client
+        .set_get_eventhandle()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let buffer_frames = audio_client
+        .get_buffer_size()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))? as usize;
+
+    let capture_client = audio_client
+        .get_audiocaptureclient()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    let mut raw_buf = vec![0u8; buffer_frames.max(2048) * block_align];
+    let mut f32_buf = vec![0.0f32; buffer_frames.max(2048) * 2];
+
+    audio_client
+        .start_stream()
+        .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        if h_event.wait_for_event(40).is_ok() {
+            loop {
+                let available = capture_client
+                    .get_next_packet_size()
+                    .unwrap_or(None)
+                    .unwrap_or(0);
+                if available == 0 {
+                    break;
+                }
+                let needed_bytes = (available as usize) * block_align;
+                if needed_bytes > raw_buf.len() {
+                    raw_buf.resize(needed_bytes, 0);
+                }
+                match capture_client.read_from_device(&mut raw_buf[..needed_bytes]) {
+                    Ok((frames_read, info)) => {
+                        if frames_read == 0 {
+                            break;
+                        }
+                        let sample_count = (frames_read as usize) * 2;
+                        if sample_count > f32_buf.len() {
+                            f32_buf.resize(sample_count, 0.0);
+                        }
+                        if info.flags.silent {
+                            f32_buf[..sample_count].fill(0.0);
+                        } else {
+                            let bytes_read = (frames_read as usize) * block_align;
+                            let (chunks, _) = raw_buf[..bytes_read].as_chunks::<4>();
+                            for (dst, &chunk) in
+                                f32_buf[..sample_count].iter_mut().zip(chunks.iter())
+                            {
+                                *dst = f32::from_le_bytes(chunk);
+                            }
+                        }
+                        let _ = prod.push_slice(&f32_buf[..sample_count]);
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }

@@ -1,0 +1,380 @@
+//! Lock-free real-time multi-track 48 kHz stereo audio mixer.
+
+use crate::dsp::{NoiseGate, soft_clip_f32};
+use crate::{AudioDeviceKind, AudioError, compute_peak_f32, run_capture_to_ring};
+use ringbuf::traits::{Consumer, Split};
+use ringbuf::{HeapCons, HeapRb};
+use rustcast_core::{MasterClock, MixedAudioPacket};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MIXER_SAMPLE_RATE: u32 = 48_000;
+pub const MIXER_CHANNELS: u16 = 2;
+/// 20 ms at 48 kHz = 960 stereo frames = 1920 interleaved f32 samples (exact Opus/AAC packet size).
+pub const MIXER_FRAME_COUNT: usize = 960;
+pub const MIXER_PACKET_SAMPLES: usize = MIXER_FRAME_COUNT * (MIXER_CHANNELS as usize);
+/// 200 ms lock-free ring buffer capacity per track.
+const TRACK_RING_CAPACITY: usize = MIXER_PACKET_SAMPLES * 10;
+
+/// Pure deterministic multi-track mixing core (unit-testable without OS audio hardware).
+/// Sums each `(samples, gain, muted)` track into `out`, applies soft limiting, and returns master peak.
+pub fn mix_frame_buffers(tracks: &[(&[f32], f32, bool)], out: &mut [f32]) -> f32 {
+    out.fill(0.0);
+    for &(samples, gain, muted) in tracks {
+        if muted || gain <= 0.0001 {
+            continue;
+        }
+        let len = samples.len().min(out.len());
+        for i in 0..len {
+            out[i] += samples[i] * gain;
+        }
+    }
+
+    let mut master_peak = 0.0f32;
+    for s in out.iter_mut() {
+        *s = soft_clip_f32(*s);
+        let a = s.abs();
+        if a > master_peak {
+            master_peak = a;
+        }
+    }
+    master_peak
+}
+
+struct TrackControl {
+    volume_bits: AtomicU32,
+    muted: AtomicBool,
+    noise_gate_enabled: AtomicBool,
+    peak_bits: AtomicU32,
+    stop_flag: AtomicBool,
+}
+
+impl TrackControl {
+    fn new(volume: f32, noise_gate_enabled: bool) -> Self {
+        Self {
+            volume_bits: AtomicU32::new(volume.clamp(0.0, 1.5).to_bits()),
+            muted: AtomicBool::new(false),
+            noise_gate_enabled: AtomicBool::new(noise_gate_enabled),
+            peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            stop_flag: AtomicBool::new(false),
+        }
+    }
+}
+
+struct ActiveTrackState {
+    control: Arc<TrackControl>,
+    consumer: HeapCons<f32>,
+    gate: NoiseGate,
+    scratch: Vec<f32>,
+    capture_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ActiveTrackState {
+    fn drop(&mut self) {
+        self.control.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.capture_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Real-time 48 kHz stereo mixer combining all desktop loopback & microphone tracks
+/// via lock-free SPSC ring buffers onto a single synchronized [`MasterClock`].
+pub struct AudioMixer {
+    tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>>,
+    controls: Arc<Mutex<HashMap<u64, Arc<TrackControl>>>>,
+    master_peak_bits: Arc<AtomicU32>,
+    packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>>,
+    stop_flag: Arc<AtomicBool>,
+    mixer_thread: Option<JoinHandle<()>>,
+}
+
+impl AudioMixer {
+    pub fn start(clock: MasterClock) -> Result<Self, AudioError> {
+        let tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let controls: Arc<Mutex<HashMap<u64, Arc<TrackControl>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let master_peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>> =
+            Arc::new(Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let tracks_bg = Arc::clone(&tracks);
+        let peak_bg = Arc::clone(&master_peak_bits);
+        let sink_bg = Arc::clone(&packet_sink);
+        let stop_bg = Arc::clone(&stop_flag);
+
+        let mixer_thread = thread::Builder::new()
+            .name("rustcast-audio-mixer".to_owned())
+            .spawn(move || {
+                run_mixer_loop(clock, tracks_bg, peak_bg, sink_bg, stop_bg);
+            })
+            .map_err(|e| AudioError::InitFailed(e.to_string()))?;
+
+        Ok(Self {
+            tracks,
+            controls,
+            master_peak_bits,
+            packet_sink,
+            stop_flag,
+            mixer_thread: Some(mixer_thread),
+        })
+    }
+
+    /// Registers and starts capturing a new audio track (Desktop loopback or Microphone).
+    pub fn add_track(
+        &self,
+        track_id: u64,
+        kind: AudioDeviceKind,
+        device_id: Option<String>,
+        volume: f32,
+        noise_gate_enabled: bool,
+    ) {
+        self.remove_track(track_id);
+
+        let control = Arc::new(TrackControl::new(volume, noise_gate_enabled));
+        let rb = HeapRb::<f32>::new(TRACK_RING_CAPACITY);
+        let (prod, cons) = rb.split();
+
+        let ctrl_bg = Arc::clone(&control);
+        let thread_name = format!("rustcast-track-{}", track_id);
+        let capture_thread = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                if let Err(err) =
+                    run_capture_to_ring(kind, device_id.as_deref(), prod, &ctrl_bg.stop_flag)
+                {
+                    tracing::warn!(%err, track_id, ?kind, "Audio track capture ended");
+                }
+            })
+            .ok();
+
+        let state = ActiveTrackState {
+            control: Arc::clone(&control),
+            consumer: cons,
+            gate: NoiseGate::new(MIXER_SAMPLE_RATE, -38.0),
+            scratch: vec![0.0; MIXER_PACKET_SAMPLES],
+            capture_thread,
+        };
+
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(track_id, control);
+        self.tracks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(track_id, state);
+    }
+
+    pub fn remove_track(&self, track_id: u64) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&track_id);
+        // Dropping ActiveTrackState outside the map lock stops & joins its WASAPI thread cleanly.
+        let removed = self
+            .tracks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&track_id);
+        drop(removed);
+    }
+
+    pub fn set_track_volume(&self, track_id: u64, volume: f32) {
+        if let Some(ctrl) = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&track_id)
+        {
+            ctrl.volume_bits
+                .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_track_muted(&self, track_id: u64, muted: bool) {
+        if let Some(ctrl) = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&track_id)
+        {
+            ctrl.muted.store(muted, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_track_noise_gate(&self, track_id: u64, enabled: bool) {
+        if let Some(ctrl) = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&track_id)
+        {
+            ctrl.noise_gate_enabled.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub fn track_peak_linear(&self, track_id: u64) -> f32 {
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&track_id)
+            .map(|c| f32::from_bits(c.peak_bits.load(Ordering::Relaxed)))
+            .unwrap_or(0.0)
+    }
+
+    pub fn master_peak_linear(&self) -> f32 {
+        f32::from_bits(self.master_peak_bits.load(Ordering::Relaxed))
+    }
+
+    /// Attaches a bounded downstream receiver (e.g., Phase 4 AAC/Opus encoder) for mixed 20 ms packets.
+    pub fn attach_sink(&self) -> mpsc::Receiver<MixedAudioPacket> {
+        let (tx, rx) = mpsc::sync_channel(32);
+        *self.packet_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    pub fn detach_sink(&self) {
+        *self.packet_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for AudioMixer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.mixer_thread.take() {
+            let _ = handle.join();
+        }
+        self.tracks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+fn run_mixer_loop(
+    clock: MasterClock,
+    tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>>,
+    master_peak_bits: Arc<AtomicU32>,
+    packet_sink: Arc<Mutex<Option<SyncSender<MixedAudioPacket>>>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let tick = Duration::from_millis(20);
+    let mut next_deadline = Instant::now() + tick;
+    let mut master_buf = vec![0.0f32; MIXER_PACKET_SAMPLES];
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if next_deadline > now {
+            thread::sleep(next_deadline - now);
+        }
+        next_deadline += tick;
+        // Avoid catch-up bursts if Windows slept or resumed
+        let after = Instant::now();
+        if next_deadline + Duration::from_millis(80) < after {
+            next_deadline = after + tick;
+        }
+
+        master_buf.fill(0.0);
+
+        {
+            let mut map = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            for state in map.values_mut() {
+                state.scratch.fill(0.0);
+                let popped = state.consumer.pop_slice(&mut state.scratch);
+                if popped == 0 {
+                    state
+                        .control
+                        .peak_bits
+                        .store(0.0f32.to_bits(), Ordering::Relaxed);
+                    continue;
+                }
+
+                if state.control.noise_gate_enabled.load(Ordering::Relaxed) {
+                    state.gate.process_stereo_interleaved(&mut state.scratch[..popped]);
+                }
+
+                let muted = state.control.muted.load(Ordering::Relaxed);
+                let vol = f32::from_bits(state.control.volume_bits.load(Ordering::Relaxed));
+
+                if muted || vol <= 0.0001 {
+                    state
+                        .control
+                        .peak_bits
+                        .store(0.0f32.to_bits(), Ordering::Relaxed);
+                    continue;
+                }
+
+                let post_peak = (compute_peak_f32(&state.scratch[..popped]) * vol).min(1.0);
+                state
+                    .control
+                    .peak_bits
+                    .store(post_peak.to_bits(), Ordering::Relaxed);
+
+                for (dst, &src) in master_buf.iter_mut().zip(state.scratch[..popped].iter()) {
+                    *dst += src * vol;
+                }
+            }
+        }
+
+        let mut master_peak = 0.0f32;
+        for s in &mut master_buf {
+            *s = soft_clip_f32(*s);
+            let a = s.abs();
+            if a > master_peak {
+                master_peak = a;
+            }
+        }
+        master_peak_bits.store(master_peak.to_bits(), Ordering::Relaxed);
+
+        let sink_guard = packet_sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = sink_guard.as_ref() {
+            let pkt = MixedAudioPacket {
+                pts_us: clock.now_pts_us(),
+                sample_rate: MIXER_SAMPLE_RATE,
+                channels: MIXER_CHANNELS,
+                samples: master_buf.clone(),
+            };
+            let _ = tx.try_send(pkt);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_frame_buffers_sums_tracks_with_gain_and_respects_mute() {
+        let a = [0.2f32, -0.2, 0.4, -0.4];
+        let b = [0.3f32, 0.3, 0.3, 0.3];
+        let c = [0.9f32, 0.9, 0.9, 0.9];
+        let mut out = [0.0f32; 4];
+
+        let peak = mix_frame_buffers(
+            &[(&a, 1.0, false), (&b, 0.5, false), (&c, 1.0, true)],
+            &mut out,
+        );
+
+        assert!((out[0] - 0.35).abs() < 1e-5, "got {:?}", out);
+        assert!((out[1] - (-0.05)).abs() < 1e-5, "got {:?}", out);
+        assert!((out[2] - 0.55).abs() < 1e-5, "got {:?}", out);
+        assert!((peak - 0.55).abs() < 1e-5, "got peak {}", peak);
+    }
+
+    #[test]
+    fn mix_frame_buffers_soft_limits_when_tracks_exceed_full_scale() {
+        let loud = [0.9f32, -0.9, 0.9, -0.9];
+        let mut out = [0.0f32; 4];
+        let peak = mix_frame_buffers(&[(&loud, 1.0, false), (&loud, 1.0, false)], &mut out);
+        assert!(peak <= 1.0 && peak > 0.85, "got peak {}", peak);
+        assert!(out.iter().all(|&s| (-1.0..=1.0).contains(&s)));
+    }
+}
