@@ -17,6 +17,10 @@
   - `D:` (1 TB HDD, ~98.8 GB free): Project repo (`D:\Projects\rustcast`), Cargo build `target/`, Cargo crate cache (`D:\DevTools\cargo-cache`), Visual Studio Build Tools (`D:\DevTools\VSBuildTools`), and recordings (`D:\Projects\rustcast\recordings`).
 - **Low-Latency Rule:** Never buffer unbounded video frames in memory; use latest-frame / single-slot drop-oldest handoffs so latency stays flat under load.
 - **No Electron / No Qt / No `libobs`:** 100% native Rust engine and UI.
+- **UI & Aesthetics Rules:**
+  - **Hybrid Layout:** Classic OBS bottom docks (`Scenes`, `Sources`, `Audio Mixer`, `Controls`) beneath the main preview canvas, paired with a **collapsible right-hand Creator Sidebar** (`Activity Feed` + `Live Chat`) and a top telemetry bar with a 1-click **Gaming Mode (Pause Preview)** toggle.
+  - **Zero Emojis:** Never use emoji characters anywhere in the UI; draw crisp 1.5px monochrome vector icons (`egui::Painter` or bundled Lucide/Phosphor icon font).
+  - **Pro Typography:** Clean geometric UI font (Inter / Segoe UI Variable) paired with tabular monospace (`JetBrains Mono` / `Cascadia Mono`) for all live counters (FPS, ms, dB, bitrate) so numbers never jitter.
 - **Milestone Discipline:** Every phase produces a runnable, testable desktop app with measurable performance metrics (FPS, frame time, RAM, capture-to-display latency).
 
 ## Review Focus
