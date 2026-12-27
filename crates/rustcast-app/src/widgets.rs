@@ -65,30 +65,61 @@ pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) ->
     resp
 }
 
-/// OBS-style source card row with left vector icon and right-aligned visibility eye toggle.
-pub fn source_row(ui: &mut egui::Ui, icon: IconKind, name: &str, enabled: &mut bool) -> Response {
+/// OBS-style source card row with left vector icon, click-to-select body,
+/// and independent right-aligned visibility eye toggle.
+pub fn source_row(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    name: &str,
+    selected: bool,
+    enabled: &mut bool,
+) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
 
-    if resp.clicked() {
+    let eye_hit = Rect::from_min_max(
+        Pos2::new(rect.right() - 28.0, rect.top()),
+        rect.max,
+    );
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && eye_hit.contains(pos)
+    {
         *enabled = !*enabled;
     }
 
-    let fill = if resp.hovered() {
-        theme::HOVER
+    let (fill, stroke) = if selected {
+        (
+            theme::ACCENT_SOFT,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 115)),
+        )
+    } else if resp.hovered() {
+        (theme::HOVER, Stroke::NONE)
     } else {
-        theme::ELEVATED
+        (theme::ELEVATED, Stroke::NONE)
     };
 
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(5), fill);
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+    }
 
-    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(13.0));
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
     icons::paint(
         p,
         icon_rect,
         icon,
-        if *enabled { theme::MUTED } else { Color32::from_rgb(72, 80, 96) },
+        if selected {
+            theme::ACCENT
+        } else if *enabled {
+            theme::MUTED
+        } else {
+            Color32::from_rgb(72, 80, 96)
+        },
     );
 
     p.text(
@@ -96,16 +127,32 @@ pub fn source_row(ui: &mut egui::Ui, icon: IconKind, name: &str, enabled: &mut b
         Align2::LEFT_CENTER,
         name,
         FontId::proportional(12.5),
-        if *enabled { theme::INK } else { theme::MUTED },
+        if selected {
+            theme::ACCENT
+        } else if *enabled {
+            theme::INK
+        } else {
+            theme::MUTED
+        },
     );
 
-    // Right-aligned crisp cyan eye/visibility toggle
-    let eye_rect = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::splat(14.0));
+    let eye_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 15.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
     icons::paint(
         p,
         eye_rect,
-        if *enabled { IconKind::Eye } else { IconKind::EyeOff },
-        if *enabled { theme::ACCENT } else { Color32::from_rgb(80, 88, 104) },
+        if *enabled {
+            IconKind::Eye
+        } else {
+            IconKind::EyeOff
+        },
+        if *enabled {
+            theme::ACCENT
+        } else {
+            Color32::from_rgb(80, 88, 104)
+        },
     );
 
     resp

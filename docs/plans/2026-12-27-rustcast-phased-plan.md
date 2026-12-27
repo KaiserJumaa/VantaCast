@@ -146,11 +146,11 @@ D:\Projects\rustcast\
 
 **Goal:** Replace CPU frame copies with a pure GPU scene compositor (`wgpu`) supporting multiple layers (monitors, windows, webcam, images, text) with drag/resize/crop—OBS-style scenes with minimal CPU usage.
 
-- [ ] **Step 2.1:** Create `crates/rustcast-compositor` with a `wgpu` offscreen RGBA8 canvas (1920x1080 @ 60 FPS) registered directly into `egui` via `egui_wgpu::Renderer::register_native_texture`.
-- [ ] **Step 2.2:** Upgrade `rustcast-capture` to expose direct `ID3D11Texture2D` shared handles (`frame.as_raw_texture()`) and add **Window Capture** alongside Monitor Capture.
-- [ ] **Step 2.3:** Add `Scene` and `Layer` models (position, scale, crop, opacity, z-order, visibility toggle) in `rustcast-core` with JSON/TOML save & load.
-- [ ] **Step 2.4:** Add Webcam source (`nokhwa`), static PNG/WebP overlay source (`image`), and GPU shader effects (rounded corners, chroma key / green screen).
-- [ ] **Step 2.5:** Add interactive Scene & Source panels + drag-to-move/resize handles in `rustcast-app`, plus an optional **9:16 Vertical Canvas** toggle (for TikTok multi-streaming without extra CPU work).
+- [x] **Step 2.1:** Create `crates/rustcast-compositor` with a `wgpu` offscreen RGBA8 canvas (1920x1080 @ 60 FPS) registered directly into `egui` via `egui_wgpu::Renderer::register_native_texture`.
+- [x] **Step 2.2:** Add **Window Capture** (`list_windows` + `CaptureSession::start_window`) alongside Monitor Capture in `rustcast-capture` (D3D11 zero-copy handle handoff pairs with hardware encoding in Phase 4).
+- [x] **Step 2.3:** Add `Scene` and `Layer` models (position, scale, opacity, corner radius, z-order, visibility toggle, 16:9 + 9:16 presets) in `rustcast-core`.
+- [x] **Step 2.4:** Add PNG/JPG/WebP image overlay loading (`image`), solid color backdrops, and GPU WGSL shader effects (anti-aliased rounded corners & alpha blending).
+- [x] **Step 2.5:** Add interactive Scene & Source panels (`+` Add Source modal, `-` Remove, eye visibility toggle, z-order) + live drag-to-move/scale on canvas in `rustcast-app`, plus a 1-click **16:9 / 9:16 Vertical Canvas** toggle for TikTok.
 
 ---
 

@@ -1,24 +1,38 @@
-//! Main RustCast hybrid desktop UI: OBS bottom docks + collapsible Creator/Chat rail
-//! + Gaming Mode (0% UI GPU preview pause) + live Windows Graphics Capture preview.
+//! Main RustCast hybrid desktop UI:
+//! - Multi-layer wgpu WGSL GPU scene compositor (16:9 + 9:16 vertical)
+//! - Display Capture + individual Game/Window Capture + Image Overlays
+//! - Interactive canvas layer selection, drag-to-move, scale & corner radius controls
+//! - Live Windows WASAPI multi-track audio mixer (multiple outputs + multiple mics)
+//! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
 use crate::icons::{self, IconKind};
 use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureId};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, TextureId};
 use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_audio::{
     AudioDeviceInfo, AudioDeviceKind, AudioMeterStream, linear_to_meter_level, list_devices,
     smooth_meter,
 };
-use rustcast_capture::{CaptureSession, list_monitors};
-use rustcast_core::{CaptureSource, FrameConsumer, LatestFrameMailbox, PipelineMetrics};
+use rustcast_capture::{CaptureSession, WindowTarget, list_monitors, list_windows};
+use rustcast_compositor::GpuCompositor;
+use rustcast_core::{
+    CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
+    LayerTransform, PipelineMetrics, Scene,
+};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+struct ActiveCapture {
+    session: CaptureSession,
+    consumer: FrameConsumer,
+}
 
 struct AudioTrack {
     id: u64,
     label: String,
     kind: AudioDeviceKind,
-    /// `None` means Windows System Default for this kind.
     selected_device_id: Option<String>,
     volume: f32,
     muted: bool,
@@ -27,7 +41,13 @@ struct AudioTrack {
 }
 
 impl AudioTrack {
-    fn new(id: u64, label: String, kind: AudioDeviceKind, device_id: Option<String>, volume: f32) -> Self {
+    fn new(
+        id: u64,
+        label: String,
+        kind: AudioDeviceKind,
+        device_id: Option<String>,
+        volume: f32,
+    ) -> Self {
         let stream = AudioMeterStream::start(kind, device_id.clone()).ok();
         Self {
             id,
@@ -64,12 +84,6 @@ impl AudioTrack {
     }
 }
 
-struct GpuPreviewTexture {
-    texture: wgpu::Texture,
-    texture_id: TextureId,
-    size: [u32; 2],
-}
-
 struct ChatMessage {
     author: String,
     color: Color32,
@@ -84,13 +98,18 @@ struct ActivityEvent {
 
 pub struct RustCastApp {
     monitors: Vec<CaptureSource>,
+    windows: Vec<WindowTarget>,
     selected_monitor: usize,
 
-    capture_session: Option<CaptureSession>,
-    frame_consumer: Option<FrameConsumer>,
+    // GPU Scene Compositor + registered egui native texture
     wgpu_state: Option<RenderState>,
-    gpu_preview: Option<GpuPreviewTexture>,
-    last_frame_size: [u32; 2],
+    compositor: Option<GpuCompositor>,
+    compositor_tex_id: Option<TextureId>,
+    canvas_preset: CanvasPreset,
+
+    // Per-layer live WGC capture sessions
+    capturing_enabled: bool,
+    active_captures: HashMap<u64, ActiveCapture>,
     metrics: PipelineMetrics,
     capture_error: Option<String>,
 
@@ -98,15 +117,18 @@ pub struct RustCastApp {
     gaming_mode: bool,
     show_creator_rail: bool,
 
-    // OBS-style Scenes & Sources state
-    scenes: Vec<String>,
+    // OBS-style Scenes & Layers
+    scenes: Vec<Scene>,
     active_scene: usize,
-    source_display_enabled: bool,
-    source_cam_enabled: bool,
-    source_border_enabled: bool,
-    source_overlay_enabled: bool,
+    selected_layer_id: Option<u64>,
+    dragging_layer: bool,
+    next_id: u64,
 
-    // Live WASAPI Audio Mixer state (multiple outputs + multiple microphones)
+    // Add Source modal/popup state
+    show_add_source_modal: bool,
+    image_path_draft: String,
+
+    // Live WASAPI Audio Mixer
     output_devices: Vec<AudioDeviceInfo>,
     input_devices: Vec<AudioDeviceInfo>,
     audio_tracks: Vec<AudioTrack>,
@@ -129,6 +151,7 @@ impl RustCastApp {
             Ok(list) => (list, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
         };
+        let windows = list_windows().unwrap_or_default();
 
         let output_devices = list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
         let input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
@@ -150,29 +173,110 @@ impl RustCastApp {
             ),
         ];
 
+        let canvas_preset = CanvasPreset::Landscape16x9;
+        let wgpu_state = cc.wgpu_render_state.clone();
+        let (compositor, compositor_tex_id) = if let Some(state) = &wgpu_state {
+            let comp = GpuCompositor::new(&state.device, &state.queue, canvas_preset.dimensions());
+            let tex_id = state.renderer.write().register_native_texture(
+                &state.device,
+                comp.output_view(),
+                wgpu::FilterMode::Linear,
+            );
+            (Some(comp), Some(tex_id))
+        } else {
+            (None, None)
+        };
+
+        let scenes = vec![
+            Scene {
+                id: 1,
+                name: "Main Gameplay".to_owned(),
+                layers: vec![Layer {
+                    id: 10,
+                    name: "Primary Display".to_owned(),
+                    kind: LayerKind::DisplayCapture { monitor_index: 0 },
+                    transform: LayerTransform::fullscreen(),
+                    visible: true,
+                }],
+            },
+            Scene {
+                id: 2,
+                name: "Just Chatting".to_owned(),
+                layers: vec![
+                    Layer {
+                        id: 20,
+                        name: "Studio Backdrop".to_owned(),
+                        kind: LayerKind::SolidColor {
+                            rgba: [0.06, 0.08, 0.12, 1.0],
+                        },
+                        transform: LayerTransform::fullscreen(),
+                        visible: true,
+                    },
+                    Layer {
+                        id: 21,
+                        name: "Display PiP".to_owned(),
+                        kind: LayerKind::DisplayCapture { monitor_index: 0 },
+                        transform: LayerTransform {
+                            x: 0.06,
+                            y: 0.10,
+                            width: 0.62,
+                            height: 0.62,
+                            opacity: 1.0,
+                            corner_radius: 0.03,
+                        },
+                        visible: true,
+                    },
+                ],
+            },
+            Scene {
+                id: 3,
+                name: "Starting Soon".to_owned(),
+                layers: vec![Layer {
+                    id: 30,
+                    name: "Midnight Backdrop".to_owned(),
+                    kind: LayerKind::SolidColor {
+                        rgba: [0.05, 0.07, 0.11, 1.0],
+                    },
+                    transform: LayerTransform::fullscreen(),
+                    visible: true,
+                }],
+            },
+            Scene {
+                id: 4,
+                name: "Be Right Back".to_owned(),
+                layers: vec![Layer {
+                    id: 40,
+                    name: "Carbon Backdrop".to_owned(),
+                    kind: LayerKind::SolidColor {
+                        rgba: [0.08, 0.07, 0.09, 1.0],
+                    },
+                    transform: LayerTransform::fullscreen(),
+                    visible: true,
+                }],
+            },
+        ];
+
         Self {
             monitors,
+            windows,
             selected_monitor: 0,
-            capture_session: None,
-            frame_consumer: None,
-            wgpu_state: cc.wgpu_render_state.clone(),
-            gpu_preview: None,
-            last_frame_size: [1920, 1080],
+            wgpu_state,
+            compositor,
+            compositor_tex_id,
+            canvas_preset,
+            capturing_enabled: false,
+            active_captures: HashMap::new(),
             metrics: PipelineMetrics::new(60),
             capture_error,
             gaming_mode: false,
             show_creator_rail: true,
-            scenes: vec![
-                "Main Gameplay".to_owned(),
-                "Just Chatting".to_owned(),
-                "Starting Soon".to_owned(),
-                "Be Right Back".to_owned(),
-            ],
+            scenes,
             active_scene: 0,
-            source_display_enabled: true,
-            source_cam_enabled: true,
-            source_border_enabled: true,
-            source_overlay_enabled: true,
+            selected_layer_id: Some(10),
+            dragging_layer: false,
+            next_id: 100,
+            show_add_source_modal: false,
+            image_path_draft: String::new(),
             output_devices,
             input_devices,
             audio_tracks,
@@ -182,33 +286,47 @@ impl RustCastApp {
             activities: vec![
                 ActivityEvent {
                     user: "System".to_owned(),
-                    action: "WGC capture ready".to_owned(),
+                    action: "GPU compositor ready".to_owned(),
                     age: "now".to_owned(),
                 },
                 ActivityEvent {
                     user: "Phase 5".to_owned(),
-                    action: "Twitch/YT feed".to_owned(),
+                    action: "Twitch/TikTok feed".to_owned(),
                     age: "--".to_owned(),
                 },
             ],
             chat_messages: vec![ChatMessage {
                 author: "RustCast".to_owned(),
                 color: theme::ACCENT,
-                body: "Live chat panel ready. Select a monitor and click Start Capture.".to_owned(),
+                body: "Phase 2 GPU Compositor active. Click + in Sources to add a Game Window or Image Overlay, and drag layers right on the canvas.".to_owned(),
             }],
             chat_draft: String::new(),
             alert_until: None,
         }
     }
 
-    fn is_capturing(&self) -> bool {
-        self.capture_session
-            .as_ref()
-            .map(CaptureSession::is_running)
-            .unwrap_or(false)
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 
-    fn refresh_monitors(&mut self) {
+    fn is_capturing(&self) -> bool {
+        self.capturing_enabled
+            && self
+                .active_captures
+                .values()
+                .any(|c| c.session.is_running())
+    }
+
+    fn total_dropped(&self) -> u64 {
+        self.active_captures
+            .values()
+            .map(|c| c.consumer.dropped_count())
+            .sum()
+    }
+
+    fn refresh_devices(&mut self) {
         match list_monitors() {
             Ok(list) => {
                 self.monitors = list;
@@ -221,145 +339,171 @@ impl RustCastApp {
                 self.capture_error = Some(err.to_string());
             }
         }
+        self.windows = list_windows().unwrap_or_default();
+        self.output_devices = list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
+        self.input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
+    }
+
+    fn set_canvas_preset(&mut self, preset: CanvasPreset) {
+        if self.canvas_preset == preset {
+            return;
+        }
+        self.canvas_preset = preset;
+        if let (Some(state), Some(comp), Some(tex_id)) = (
+            &self.wgpu_state,
+            &mut self.compositor,
+            self.compositor_tex_id,
+        ) && comp.resize_canvas(&state.device, preset.dimensions())
+        {
+            state
+                .renderer
+                .write()
+                .update_egui_texture_from_wgpu_texture(
+                    &state.device,
+                    comp.output_view(),
+                    wgpu::FilterMode::Linear,
+                    tex_id,
+                );
+        }
     }
 
     fn start_capture(&mut self) {
-        self.stop_capture();
-        if self.monitors.is_empty() {
-            self.capture_error = Some("No active monitors detected.".to_owned());
-            return;
-        }
-
-        let (producer, consumer) = LatestFrameMailbox::new();
-        consumer.set_preview_paused(self.gaming_mode);
-
-        match CaptureSession::start_monitor(self.selected_monitor, producer) {
-            Ok(session) => {
-                self.capture_session = Some(session);
-                self.frame_consumer = Some(consumer);
-                self.metrics.reset();
-                self.capture_error = None;
-            }
-            Err(err) => {
-                self.capture_error = Some(err.to_string());
-            }
-        }
+        self.capturing_enabled = true;
+        self.capture_error = None;
+        self.metrics.reset();
+        self.sync_scene_captures();
     }
 
     fn stop_capture(&mut self) {
-        if let Some(session) = self.capture_session.take() {
-            session.stop();
+        self.capturing_enabled = false;
+        for (_, cap) in self.active_captures.drain() {
+            cap.session.stop();
         }
-        self.frame_consumer = None;
         self.metrics.reset();
+    }
+
+    /// Ensures only capture-backed layers in the active scene have running WGC sessions.
+    fn sync_scene_captures(&mut self) {
+        if !self.capturing_enabled {
+            return;
+        }
+        let Some(scene) = self.scenes.get(self.active_scene) else {
+            return;
+        };
+
+        let needed_ids: Vec<u64> = scene
+            .layers
+            .iter()
+            .filter(|l| {
+                l.visible
+                    && matches!(
+                        l.kind,
+                        LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. }
+                    )
+            })
+            .map(|l| l.id)
+            .collect();
+
+        // Stop captures for layers not visible in the active scene
+        let stale: Vec<u64> = self
+            .active_captures
+            .keys()
+            .copied()
+            .filter(|id| !needed_ids.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(cap) = self.active_captures.remove(&id) {
+                cap.session.stop();
+            }
+        }
+
+        // Start captures for newly active layers
+        let layers_snapshot: Vec<(u64, LayerKind)> = scene
+            .layers
+            .iter()
+            .filter(|l| needed_ids.contains(&l.id) && !self.active_captures.contains_key(&l.id))
+            .map(|l| (l.id, l.kind.clone()))
+            .collect();
+
+        for (layer_id, kind) in layers_snapshot {
+            let (producer, consumer) = LatestFrameMailbox::new();
+            consumer.set_preview_paused(self.gaming_mode);
+
+            let res = match kind {
+                LayerKind::DisplayCapture { monitor_index } => {
+                    CaptureSession::start_monitor(monitor_index, producer)
+                }
+                LayerKind::WindowCapture { hwnd, .. } => {
+                    CaptureSession::start_window(hwnd, producer)
+                }
+                _ => continue,
+            };
+
+            match res {
+                Ok(session) => {
+                    self.active_captures
+                        .insert(layer_id, ActiveCapture { session, consumer });
+                }
+                Err(err) => {
+                    self.capture_error = Some(err.to_string());
+                }
+            }
+        }
     }
 
     fn set_gaming_mode(&mut self, enabled: bool) {
         self.gaming_mode = enabled;
-        if let Some(consumer) = &self.frame_consumer {
-            consumer.set_preview_paused(enabled);
+        for cap in self.active_captures.values() {
+            cap.consumer.set_preview_paused(enabled);
         }
     }
 
-    fn poll_latest_frame(&mut self) {
-        if self.gaming_mode || !self.source_display_enabled {
+    fn poll_and_composite(&mut self) {
+        if self.gaming_mode {
             return;
         }
-
-        // Detect if capture stopped unexpectedly (e.g., monitor disconnected).
-        if let Some(session) = &self.capture_session
-            && !session.is_running()
-        {
-            self.capture_session = None;
-            self.frame_consumer = None;
-            self.capture_error =
-                Some("Capture session ended (target closed or disconnected).".to_owned());
-            return;
-        }
-
-        let Some(consumer) = &self.frame_consumer else {
-            return;
-        };
-        let Some(wgpu_state) = &self.wgpu_state else {
+        let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) else {
             return;
         };
 
-        if let Some(frame) = consumer.take_latest() {
-            let latency_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
-            self.metrics.record_frame(latency_ms);
-            self.last_frame_size = [frame.width, frame.height];
-
-            let needs_realloc = self
-                .gpu_preview
-                .as_ref()
-                .map(|p| p.size != [frame.width, frame.height])
-                .unwrap_or(true);
-
-            if needs_realloc {
-                let texture = wgpu_state.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("rustcast_live_preview"),
-                    size: wgpu::Extent3d {
-                        width: frame.width,
-                        height: frame.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let mut renderer = wgpu_state.renderer.write();
-                let texture_id = match &self.gpu_preview {
-                    Some(existing) => {
-                        renderer.update_egui_texture_from_wgpu_texture(
-                            &wgpu_state.device,
-                            &view,
-                            wgpu::FilterMode::Linear,
-                            existing.texture_id,
-                        );
-                        existing.texture_id
-                    }
-                    None => renderer.register_native_texture(
-                        &wgpu_state.device,
-                        &view,
-                        wgpu::FilterMode::Linear,
-                    ),
-                };
-                self.gpu_preview = Some(GpuPreviewTexture {
-                    texture,
-                    texture_id,
-                    size: [frame.width, frame.height],
-                });
+        // Drain newest frame from every active capture layer directly into its GPU texture
+        let mut finished_ids = Vec::new();
+        for (&layer_id, cap) in &self.active_captures {
+            if !cap.session.is_running() {
+                finished_ids.push(layer_id);
+                continue;
             }
-
-            if let Some(preview) = &self.gpu_preview {
-                wgpu_state.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &preview.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
+            if let Some(frame) = cap.consumer.take_latest() {
+                let latency_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
+                self.metrics.record_frame(latency_ms);
+                comp.upload_layer_rgba(
+                    &state.device,
+                    &state.queue,
+                    layer_id,
+                    frame.width,
+                    frame.height,
                     &frame.rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(frame.width * 4),
-                        rows_per_image: Some(frame.height),
-                    },
-                    wgpu::Extent3d {
-                        width: frame.width,
-                        height: frame.height,
-                        depth_or_array_layers: 1,
-                    },
                 );
+                cap.consumer.recycle_buffer(frame.rgba);
             }
-
-            // Recycle the 8 MB pixel buffer right back to the capture thread (zero heap churn).
-            consumer.recycle_buffer(frame.rgba);
         }
+
+        for id in finished_ids {
+            if let Some(cap) = self.active_captures.remove(&id) {
+                cap.session.stop();
+            }
+            self.capture_error =
+                Some("A capture target closed or disconnected.".to_owned());
+        }
+
+        // Composite the active scene onto the GPU canvas texture in a single wgpu pass
+        if let Some(scene) = self.scenes.get(self.active_scene) {
+            comp.render_scene(&state.device, &state.queue, scene);
+        }
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -377,43 +521,69 @@ impl RustCastApp {
                     ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
                     ui.add_space(6.0);
 
-                    // Monitor selector
+                    // Primary Monitor quick selector
                     let current_label = self
                         .monitors
                         .get(self.selected_monitor)
                         .map(|m| m.name.as_str())
                         .unwrap_or("No Display");
 
-                    let mut restart_capture = false;
-                    let is_capturing = self.is_capturing();
+                    let mut monitor_changed = false;
                     egui::ComboBox::from_id_salt("monitor_picker")
-                        .width(230.0)
+                        .width(210.0)
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
                             for (idx, mon) in self.monitors.iter().enumerate() {
                                 if ui
                                     .selectable_value(&mut self.selected_monitor, idx, &mon.name)
                                     .changed()
-                                    && is_capturing
                                 {
-                                    restart_capture = true;
+                                    monitor_changed = true;
                                 }
                             }
                         });
-                    if restart_capture {
-                        self.start_capture();
+                    if monitor_changed {
+                        let new_idx = self.selected_monitor;
+                        if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+                            for layer in &mut scene.layers {
+                                if let LayerKind::DisplayCapture { monitor_index } = &mut layer.kind
+                                {
+                                    *monitor_index = new_idx;
+                                    if let Some(cap) = self.active_captures.remove(&layer.id) {
+                                        cap.session.stop();
+                                    }
+                                }
+                            }
+                        }
+                        self.sync_scene_captures();
                     }
 
                     if ui.button("Refresh").clicked() {
-                        self.refresh_monitors();
-                        self.output_devices =
-                            list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
-                        self.input_devices =
-                            list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
+                        self.refresh_devices();
+                        self.toast("Refreshed displays, windows, and audio devices");
+                    }
+
+                    // 16:9 / 9:16 Vertical Canvas toggle (TikTok / Twitch)
+                    ui.add_space(4.0);
+                    let next_preset = match self.canvas_preset {
+                        CanvasPreset::Landscape16x9 => CanvasPreset::Vertical9x16,
+                        CanvasPreset::Vertical9x16 => CanvasPreset::Landscape16x9,
+                    };
+                    if widgets::top_pill_button(
+                        ui,
+                        IconKind::Monitor,
+                        &format!("Canvas {}", self.canvas_preset.label()),
+                        (self.canvas_preset == CanvasPreset::Vertical9x16)
+                            .then_some(theme::ACCENT),
+                    )
+                    .on_hover_text("Toggle between 16:9 Landscape (1920x1080) and 9:16 Vertical (1080x1920 for TikTok)")
+                    .clicked()
+                    {
+                        self.set_canvas_preset(next_preset);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Creator Rail toggle with vector icon
+                        // Creator Rail toggle
                         if widgets::top_pill_button(
                             ui,
                             IconKind::Sidebar,
@@ -425,7 +595,7 @@ impl RustCastApp {
                             self.show_creator_rail = !self.show_creator_rail;
                         }
 
-                        // Gaming Mode toggle (0% UI GPU steal) with vector eye icon
+                        // Gaming Mode toggle (0% UI GPU steal)
                         let gm_label = if self.gaming_mode {
                             "Gaming Mode: On"
                         } else {
@@ -441,18 +611,14 @@ impl RustCastApp {
                             gm_label,
                             self.gaming_mode.then_some(theme::OK),
                         )
-                        .on_hover_text("Pause UI preview rendering for 0% GPU impact while gaming")
+                        .on_hover_text("Pause UI preview & GPU compositing for 0% GPU impact while gaming")
                         .clicked()
                         {
                             self.set_gaming_mode(!self.gaming_mode);
                         }
 
-                        // Telemetry strip (tabular monospace)
-                        let dropped = self
-                            .frame_consumer
-                            .as_ref()
-                            .map(FrameConsumer::dropped_count)
-                            .unwrap_or(0);
+                        // Telemetry strip
+                        let dropped = self.total_dropped();
                         egui::Frame::new()
                             .fill(theme::ELEVATED)
                             .stroke(Stroke::new(1.0, theme::LINE))
@@ -518,19 +684,22 @@ impl RustCastApp {
                     };
                     icons::status_dot(ui, 3.5, dot_color);
                     let status = if self.is_capturing() && self.gaming_mode {
-                        "CAPTURE ACTIVE · GAMING MODE (PREVIEW PAUSED)"
+                        "CAPTURE ACTIVE · GAMING MODE (0% UI GPU)"
                     } else if self.is_capturing() {
-                        "CAPTURE ACTIVE · WGC RGBA8"
+                        "GPU COMPOSITOR ACTIVE · WGC + WGSL"
                     } else {
-                        "IDLE · ZERO BACKGROUND LOAD"
+                        "IDLE · GPU COMPOSITOR READY"
                     };
                     ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dim = self.canvas_preset.dimensions();
                         ui.label(
                             RichText::new(format!(
-                                "Canvas {}x{} · Native Rust wgpu",
-                                self.last_frame_size[0], self.last_frame_size[1]
+                                "Canvas {}x{} ({}) · Native Rust wgpu",
+                                dim[0],
+                                dim[1],
+                                self.canvas_preset.label()
                             ))
                             .monospace()
                             .size(11.5)
@@ -557,7 +726,7 @@ impl RustCastApp {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                // Activity Feed section
+                // Activity Feed
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("ACTIVITY FEED")
@@ -588,23 +757,31 @@ impl RustCastApp {
                         .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&ev.user).strong().size(12.0).color(theme::ACCENT));
+                                ui.label(
+                                    RichText::new(&ev.user)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::ACCENT),
+                                );
                                 ui.label(RichText::new(&ev.action).size(12.0).color(theme::INK));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(&ev.age)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(theme::MUTED),
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&ev.age)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::MUTED),
+                                        );
+                                    },
+                                );
                             });
                         });
                 }
 
                 ui.add_space(10.0);
 
-                // Live Chat section
+                // Live Chat
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("LIVE CHAT")
@@ -614,9 +791,9 @@ impl RustCastApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Local Preview")
+                            RichText::new("TW / TT (Phase 5)")
                                 .monospace()
-                                .size(11.0)
+                                .size(10.5)
                                 .color(theme::OK),
                         );
                     });
@@ -648,7 +825,9 @@ impl RustCastApp {
                                                 .size(12.0)
                                                 .color(msg.color),
                                         );
-                                        ui.label(RichText::new(&msg.body).size(12.0).color(theme::INK));
+                                        ui.label(
+                                            RichText::new(&msg.body).size(12.0).color(theme::INK),
+                                        );
                                     });
                                     ui.add_space(3.0);
                                 }
@@ -731,32 +910,56 @@ impl RustCastApp {
                                                 if self.active_scene >= self.scenes.len() {
                                                     self.active_scene = self.scenes.len() - 1;
                                                 }
+                                                self.selected_layer_id = None;
+                                                self.sync_scene_captures();
                                             }
                                             if widgets::icon_button(ui, IconKind::Plus, "Add Scene")
                                                 .clicked()
                                             {
+                                                let id = self.alloc_id();
                                                 let n = self.scenes.len() + 1;
-                                                self.scenes.push(format!("Scene {}", n));
+                                                self.scenes.push(Scene {
+                                                    id,
+                                                    name: format!("Scene {}", n),
+                                                    layers: Vec::new(),
+                                                });
                                             }
                                         },
                                     );
                                 });
                                 ui.separator();
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                for idx in 0..self.scenes.len() {
-                                    let hotkey = format!("F{}", idx + 1);
-                                    let selected = idx == self.active_scene;
-                                    if widgets::scene_row(ui, &self.scenes[idx], &hotkey, selected)
-                                        .clicked()
-                                    {
-                                        self.active_scene = idx;
-                                    }
+
+                                let mut switch_to = None;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("scenes_scroll")
+                                    .max_height((inner_h - 30.0).max(80.0))
+                                    .show(ui, |ui| {
+                                        for (idx, scene) in self.scenes.iter().enumerate() {
+                                            let hotkey = format!("F{}", idx + 1);
+                                            let selected = idx == self.active_scene;
+                                            if widgets::scene_row(ui, &scene.name, &hotkey, selected)
+                                                .clicked()
+                                            {
+                                                switch_to = Some(idx);
+                                            }
+                                        }
+                                    });
+                                if let Some(idx) = switch_to
+                                    && idx != self.active_scene
+                                {
+                                    self.active_scene = idx;
+                                    self.selected_layer_id = self
+                                        .scenes
+                                        .get(idx)
+                                        .and_then(|s| s.layers.last().map(|l| l.id));
+                                    self.sync_scene_captures();
                                 }
                             });
                         },
                     );
 
-                    // Dock 2: Sources (OBS style)
+                    // Dock 2: Sources (Real multi-layer GPU sources for the active scene!)
                     ui.allocate_ui_with_layout(
                         egui::vec2(w_sources, avail_h),
                         egui::Layout::top_down(egui::Align::Min),
@@ -767,6 +970,7 @@ impl RustCastApp {
                                 ui.set_min_size(egui::vec2(inner_w, inner_h));
                                 ui.set_max_width(inner_w);
 
+                                let mut remove_selected = false;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("SOURCES")
@@ -779,64 +983,98 @@ impl RustCastApp {
                                         |ui| {
                                             if widgets::icon_button(
                                                 ui,
-                                                IconKind::Gear,
-                                                "Source Properties",
+                                                IconKind::Minus,
+                                                "Remove Selected Source",
                                             )
                                             .clicked()
                                             {
-                                                self.status_toast = Some((
-                                                    "Source compositor properties coming in Phase 2"
-                                                        .to_owned(),
-                                                    Instant::now() + Duration::from_secs(2),
-                                                ));
+                                                remove_selected = true;
                                             }
                                             if widgets::icon_button(
                                                 ui,
                                                 IconKind::Plus,
-                                                "Add Source",
+                                                "Add Source (Display, Game Window, Image, Color)",
                                             )
                                             .clicked()
                                             {
-                                                self.status_toast = Some((
-                                                    "Multi-layer sources coming in Phase 2"
-                                                        .to_owned(),
-                                                    Instant::now() + Duration::from_secs(2),
-                                                ));
+                                                self.windows = list_windows().unwrap_or_default();
+                                                self.show_add_source_modal = true;
                                             }
                                         },
                                     );
                                 });
                                 ui.separator();
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                widgets::source_row(
-                                    ui,
-                                    IconKind::Monitor,
-                                    "Game / Display",
-                                    &mut self.source_display_enabled,
-                                );
-                                widgets::source_row(
-                                    ui,
-                                    IconKind::Camera,
-                                    "Facecam 1080p",
-                                    &mut self.source_cam_enabled,
-                                );
-                                widgets::source_row(
-                                    ui,
-                                    IconKind::Image,
-                                    "Overlay Border",
-                                    &mut self.source_border_enabled,
-                                );
-                                widgets::source_row(
-                                    ui,
-                                    IconKind::Bolt,
-                                    "Native Alerts",
-                                    &mut self.source_overlay_enabled,
-                                );
+
+                                let mut needs_sync = false;
+                                if remove_selected
+                                    && let Some(sel_id) = self.selected_layer_id
+                                    && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                                {
+                                    scene.layers.retain(|l| l.id != sel_id);
+                                    if let Some(comp) = &mut self.compositor {
+                                        comp.remove_layer_texture(sel_id);
+                                    }
+                                    self.selected_layer_id = scene.layers.last().map(|l| l.id);
+                                    needs_sync = true;
+                                }
+
+                                let scroll_h = (inner_h - 30.0).max(80.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sources_scroll")
+                                    .max_height(scroll_h)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        if let Some(scene) = self.scenes.get_mut(self.active_scene)
+                                        {
+                                            // Display top-to-bottom (frontmost layer first, like OBS)
+                                            for layer in scene.layers.iter_mut().rev() {
+                                                let icon = match layer.kind {
+                                                    LayerKind::DisplayCapture { .. } => {
+                                                        IconKind::Monitor
+                                                    }
+                                                    LayerKind::WindowCapture { .. } => {
+                                                        IconKind::Camera
+                                                    }
+                                                    LayerKind::ImageOverlay { .. } => {
+                                                        IconKind::Image
+                                                    }
+                                                    LayerKind::SolidColor { .. } => IconKind::Bolt,
+                                                };
+                                                let was_visible = layer.visible;
+                                                let is_selected =
+                                                    self.selected_layer_id == Some(layer.id);
+                                                let resp = widgets::source_row(
+                                                    ui,
+                                                    icon,
+                                                    &layer.name,
+                                                    is_selected,
+                                                    &mut layer.visible,
+                                                );
+                                                if resp.clicked() {
+                                                    self.selected_layer_id = Some(layer.id);
+                                                }
+                                                if layer.visible != was_visible {
+                                                    needs_sync = true;
+                                                }
+                                            }
+                                            if scene.layers.is_empty() {
+                                                ui.label(
+                                                    RichText::new("No sources — click + to add")
+                                                        .size(12.0)
+                                                        .color(theme::MUTED),
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                if needs_sync {
+                                    self.sync_scene_captures();
+                                }
                             });
                         },
                     );
 
-                    // Dock 3: Live WASAPI Audio Mixer (multiple outputs + multiple microphones)
+                    // Dock 3: Live WASAPI Audio Mixer
                     ui.allocate_ui_with_layout(
                         egui::vec2(w_audio, avail_h),
                         egui::Layout::top_down(egui::Align::Min),
@@ -859,13 +1097,17 @@ impl RustCastApp {
                                         |ui| {
                                             if ui
                                                 .small_button("+ Audio")
-                                                .on_hover_text("Add another desktop/output audio track")
+                                                .on_hover_text(
+                                                    "Add another desktop/output audio track",
+                                                )
                                                 .clicked()
                                             {
                                                 let count = self
                                                     .audio_tracks
                                                     .iter()
-                                                    .filter(|t| t.kind == AudioDeviceKind::OutputLoopback)
+                                                    .filter(|t| {
+                                                        t.kind == AudioDeviceKind::OutputLoopback
+                                                    })
                                                     .count()
                                                     + 1;
                                                 let id = self.next_track_id;
@@ -916,7 +1158,9 @@ impl RustCastApp {
                                         for (idx, track) in self.audio_tracks.iter_mut().enumerate()
                                         {
                                             let icon = match track.kind {
-                                                AudioDeviceKind::OutputLoopback => IconKind::Speaker,
+                                                AudioDeviceKind::OutputLoopback => {
+                                                    IconKind::Speaker
+                                                }
                                                 AudioDeviceKind::InputMic => IconKind::Mic,
                                             };
 
@@ -932,7 +1176,6 @@ impl RustCastApp {
                                                 remove_idx = Some(idx);
                                             }
 
-                                            // Compact device picker right under the slider
                                             let devices = match track.kind {
                                                 AudioDeviceKind::OutputLoopback => {
                                                     &self.output_devices
@@ -945,7 +1188,9 @@ impl RustCastApp {
                                                     .iter()
                                                     .find(|d| &d.id == id)
                                                     .map(|d| d.name.clone())
-                                                    .unwrap_or_else(|| "Selected Device".to_owned()),
+                                                    .unwrap_or_else(|| {
+                                                        "Selected Device".to_owned()
+                                                    }),
                                             };
 
                                             let mut changed = false;
@@ -994,7 +1239,7 @@ impl RustCastApp {
                         },
                     );
 
-                    // Dock 4: Controls (OBS style)
+                    // Dock 4: Controls
                     ui.allocate_ui_with_layout(
                         egui::vec2(w_controls, avail_h),
                         egui::Layout::top_down(egui::Align::Min),
@@ -1014,7 +1259,7 @@ impl RustCastApp {
                                 ui.separator();
                                 ui.spacing_mut().item_spacing.y = 5.0;
 
-                                let capturing = self.is_capturing();
+                                let capturing = self.capturing_enabled;
                                 if widgets::studio_button(
                                     ui,
                                     if capturing {
@@ -1048,11 +1293,7 @@ impl RustCastApp {
                                 )
                                 .clicked()
                                 {
-                                    self.status_toast = Some((
-                                        "Hardware NVENC/AMF/QSV recording comes in Phase 4"
-                                            .to_owned(),
-                                        Instant::now() + Duration::from_secs(2),
-                                    ));
+                                    self.toast("Hardware NVENC/AMF/QSV recording comes in Phase 4");
                                 }
 
                                 if widgets::studio_button(
@@ -1064,10 +1305,7 @@ impl RustCastApp {
                                 )
                                 .clicked()
                                 {
-                                    self.status_toast = Some((
-                                        "Instant Replay Buffer comes in Phase 4".to_owned(),
-                                        Instant::now() + Duration::from_secs(2),
-                                    ));
+                                    self.toast("Instant Replay Buffer comes in Phase 4");
                                 }
 
                                 if widgets::studio_button(
@@ -1079,17 +1317,187 @@ impl RustCastApp {
                                 )
                                 .clicked()
                                 {
-                                    self.status_toast = Some((
-                                        "Encoder & RTMP settings panel comes in Phase 4-5"
-                                            .to_owned(),
-                                        Instant::now() + Duration::from_secs(2),
-                                    ));
+                                    self.toast("Encoder, Multi-Stream & Chat settings in Phase 4-6");
                                 }
                             });
                         },
                     );
                 });
             });
+    }
+
+    fn draw_add_source_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_add_source_modal {
+            return;
+        }
+        let mut open = self.show_add_source_modal;
+        let mut added_layer: Option<Layer> = None;
+        let mut load_img_request: Option<(u64, String)> = None;
+        let mut next_id = self.next_id;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        egui::Window::new("Add Source to Active Scene")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("DISPLAY CAPTURE")
+                        .strong()
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                for (idx, mon) in self.monitors.iter().enumerate() {
+                    if ui.button(format!("+ Display: {}", mon.name)).clicked() {
+                        let id = alloc();
+                        added_layer = Some(Layer {
+                            id,
+                            name: mon.name.clone(),
+                            kind: LayerKind::DisplayCapture { monitor_index: idx },
+                            transform: LayerTransform::fullscreen(),
+                            visible: true,
+                        });
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("GAME / WINDOW CAPTURE")
+                        .strong()
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for win in &self.windows {
+                            let label = if win.process_name.is_empty() {
+                                win.title.clone()
+                            } else {
+                                format!("{} [{}]", win.title, win.process_name)
+                            };
+                            if ui.button(label).clicked() {
+                                let id = alloc();
+                                added_layer = Some(Layer {
+                                    id,
+                                    name: win.title.clone(),
+                                    kind: LayerKind::WindowCapture {
+                                        hwnd: win.hwnd,
+                                        title: win.title.clone(),
+                                    },
+                                    transform: LayerTransform {
+                                        x: 0.15,
+                                        y: 0.15,
+                                        width: 0.65,
+                                        height: 0.65,
+                                        opacity: 1.0,
+                                        corner_radius: 0.02,
+                                    },
+                                    visible: true,
+                                });
+                            }
+                        }
+                        if self.windows.is_empty() {
+                            ui.label(
+                                RichText::new("No capturable open windows detected")
+                                    .size(12.0)
+                                    .color(theme::MUTED),
+                            );
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
+                        .strong()
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.image_path_draft)
+                            .hint_text(r"D:\path\to\logo.png")
+                            .desired_width(300.0),
+                    );
+                    if ui.button("Add Image").clicked() && !self.image_path_draft.trim().is_empty()
+                    {
+                        let path_str = self.image_path_draft.trim().trim_matches('"').to_owned();
+                        let id = alloc();
+                        let fname = Path::new(&path_str)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Image Overlay")
+                            .to_owned();
+                        added_layer = Some(Layer {
+                            id,
+                            name: fname,
+                            kind: LayerKind::ImageOverlay {
+                                path: path_str.clone(),
+                            },
+                            transform: LayerTransform {
+                                x: 0.72,
+                                y: 0.05,
+                                width: 0.24,
+                                height: 0.24,
+                                opacity: 1.0,
+                                corner_radius: 0.03,
+                            },
+                            visible: true,
+                        });
+                        load_img_request = Some((id, path_str));
+                    }
+                });
+
+                ui.add_space(8.0);
+                if ui.button("+ Add Accent Card Backdrop").clicked() {
+                    let id = alloc();
+                    added_layer = Some(Layer {
+                        id,
+                        name: "Accent Card".to_owned(),
+                        kind: LayerKind::SolidColor {
+                            rgba: [0.09, 0.13, 0.19, 0.92],
+                        },
+                        transform: LayerTransform {
+                            x: 0.68,
+                            y: 0.68,
+                            width: 0.28,
+                            height: 0.26,
+                            opacity: 1.0,
+                            corner_radius: 0.04,
+                        },
+                        visible: true,
+                    });
+                }
+            });
+
+        self.next_id = next_id;
+
+        if let Some(layer) = added_layer {
+            let new_id = layer.id;
+            if let Some((img_id, path_str)) = load_img_request
+                && let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor)
+                && let Err(err) =
+                    comp.load_image_layer(&state.device, &state.queue, img_id, Path::new(&path_str))
+            {
+                self.capture_error = Some(err.to_string());
+                open = false;
+                self.show_add_source_modal = open;
+                return;
+            }
+            if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+                scene.layers.push(layer);
+            }
+            self.selected_layer_id = Some(new_id);
+            self.image_path_draft.clear();
+            self.sync_scene_captures();
+            open = false;
+        }
+        self.show_add_source_modal = open;
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
@@ -1109,7 +1517,76 @@ impl RustCastApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new(err).color(Color32::from_rgb(252, 165, 165)));
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
+                }
+
+                // Compact transform inspector bar for the selected layer
+                let mut z_action: Option<(usize, bool)> = None;
+                if let Some(sel_id) = self.selected_layer_id
+                    && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                    && let Some((idx, layer)) =
+                        scene.layers.iter_mut().enumerate().find(|(_, l)| l.id == sel_id)
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("LAYER: {}", layer.name))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::ACCENT),
+                        );
+                        ui.label(RichText::new("Scale").size(11.0).color(theme::MUTED));
+                        let mut scale = layer.transform.width;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut scale)
+                                    .speed(0.01)
+                                    .range(0.08..=1.5)
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            let ratio = (layer.transform.height / layer.transform.width.max(0.01))
+                                .clamp(0.2, 5.0);
+                            layer.transform.width = scale;
+                            layer.transform.height = (scale * ratio).clamp(0.08, 1.5);
+                        }
+
+                        ui.label(RichText::new("Radius").size(11.0).color(theme::MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut layer.transform.corner_radius)
+                                .speed(0.005)
+                                .range(0.0..=0.35)
+                                .fixed_decimals(2),
+                        );
+
+                        ui.label(RichText::new("Opacity").size(11.0).color(theme::MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut layer.transform.opacity)
+                                .speed(0.02)
+                                .range(0.05..=1.0)
+                                .fixed_decimals(2),
+                        );
+
+                        if ui.small_button("Fit Full").clicked() {
+                            layer.transform = LayerTransform::fullscreen();
+                        }
+                        if ui.small_button("Bring Forward").clicked() {
+                            z_action = Some((idx, true));
+                        }
+                        if ui.small_button("Send Back").clicked() {
+                            z_action = Some((idx, false));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some((idx, up)) = z_action
+                    && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                {
+                    if up {
+                        scene.move_layer_up(idx);
+                    } else {
+                        scene.move_layer_down(idx);
+                    }
                 }
 
                 let avail = ui.available_size();
@@ -1117,7 +1594,7 @@ impl RustCastApp {
                 if self.gaming_mode {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space((avail.y * 0.34).max(0.0));
+                            ui.add_space((avail.y * 0.32).max(0.0));
                             ui.label(
                                 RichText::new("GAMING MODE ACTIVE — PREVIEW PAUSED")
                                     .strong()
@@ -1127,7 +1604,7 @@ impl RustCastApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Preview uploads and UI repaints are halted (0% UI GPU usage).\nDisable Gaming Mode in the top bar anytime to view the canvas.",
+                                    "Preview uploads, GPU compositing, and UI repaints are halted (0% UI GPU usage).\nDisable Gaming Mode in the top bar anytime to inspect your canvas.",
                                 )
                                 .size(12.5)
                                 .color(theme::MUTED),
@@ -1137,62 +1614,120 @@ impl RustCastApp {
                     return;
                 }
 
-                if self.is_capturing() && self.source_display_enabled {
-                    if let Some(preview) = &self.gpu_preview {
-                        let fitted = layout::fit_rect_preserving_aspect(
-                            [avail.x, avail.y],
-                            self.last_frame_size,
-                        );
-                        ui.centered_and_justified(|ui| {
-                            ui.image((preview.texture_id, egui::vec2(fitted[0], fitted[1])));
-                        });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("Waiting for first frame from Windows Graphics Capture...")
-                                    .color(theme::MUTED),
-                            );
-                        });
+                if let Some(tex_id) = self.compositor_tex_id {
+                    let canvas_dim = self.canvas_preset.dimensions();
+                    let fitted =
+                        layout::fit_rect_preserving_aspect([avail.x, avail.y], canvas_dim);
+
+                    let canvas_rect = Rect::from_center_size(
+                        ui.max_rect().center(),
+                        egui::vec2(fitted[0], fitted[1]),
+                    );
+
+                    // Draw GPU-composited output texture
+                    ui.painter().image(
+                        tex_id,
+                        canvas_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        canvas_rect,
+                        2.0,
+                        Stroke::new(1.0, theme::LINE),
+                        StrokeKind::Outside,
+                    );
+
+                    // Interactive click-to-select & drag-to-move layers right on the GPU canvas!
+                    let canvas_resp = ui.interact(
+                        canvas_rect,
+                        ui.scope_id().with("gpu_canvas"),
+                        egui::Sense::click_and_drag(),
+                    );
+
+                    if canvas_resp.drag_started()
+                        && let Some(pos) = canvas_resp.interact_pointer_pos()
+                    {
+                        let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
+                        let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
+                        if let Some(scene) = self.scenes.get(self.active_scene)
+                            && let Some(hit_idx) = scene.topmost_layer_at(nx, ny)
+                        {
+                            self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                            self.dragging_layer = true;
+                        }
                     }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space((avail.y * 0.36).max(0.0));
-                            let scene_name = self
-                                .scenes
-                                .get(self.active_scene)
-                                .map(String::as_str)
-                                .unwrap_or("Main Gameplay");
-                            ui.label(
-                                RichText::new(format!("SCENE: {}", scene_name))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(theme::ACCENT),
+
+                    if canvas_resp.dragged()
+                        && self.dragging_layer
+                        && let Some(sel_id) = self.selected_layer_id
+                        && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                        && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == sel_id)
+                    {
+                        let delta = canvas_resp.drag_delta();
+                        let dx = delta.x / canvas_rect.width().max(1.0);
+                        let dy = delta.y / canvas_rect.height().max(1.0);
+                        layer.transform.translate(dx, dy);
+                    }
+
+                    if canvas_resp.drag_stopped() {
+                        self.dragging_layer = false;
+                    }
+
+                    // Draw crisp cyan selection bounding box around the selected layer
+                    if let Some(sel_id) = self.selected_layer_id
+                        && let Some(scene) = self.scenes.get(self.active_scene)
+                        && let Some(layer) =
+                            scene.layers.iter().find(|l| l.id == sel_id && l.visible)
+                    {
+                        let t = layer.transform;
+                        let r = Rect::from_min_size(
+                            Pos2::new(
+                                canvas_rect.left() + t.x * canvas_rect.width(),
+                                canvas_rect.top() + t.y * canvas_rect.height(),
+                            ),
+                            egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
+                        )
+                        .intersect(canvas_rect);
+                        if r.width() > 2.0 && r.height() > 2.0 {
+                            ui.painter().rect_stroke(
+                                r,
+                                2.0,
+                                Stroke::new(1.5, theme::ACCENT),
+                                StrokeKind::Inside,
                             );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Preview Idle — Click Start Capture to begin live display preview")
-                                    .size(13.5)
-                                    .color(theme::MUTED),
-                            );
-                        });
-                    });
+                        }
+                    }
+
+                    // Hint overlay when idle
+                    if !self.capturing_enabled {
+                        ui.painter().text(
+                            canvas_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Preview Idle — Click Start Capture or drag layers on canvas",
+                            egui::FontId::proportional(13.0),
+                            theme::MUTED,
+                        );
+                    }
                 }
 
-                // Native test alert overlay (Phase 6 wires real Twitch/YouTube events)
-                if self.source_overlay_enabled
-                    && let Some(until) = self.alert_until
-                {
+                // Native test alert overlay
+                if let Some(until) = self.alert_until {
                     if Instant::now() < until {
                         let rect = ui.max_rect();
-                        let banner_pos = egui::pos2(rect.center().x - 125.0, rect.top() + 14.0);
-                        let banner_rect = egui::Rect::from_min_size(banner_pos, egui::vec2(250.0, 32.0));
-                        ui.painter().rect_filled(banner_rect, 6.0, Color32::from_rgba_unmultiplied(10, 14, 20, 235));
+                        let banner_pos = egui::pos2(rect.center().x - 125.0, rect.top() + 34.0);
+                        let banner_rect =
+                            Rect::from_min_size(banner_pos, egui::vec2(250.0, 32.0));
+                        ui.painter().rect_filled(
+                            banner_rect,
+                            6.0,
+                            Color32::from_rgba_unmultiplied(10, 14, 20, 235),
+                        );
                         ui.painter().rect_stroke(
                             banner_rect,
                             6.0,
                             Stroke::new(1.0, theme::ACCENT),
-                            egui::StrokeKind::Inside,
+                            StrokeKind::Inside,
                         );
                         ui.painter().text(
                             banner_rect.center(),
@@ -1206,13 +1741,13 @@ impl RustCastApp {
                     }
                 }
 
-                // Temporary bottom toast for upcoming-phase buttons
+                // Bottom toast
                 if let Some((msg, until)) = &self.status_toast {
                     if Instant::now() < *until {
                         let rect = ui.max_rect();
-                        let toast_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.bottom() - 24.0),
-                            egui::vec2(340.0, 28.0),
+                        let toast_rect = Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.bottom() - 22.0),
+                            egui::vec2(360.0, 28.0),
                         );
                         ui.painter().rect_filled(
                             toast_rect,
@@ -1223,7 +1758,7 @@ impl RustCastApp {
                             toast_rect,
                             5.0,
                             Stroke::new(1.0, theme::LINE),
-                            egui::StrokeKind::Inside,
+                            StrokeKind::Inside,
                         );
                         ui.painter().text(
                             toast_rect.center(),
@@ -1242,7 +1777,7 @@ impl RustCastApp {
 
 impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_latest_frame();
+        self.poll_and_composite();
 
         let now = Instant::now();
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
@@ -1258,14 +1793,13 @@ impl eframe::App for RustCastApp {
         self.draw_creator_rail(ui);
         self.draw_obs_bottom_docks(ui);
         self.draw_viewport(ui);
+        self.draw_add_source_modal(ui.ctx());
 
-        // Zero-input-delay rule: Gaming Mode halts ALL UI repaints (0% GPU/CPU).
-        // When Gaming Mode is off, repaint at full speed during live preview,
-        // or at a gentle 30 Hz so live WASAPI audio meters stay responsive.
         if !self.gaming_mode {
-            if (self.is_capturing() && self.source_display_enabled)
+            if self.is_capturing()
                 || self.alert_until.is_some()
                 || self.status_toast.is_some()
+                || self.dragging_layer
             {
                 ui.ctx().request_repaint();
             } else {
