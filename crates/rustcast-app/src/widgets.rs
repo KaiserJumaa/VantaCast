@@ -468,6 +468,59 @@ pub fn audio_channel_controls(
     remove_clicked
 }
 
+/// Compact Master Bus output VU meter shown at the top of the Audio Mixer dock.
+pub fn master_meter_bar(ui: &mut egui::Ui, meter_level: f32) {
+    let width = ui.available_width();
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
+    let p = ui.painter();
+
+    p.text(
+        Pos2::new(row_rect.left(), row_rect.center().y),
+        Align2::LEFT_CENTER,
+        "MASTER",
+        FontId::monospace(10.0),
+        theme::MUTED,
+    );
+
+    let bar_left = row_rect.left() + 50.0;
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(bar_left, row_rect.center().y - 3.0),
+        Pos2::new(row_rect.right(), row_rect.center().y + 3.0),
+    );
+    p.rect_filled(bar_rect, CornerRadius::same(3), theme::BG_DEEP);
+
+    let clamped = meter_level.clamp(0.0, 1.0);
+    if clamped > 0.01 {
+        let fill_w = bar_rect.width() * clamped;
+        let g_end = (bar_rect.width() * 0.62).min(fill_w);
+        if g_end > 0.0 {
+            let r = Rect::from_min_size(bar_rect.min, Vec2::new(g_end, bar_rect.height()));
+            p.rect_filled(r, CornerRadius::same(3), theme::OK);
+        }
+        if fill_w > bar_rect.width() * 0.58 {
+            let c_start = bar_rect.left() + bar_rect.width() * 0.58;
+            let c_end = (bar_rect.left() + bar_rect.width() * 0.86)
+                .min(bar_rect.left() + fill_w);
+            if c_end > c_start {
+                let r = Rect::from_min_max(
+                    Pos2::new(c_start, bar_rect.top()),
+                    Pos2::new(c_end, bar_rect.bottom()),
+                );
+                p.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
+            }
+        }
+        if fill_w > bar_rect.width() * 0.84 {
+            let w_start = bar_rect.left() + bar_rect.width() * 0.84;
+            let w_end = bar_rect.left() + fill_w;
+            let r = Rect::from_min_max(
+                Pos2::new(w_start, bar_rect.top()),
+                Pos2::new(w_end, bar_rect.bottom()),
+            );
+            p.rect_filled(r, CornerRadius::same(2), theme::WARN);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum StudioButtonStyle {
     Primary,

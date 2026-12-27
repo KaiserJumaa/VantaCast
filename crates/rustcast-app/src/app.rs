@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_audio::{
-    AudioDeviceInfo, AudioDeviceKind, AudioMeterStream, linear_to_meter_level, list_devices,
+    AudioDeviceInfo, AudioDeviceKind, AudioMixer, linear_to_meter_level, list_devices,
     smooth_meter,
 };
 use rustcast_capture::{
@@ -24,7 +24,7 @@ use rustcast_capture::{
 use rustcast_compositor::GpuCompositor;
 use rustcast_core::{
     CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
-    LayerTransform, PipelineMetrics, Scene,
+    LayerTransform, MasterClock, PipelineMetrics, Scene,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,59 +43,15 @@ struct ActiveCapture {
     consumer: FrameConsumer,
 }
 
-struct AudioTrack {
+struct AudioTrackUi {
     id: u64,
     label: String,
     kind: AudioDeviceKind,
     selected_device_id: Option<String>,
     volume: f32,
     muted: bool,
+    noise_gate: bool,
     smoothed_meter: f32,
-    stream: Option<AudioMeterStream>,
-}
-
-impl AudioTrack {
-    fn new(
-        id: u64,
-        label: String,
-        kind: AudioDeviceKind,
-        device_id: Option<String>,
-        volume: f32,
-    ) -> Self {
-        let stream = AudioMeterStream::start(kind, device_id.clone()).ok();
-        Self {
-            id,
-            label,
-            kind,
-            selected_device_id: device_id,
-            volume,
-            muted: false,
-            smoothed_meter: 0.0,
-            stream,
-        }
-    }
-
-    fn restart_stream(&mut self) {
-        if let Some(s) = self.stream.take() {
-            s.stop();
-        }
-        self.smoothed_meter = 0.0;
-        self.stream = AudioMeterStream::start(self.kind, self.selected_device_id.clone()).ok();
-    }
-
-    fn update_meter(&mut self, dt_secs: f32) {
-        let raw_peak = if self.muted {
-            0.0
-        } else {
-            self.stream
-                .as_ref()
-                .map(AudioMeterStream::peak_linear)
-                .unwrap_or(0.0)
-                * self.volume
-        };
-        let target = linear_to_meter_level(raw_peak);
-        self.smoothed_meter = smooth_meter(self.smoothed_meter, target, dt_secs);
-    }
 }
 
 struct ChatMessage {
@@ -144,10 +100,12 @@ pub struct RustCastApp {
     source_thumbs: HashMap<ThumbKey, TextureHandle>,
     thumb_rx: Option<Receiver<(ThumbKey, ThumbnailImage)>>,
 
-    // Live WASAPI Audio Mixer
+    // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
+    audio_mixer: Option<AudioMixer>,
+    master_meter: f32,
     output_devices: Vec<AudioDeviceInfo>,
     input_devices: Vec<AudioDeviceInfo>,
-    audio_tracks: Vec<AudioTrack>,
+    audio_tracks: Vec<AudioTrackUi>,
     next_track_id: u64,
     last_meter_tick: Instant,
     status_toast: Option<(String, Instant)>,
@@ -172,22 +130,43 @@ impl RustCastApp {
         let output_devices = list_devices(AudioDeviceKind::OutputLoopback).unwrap_or_default();
         let input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
 
+        let master_clock = MasterClock::new();
+        let audio_mixer = AudioMixer::start(master_clock).ok();
+
         let audio_tracks = vec![
-            AudioTrack::new(
-                1,
-                "Desktop Audio".to_owned(),
-                AudioDeviceKind::OutputLoopback,
-                None,
-                0.85,
-            ),
-            AudioTrack::new(
-                2,
-                "Microphone".to_owned(),
-                AudioDeviceKind::InputMic,
-                None,
-                0.90,
-            ),
+            AudioTrackUi {
+                id: 1,
+                label: "Desktop Audio".to_owned(),
+                kind: AudioDeviceKind::OutputLoopback,
+                selected_device_id: None,
+                volume: 0.85,
+                muted: false,
+                noise_gate: false,
+                smoothed_meter: 0.0,
+            },
+            AudioTrackUi {
+                id: 2,
+                label: "Microphone".to_owned(),
+                kind: AudioDeviceKind::InputMic,
+                selected_device_id: None,
+                volume: 0.90,
+                muted: false,
+                noise_gate: true,
+                smoothed_meter: 0.0,
+            },
         ];
+
+        if let Some(mixer) = &audio_mixer {
+            for t in &audio_tracks {
+                mixer.add_track(
+                    t.id,
+                    t.kind,
+                    t.selected_device_id.clone(),
+                    t.volume,
+                    t.noise_gate,
+                );
+            }
+        }
 
         let canvas_preset = CanvasPreset::Landscape16x9;
         let wgpu_state = cc.wgpu_render_state.clone();
@@ -300,6 +279,8 @@ impl RustCastApp {
             image_path_draft: String::new(),
             source_thumbs: HashMap::new(),
             thumb_rx: None,
+            audio_mixer,
+            master_meter: 0.0,
             output_devices,
             input_devices,
             audio_tracks,
@@ -1199,13 +1180,26 @@ impl RustCastApp {
                                                     + 1;
                                                 let id = self.next_track_id;
                                                 self.next_track_id += 1;
-                                                self.audio_tracks.push(AudioTrack::new(
+                                                let track = AudioTrackUi {
                                                     id,
-                                                    format!("Audio Output {}", count),
-                                                    AudioDeviceKind::OutputLoopback,
-                                                    None,
-                                                    0.85,
-                                                ));
+                                                    label: format!("Audio Output {}", count),
+                                                    kind: AudioDeviceKind::OutputLoopback,
+                                                    selected_device_id: None,
+                                                    volume: 0.85,
+                                                    muted: false,
+                                                    noise_gate: false,
+                                                    smoothed_meter: 0.0,
+                                                };
+                                                if let Some(mixer) = &self.audio_mixer {
+                                                    mixer.add_track(
+                                                        track.id,
+                                                        track.kind,
+                                                        None,
+                                                        track.volume,
+                                                        track.noise_gate,
+                                                    );
+                                                }
+                                                self.audio_tracks.push(track);
                                             }
                                             if ui
                                                 .small_button("+ Mic")
@@ -1220,21 +1214,38 @@ impl RustCastApp {
                                                     + 1;
                                                 let id = self.next_track_id;
                                                 self.next_track_id += 1;
-                                                self.audio_tracks.push(AudioTrack::new(
+                                                let track = AudioTrackUi {
                                                     id,
-                                                    format!("Microphone {}", count),
-                                                    AudioDeviceKind::InputMic,
-                                                    None,
-                                                    0.90,
-                                                ));
+                                                    label: format!("Microphone {}", count),
+                                                    kind: AudioDeviceKind::InputMic,
+                                                    selected_device_id: None,
+                                                    volume: 0.90,
+                                                    muted: false,
+                                                    noise_gate: true,
+                                                    smoothed_meter: 0.0,
+                                                };
+                                                if let Some(mixer) = &self.audio_mixer {
+                                                    mixer.add_track(
+                                                        track.id,
+                                                        track.kind,
+                                                        None,
+                                                        track.volume,
+                                                        track.noise_gate,
+                                                    );
+                                                }
+                                                self.audio_tracks.push(track);
                                             }
                                         },
                                     );
                                 });
                                 ui.separator();
 
+                                // Real-time Master Bus Output VU meter (combined mix)
+                                widgets::master_meter_bar(ui, self.master_meter);
+                                ui.add_space(4.0);
+
                                 let mut remove_idx: Option<usize> = None;
-                                let scroll_h = (inner_h - 30.0).max(90.0);
+                                let scroll_h = (inner_h - 48.0).max(80.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("audio_mixer_scroll")
                                     .max_height(scroll_h)
@@ -1251,6 +1262,9 @@ impl RustCastApp {
                                                 AudioDeviceKind::InputMic => IconKind::Mic,
                                             };
 
+                                            let prev_vol = track.volume;
+                                            let prev_muted = track.muted;
+
                                             if widgets::audio_channel_controls(
                                                 ui,
                                                 icon,
@@ -1261,6 +1275,15 @@ impl RustCastApp {
                                                 can_remove_any && idx >= 2,
                                             ) {
                                                 remove_idx = Some(idx);
+                                            }
+
+                                            if let Some(mixer) = &self.audio_mixer {
+                                                if (track.volume - prev_vol).abs() > 1e-4 {
+                                                    mixer.set_track_volume(track.id, track.volume);
+                                                }
+                                                if track.muted != prev_muted {
+                                                    mixer.set_track_muted(track.id, track.muted);
+                                                }
                                             }
 
                                             let devices = match track.kind {
@@ -1281,46 +1304,99 @@ impl RustCastApp {
                                             };
 
                                             let mut changed = false;
-                                            egui::ComboBox::from_id_salt(("audio_dev", track.id))
-                                                .width((ui.available_width() - 2.0).max(100.0))
-                                                .selected_text(
-                                                    RichText::new(selected_label)
-                                                        .size(11.0)
-                                                        .color(theme::MUTED),
-                                                )
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut track.selected_device_id,
-                                                            None,
-                                                            "System Default",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                    for dev in devices {
+                                            let is_mic = track.kind == AudioDeviceKind::InputMic;
+                                            ui.horizontal(|ui| {
+                                                let combo_w = if is_mic {
+                                                    (ui.available_width() - 56.0).max(80.0)
+                                                } else {
+                                                    (ui.available_width() - 2.0).max(100.0)
+                                                };
+                                                egui::ComboBox::from_id_salt(("audio_dev", track.id))
+                                                    .width(combo_w)
+                                                    .selected_text(
+                                                        RichText::new(selected_label)
+                                                            .size(11.0)
+                                                            .color(theme::MUTED),
+                                                    )
+                                                    .show_ui(ui, |ui| {
                                                         if ui
                                                             .selectable_value(
                                                                 &mut track.selected_device_id,
-                                                                Some(dev.id.clone()),
-                                                                &dev.name,
+                                                                None,
+                                                                "System Default",
                                                             )
                                                             .changed()
                                                         {
                                                             changed = true;
                                                         }
+                                                        for dev in devices {
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut track.selected_device_id,
+                                                                    Some(dev.id.clone()),
+                                                                    &dev.name,
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                    });
+
+                                                if is_mic {
+                                                    let gate_btn = egui::Button::new(
+                                                        RichText::new("Gate")
+                                                            .size(10.5)
+                                                            .color(if track.noise_gate {
+                                                                theme::OK
+                                                            } else {
+                                                                theme::MUTED
+                                                            }),
+                                                    )
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        if track.noise_gate {
+                                                            theme::OK
+                                                        } else {
+                                                            theme::LINE
+                                                        },
+                                                    ));
+                                                    if ui
+                                                        .add(gate_btn)
+                                                        .on_hover_text("Noise Gate (-38 dB): silences background fan & keyboard noise")
+                                                        .clicked()
+                                                    {
+                                                        track.noise_gate = !track.noise_gate;
+                                                        if let Some(mixer) = &self.audio_mixer {
+                                                            mixer.set_track_noise_gate(
+                                                                track.id,
+                                                                track.noise_gate,
+                                                            );
+                                                        }
                                                     }
-                                                });
-                                            if changed {
-                                                track.restart_stream();
+                                                }
+                                            });
+                                            if changed && let Some(mixer) = &self.audio_mixer {
+                                                mixer.add_track(
+                                                    track.id,
+                                                    track.kind,
+                                                    track.selected_device_id.clone(),
+                                                    track.volume,
+                                                    track.noise_gate,
+                                                );
+                                                if track.muted {
+                                                    mixer.set_track_muted(track.id, true);
+                                                }
                                             }
                                             ui.add_space(4.0);
                                         }
                                     });
 
                                 if let Some(idx) = remove_idx {
-                                    self.audio_tracks.remove(idx);
+                                    let removed = self.audio_tracks.remove(idx);
+                                    if let Some(mixer) = &self.audio_mixer {
+                                        mixer.remove_track(removed.id);
+                                    }
                                 }
                             });
                         },
@@ -2015,10 +2091,16 @@ impl eframe::App for RustCastApp {
         let now = Instant::now();
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
         self.last_meter_tick = now;
-        if !self.gaming_mode {
+        if !self.gaming_mode
+            && let Some(mixer) = &self.audio_mixer
+        {
             for track in &mut self.audio_tracks {
-                track.update_meter(dt_secs);
+                let raw = mixer.track_peak_linear(track.id);
+                let target = linear_to_meter_level(raw);
+                track.smoothed_meter = smooth_meter(track.smoothed_meter, target, dt_secs);
             }
+            let master_target = linear_to_meter_level(mixer.master_peak_linear());
+            self.master_meter = smooth_meter(self.master_meter, master_target, dt_secs);
         }
 
         self.draw_top_bar(ui);
@@ -2048,6 +2130,7 @@ impl eframe::App for RustCastApp {
 impl Drop for RustCastApp {
     fn drop(&mut self) {
         self.stop_capture();
+        self.audio_mixer = None;
         self.audio_tracks.clear();
     }
 }

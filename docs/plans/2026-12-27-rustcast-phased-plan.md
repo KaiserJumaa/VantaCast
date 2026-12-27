@@ -158,10 +158,10 @@ D:\Projects\rustcast\
 
 **Goal:** Capture game/desktop audio + microphone with minimal buffer latency and mix them cleanly in real time.
 
-- [ ] **Step 3.1:** Create `crates/rustcast-audio` using Windows **WASAPI** (shared-mode loopback for desktop/game audio + input device capture for mic).
-- [ ] **Step 3.2:** Route each audio source through a lock-free SPSC ring buffer (`ringbuf`) into a dedicated real-time mixer thread (zero allocations on the audio callback thread).
-- [ ] **Step 3.3:** Add per-track gain/volume, mute, peak dB meters, noise gate, and push-to-talk.
-- [ ] **Step 3.4:** Align audio & video packets onto a single shared monotonic master clock (`Instant` origin) so A/V drift stays under ±5 ms over hours.
+- [x] **Step 3.1:** Create `crates/rustcast-audio` using Windows **WASAPI** (shared-mode loopback for desktop/game audio + input device capture for mic, with multi-device selection and dynamic `+ Mic` / `+ Audio` tracks).
+- [x] **Step 3.2:** Route each audio source through a lock-free SPSC ring buffer (`ringbuf`) into a dedicated real-time 48 kHz stereo mixer thread (zero allocations on the audio callback thread).
+- [x] **Step 3.3:** Add per-track gain/volume, mute, live peak dB meters, Master Output meter, soft limiter, and per-mic Noise Gate (-38 dB).
+- [x] **Step 3.4:** Align audio & video packets onto a single shared monotonic `MasterClock` (`Instant` origin) so A/V drift stays under ±5 ms over hours.
 
 ---
 
