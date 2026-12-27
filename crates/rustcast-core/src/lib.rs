@@ -3,11 +3,13 @@
 
 pub mod mailbox;
 pub mod metrics;
+pub mod scene;
 
 use std::time::Instant;
 
 pub use mailbox::{FrameConsumer, FrameProducer, LatestFrameMailbox};
 pub use metrics::PipelineMetrics;
+pub use scene::{CanvasPreset, Layer, LayerKind, LayerTransform, Scene};
 
 /// Identifier for a capturable video source on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
