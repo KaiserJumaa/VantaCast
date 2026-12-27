@@ -1,6 +1,7 @@
 //! Windows Graphics Capture (WGC) session management for RustCast.
 
 use rustcast_core::{CaptureSource, FrameProducer, VideoFrame};
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -11,6 +12,15 @@ use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
+
+/// Metadata for a capturable top-level Windows application/game window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTarget {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+}
 
 #[derive(Debug, Error)]
 pub enum CaptureError {
@@ -20,14 +30,49 @@ pub enum CaptureError {
     #[error("monitor index {0} is out of range")]
     InvalidMonitorIndex(usize),
 
+    #[error("window handle {0} is no longer valid")]
+    InvalidWindowHandle(isize),
+
     #[error("failed to enumerate monitors: {0}")]
     MonitorEnumeration(String),
+
+    #[error("failed to enumerate windows: {0}")]
+    WindowEnumeration(String),
 
     #[error("failed to start capture session: {0}")]
     StartFailed(String),
 
     #[error("capture frame error: {0}")]
     FrameFailed(String),
+}
+
+/// Returns true if a window title should appear in the Window Capture picker.
+pub fn should_include_window_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    !trimmed.is_empty() && trimmed != "RustCast" && trimmed != "Program Manager"
+}
+
+/// Lists capturable top-level Windows apps and games.
+pub fn list_windows() -> Result<Vec<WindowTarget>, CaptureError> {
+    let windows = Window::enumerate().map_err(|e| CaptureError::WindowEnumeration(e.to_string()))?;
+    let mut targets = Vec::new();
+    for win in windows {
+        if !win.is_valid() {
+            continue;
+        }
+        let Ok(title) = win.title() else { continue };
+        if !should_include_window_title(&title) {
+            continue;
+        }
+        let process_name = win.process_name().unwrap_or_default();
+        targets.push(WindowTarget {
+            hwnd: win.as_raw_hwnd() as isize,
+            title,
+            process_name,
+        });
+    }
+    targets.sort_by_key(|a| a.title.to_lowercase());
+    Ok(targets)
 }
 
 /// Converts packed BGRA8 pixel bytes into RGBA8, reusing `dst` to avoid reallocations.
@@ -173,7 +218,37 @@ impl CaptureSession {
         let control = MonitorCaptureHandler::start_free_threaded(settings)
             .map_err(|e| CaptureError::StartFailed(e.to_string()))?;
 
-        tracing::info!(monitor_index, "Started Windows Graphics Capture session");
+        tracing::info!(monitor_index, "Started Windows Graphics Capture monitor session");
+        Ok(Self {
+            control: Some(control),
+        })
+    }
+
+    /// Starts capturing a specific top-level Windows app or game by raw `HWND`.
+    pub fn start_window(hwnd: isize, producer: FrameProducer) -> Result<Self, CaptureError> {
+        if hwnd == 0 {
+            return Err(CaptureError::InvalidWindowHandle(hwnd));
+        }
+        let window = Window::from_raw_hwnd(hwnd as *mut c_void);
+        if !window.is_valid() {
+            return Err(CaptureError::InvalidWindowHandle(hwnd));
+        }
+
+        let settings = Settings::new(
+            window,
+            CursorCaptureSettings::WithCursor,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16)),
+            DirtyRegionSettings::Default,
+            ColorFormat::Rgba8,
+            producer,
+        );
+
+        let control = MonitorCaptureHandler::start_free_threaded(settings)
+            .map_err(|e| CaptureError::StartFailed(e.to_string()))?;
+
+        tracing::info!(hwnd, "Started Windows Graphics Capture window session");
         Ok(Self {
             control: Some(control),
         })
@@ -234,6 +309,32 @@ mod tests {
         for m in &monitors {
             assert!(!m.name.is_empty());
             assert!(m.width > 0 && m.height > 0);
+        }
+    }
+
+    #[test]
+    fn window_title_filter_excludes_blank_shell_and_self() {
+        assert!(!should_include_window_title(""));
+        assert!(!should_include_window_title("   "));
+        assert!(!should_include_window_title("RustCast"));
+        assert!(!should_include_window_title("Program Manager"));
+        assert!(should_include_window_title("Valorant"));
+        assert!(should_include_window_title("Discord"));
+    }
+
+    #[test]
+    fn start_window_rejects_null_hwnd() {
+        let (tx, _rx) = rustcast_core::LatestFrameMailbox::new();
+        let err = CaptureSession::start_window(0, tx).err().expect("null hwnd must fail");
+        assert!(matches!(err, CaptureError::InvalidWindowHandle(0)));
+    }
+
+    #[test]
+    fn list_windows_succeeds_and_returns_valid_non_empty_titles() {
+        let windows = list_windows().expect("window enumeration should succeed on Windows");
+        for w in &windows {
+            assert_ne!(w.hwnd, 0);
+            assert!(!w.title.trim().is_empty());
         }
     }
 }
