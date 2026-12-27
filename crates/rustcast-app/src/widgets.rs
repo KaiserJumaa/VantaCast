@@ -525,6 +525,7 @@ pub fn master_meter_bar(ui: &mut egui::Ui, meter_level: f32) {
 pub enum StudioButtonStyle {
     Primary,
     Danger,
+    ActiveWarn,
     Subtle,
 }
 
@@ -594,6 +595,11 @@ pub fn studio_button(
             },
             Stroke::NONE,
             Color32::WHITE,
+        ),
+        StudioButtonStyle::ActiveWarn => (
+            theme::ELEVATED,
+            Stroke::new(1.0, theme::WARN),
+            theme::WARN,
         ),
         StudioButtonStyle::Subtle => (
             if resp.hovered() {

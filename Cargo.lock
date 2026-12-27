@@ -2786,6 +2786,8 @@ dependencies = [
  "rustcast-capture",
  "rustcast-compositor",
  "rustcast-core",
+ "rustcast-encode",
+ "rustcast-output",
  "tracing",
  "tracing-subscriber",
 ]

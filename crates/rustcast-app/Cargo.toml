@@ -10,5 +10,7 @@ rustcast-audio = { path = "../rustcast-audio" }
 rustcast-capture = { path = "../rustcast-capture" }
 rustcast-compositor = { path = "../rustcast-compositor" }
 rustcast-core = { path = "../rustcast-core" }
+rustcast-encode = { path = "../rustcast-encode" }
+rustcast-output = { path = "../rustcast-output" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

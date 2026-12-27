@@ -21,13 +21,15 @@ use rustcast_capture::{
     CaptureSession, ThumbnailImage, WindowTarget, capture_monitor_thumbnail,
     capture_window_thumbnail, list_monitors, list_windows,
 };
-use rustcast_compositor::GpuCompositor;
+use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
     CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
     LayerTransform, MasterClock, PipelineMetrics, Scene,
 };
+use rustcast_encode::{Mp4EncoderConfig, detect_hardware_h264_encoder};
+use rustcast_output::{RecordingSession, make_timestamped_mp4_path};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,11 +73,21 @@ pub struct RustCastApp {
     windows: Vec<WindowTarget>,
     selected_monitor: usize,
 
-    // GPU Scene Compositor + registered egui native texture
+    // GPU Scene Compositor + registered egui native texture + non-blocking readback
     wgpu_state: Option<RenderState>,
     compositor: Option<GpuCompositor>,
     compositor_tex_id: Option<TextureId>,
+    canvas_readback: Option<CanvasReadback>,
+    readback_scratch: Vec<u8>,
     canvas_preset: CanvasPreset,
+
+    // Hardware Recording & 30s Instant Replay (D:\Projects\rustcast\recordings)
+    master_clock: MasterClock,
+    hw_encoder_name: String,
+    recordings_dir: PathBuf,
+    recording_session: Option<RecordingSession>,
+    replay_session: Option<RecordingSession>,
+    replay_temp_path: Option<PathBuf>,
 
     // Per-layer live WGC capture sessions
     capturing_enabled: bool,
@@ -131,6 +143,9 @@ impl RustCastApp {
         let input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
 
         let master_clock = MasterClock::new();
+        let hw_encoder_name = detect_hardware_h264_encoder();
+        let recordings_dir = PathBuf::from(r"D:\Projects\rustcast\recordings");
+        let _ = std::fs::create_dir_all(&recordings_dir);
         let audio_mixer = AudioMixer::start(master_clock).ok();
 
         let audio_tracks = vec![
@@ -170,16 +185,18 @@ impl RustCastApp {
 
         let canvas_preset = CanvasPreset::Landscape16x9;
         let wgpu_state = cc.wgpu_render_state.clone();
-        let (compositor, compositor_tex_id) = if let Some(state) = &wgpu_state {
-            let comp = GpuCompositor::new(&state.device, &state.queue, canvas_preset.dimensions());
+        let (compositor, compositor_tex_id, canvas_readback) = if let Some(state) = &wgpu_state {
+            let dim = canvas_preset.dimensions();
+            let comp = GpuCompositor::new(&state.device, &state.queue, dim);
             let tex_id = state.renderer.write().register_native_texture(
                 &state.device,
                 comp.output_view(),
                 wgpu::FilterMode::Linear,
             );
-            (Some(comp), Some(tex_id))
+            let rb = CanvasReadback::new(&state.device, dim);
+            (Some(comp), Some(tex_id), Some(rb))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let scenes = vec![
@@ -263,7 +280,15 @@ impl RustCastApp {
             wgpu_state,
             compositor,
             compositor_tex_id,
+            canvas_readback,
+            readback_scratch: Vec::new(),
             canvas_preset,
+            master_clock,
+            hw_encoder_name,
+            recordings_dir,
+            recording_session: None,
+            replay_session: None,
+            replay_temp_path: None,
             capturing_enabled: false,
             active_captures: HashMap::new(),
             metrics: PipelineMetrics::new(60),
@@ -352,6 +377,10 @@ impl RustCastApp {
         if self.canvas_preset == preset {
             return;
         }
+        if self.recording_session.is_some() || self.replay_session.is_some() {
+            self.toast("Stop Recording / Replay Buffer before switching canvas resolution");
+            return;
+        }
         self.canvas_preset = preset;
         if let (Some(state), Some(comp), Some(tex_id)) = (
             &self.wgpu_state,
@@ -368,6 +397,148 @@ impl RustCastApp {
                     wgpu::FilterMode::Linear,
                     tex_id,
                 );
+            self.canvas_readback = Some(CanvasReadback::new(&state.device, preset.dimensions()));
+        }
+    }
+
+    fn is_output_active(&self) -> bool {
+        self.recording_session.is_some() || self.replay_session.is_some()
+    }
+
+    fn start_recording(&mut self) {
+        if self.recording_session.is_some() {
+            return;
+        }
+        if !self.capturing_enabled {
+            self.start_capture();
+        }
+        let dim = self.canvas_preset.dimensions();
+        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
+        let out_path = make_timestamped_mp4_path(&self.recordings_dir, "rustcast");
+        let audio_rx = self.audio_mixer.as_ref().map(AudioMixer::attach_sink);
+
+        match RecordingSession::start(out_path.clone(), cfg, audio_rx) {
+            Ok(session) => {
+                self.recording_session = Some(session);
+                self.toast(format!(
+                    "Recording started ({})",
+                    out_path.file_name().and_then(|s| s.to_str()).unwrap_or("mp4")
+                ));
+            }
+            Err(err) => {
+                self.capture_error = Some(format!("Failed to start recording: {err}"));
+            }
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(session) = self.recording_session.take() {
+            if let Some(mixer) = &self.audio_mixer {
+                mixer.detach_sink();
+            }
+            match session.stop() {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("recording.mp4")
+                        .to_owned();
+                    self.toast(format!("Saved recording: {}", name));
+                    self.activities.insert(
+                        0,
+                        ActivityEvent {
+                            user: "Recorder".to_owned(),
+                            action: format!("Saved {}", name),
+                            age: "now".to_owned(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.capture_error = Some(format!("Recording finalize error: {err}"));
+                }
+            }
+        }
+    }
+
+    fn arm_replay_buffer(&mut self) {
+        if self.replay_session.is_some() {
+            return;
+        }
+        if !self.capturing_enabled {
+            self.start_capture();
+        }
+        let dim = self.canvas_preset.dimensions();
+        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
+        let temp_path = make_timestamped_mp4_path(&self.recordings_dir, ".replay_buf");
+        let audio_rx = if self.recording_session.is_none() {
+            self.audio_mixer.as_ref().map(AudioMixer::attach_sink)
+        } else {
+            None
+        };
+
+        match RecordingSession::start(temp_path.clone(), cfg, audio_rx) {
+            Ok(session) => {
+                self.replay_temp_path = Some(temp_path);
+                self.replay_session = Some(session);
+                self.toast("Replay Buffer armed — click again to save clip!");
+            }
+            Err(err) => {
+                self.capture_error = Some(format!("Replay Buffer error: {err}"));
+            }
+        }
+    }
+
+    fn save_replay_clip(&mut self) {
+        if let Some(session) = self.replay_session.take() {
+            if self.recording_session.is_none()
+                && let Some(mixer) = &self.audio_mixer
+            {
+                mixer.detach_sink();
+            }
+            let temp_path = self.replay_temp_path.take();
+            match session.stop() {
+                Ok(finished_tmp) => {
+                    let final_path = make_timestamped_mp4_path(&self.recordings_dir, "replay");
+                    let saved = if std::fs::rename(&finished_tmp, &final_path).is_ok() {
+                        final_path
+                    } else {
+                        finished_tmp
+                    };
+                    let name = saved
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("replay.mp4")
+                        .to_owned();
+                    self.toast(format!("Saved replay clip: {}", name));
+                    self.activities.insert(
+                        0,
+                        ActivityEvent {
+                            user: "Replay".to_owned(),
+                            action: format!("Saved {}", name),
+                            age: "now".to_owned(),
+                        },
+                    );
+                    // Immediately re-arm a fresh rolling replay buffer
+                    self.arm_replay_buffer();
+                }
+                Err(err) => {
+                    if let Some(p) = temp_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    self.capture_error = Some(format!("Replay save failed: {err}"));
+                }
+            }
+        } else {
+            self.arm_replay_buffer();
+        }
+    }
+
+    fn stop_replay_buffer_discard(&mut self) {
+        if let Some(session) = self.replay_session.take() {
+            let _ = session.stop();
+        }
+        if let Some(tmp) = self.replay_temp_path.take() {
+            let _ = std::fs::remove_file(tmp);
         }
     }
 
@@ -457,14 +628,25 @@ impl RustCastApp {
 
     fn set_gaming_mode(&mut self, enabled: bool) {
         self.gaming_mode = enabled;
+        // Only pause capture staging when not actively recording or buffering replay.
+        let pause_capture = enabled && !self.is_output_active();
         for cap in self.active_captures.values() {
-            cap.consumer.set_preview_paused(enabled);
+            cap.consumer.set_preview_paused(pause_capture);
         }
     }
 
     fn poll_and_composite(&mut self) {
-        if self.gaming_mode {
+        let output_active = self.is_output_active();
+        if self.gaming_mode && !output_active {
             return;
+        }
+        // Keep capture unpaused whenever recording/replay is active even in Gaming Mode
+        if output_active {
+            for cap in self.active_captures.values() {
+                if cap.consumer.is_preview_paused() {
+                    cap.consumer.set_preview_paused(false);
+                }
+            }
         }
         let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) else {
             return;
@@ -496,13 +678,44 @@ impl RustCastApp {
             if let Some(cap) = self.active_captures.remove(&id) {
                 cap.session.stop();
             }
-            self.capture_error =
-                Some("A capture target closed or disconnected.".to_owned());
+            self.capture_error = Some("A capture target closed or disconnected.".to_owned());
         }
 
         // Composite the active scene onto the GPU canvas texture in a single wgpu pass
         if let Some(scene) = self.scenes.get(self.active_scene) {
             comp.render_scene(&state.device, &state.queue, scene);
+        }
+
+        // Non-blocking double-buffered GPU readback when recording or replay buffer is active
+        if output_active
+            && let Some(rb) = &mut self.canvas_readback
+        {
+            let pts_us = self.master_clock.now_pts_us();
+            if let Some(([w, h], frame_pts)) = rb.step(
+                &state.device,
+                &state.queue,
+                comp.output_texture(),
+                pts_us,
+                &mut self.readback_scratch,
+            ) {
+                if let Some(rec) = &self.recording_session {
+                    rec.push_video_frame(w, h, frame_pts, self.readback_scratch.clone());
+                }
+                if let Some(rep) = &self.replay_session {
+                    rep.push_video_frame(w, h, frame_pts, self.readback_scratch.clone());
+                }
+            }
+
+            // Auto-roll replay buffer every 60s so temp disk usage stays tiny (~60 MB max)
+            let should_roll = self
+                .replay_session
+                .as_ref()
+                .map(|s| s.stats().elapsed_secs >= 60.0)
+                .unwrap_or(false);
+            if should_roll {
+                self.stop_replay_buffer_discard();
+                self.arm_replay_buffer();
+            }
         }
     }
 
@@ -751,12 +964,22 @@ impl RustCastApp {
                         theme::MUTED
                     };
                     icons::status_dot(ui, 3.5, dot_color);
-                    let status = if self.is_capturing() && self.gaming_mode {
-                        "CAPTURE ACTIVE · GAMING MODE (0% UI GPU)"
+                    let status = if let Some(rec) = &self.recording_session {
+                        let st = rec.stats();
+                        let mins = (st.elapsed_secs as u32) / 60;
+                        let secs = (st.elapsed_secs as u32) % 60;
+                        format!(
+                            "REC {:02}:{:02} · {} ({:.1} ms/frame · drop {})",
+                            mins, secs, self.hw_encoder_name, st.avg_encode_ms, st.dropped_frames
+                        )
+                    } else if self.replay_session.is_some() {
+                        format!("REPLAY BUFFER ARMED · {}", self.hw_encoder_name)
+                    } else if self.is_capturing() && self.gaming_mode {
+                        format!("CAPTURE ACTIVE · GAMING MODE · {}", self.hw_encoder_name)
                     } else if self.is_capturing() {
-                        "GPU COMPOSITOR ACTIVE · WGC + WGSL"
+                        format!("GPU COMPOSITOR ACTIVE · {}", self.hw_encoder_name)
                     } else {
-                        "IDLE · GPU COMPOSITOR READY"
+                        format!("IDLE · HW ENCODER: {}", self.hw_encoder_name)
                     };
                     ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
 
@@ -1447,28 +1670,50 @@ impl RustCastApp {
                                     }
                                 }
 
+                                let is_recording = self.recording_session.is_some();
                                 if widgets::studio_button(
                                     ui,
-                                    "Start Recording",
+                                    if is_recording {
+                                        "Stop Recording"
+                                    } else {
+                                        "Start Recording"
+                                    },
                                     None,
-                                    StudioButtonStyle::Subtle,
+                                    if is_recording {
+                                        StudioButtonStyle::ActiveWarn
+                                    } else {
+                                        StudioButtonStyle::Subtle
+                                    },
                                     26.0,
                                 )
                                 .clicked()
                                 {
-                                    self.toast("Hardware NVENC/AMF/QSV recording comes in Phase 4");
+                                    if is_recording {
+                                        self.stop_recording();
+                                    } else {
+                                        self.start_recording();
+                                    }
                                 }
 
+                                let replay_armed = self.replay_session.is_some();
                                 if widgets::studio_button(
                                     ui,
-                                    "Save 30s Replay",
+                                    if replay_armed {
+                                        "Save Replay Clip"
+                                    } else {
+                                        "Start Replay Buffer"
+                                    },
                                     None,
-                                    StudioButtonStyle::Subtle,
+                                    if replay_armed {
+                                        StudioButtonStyle::ActiveWarn
+                                    } else {
+                                        StudioButtonStyle::Subtle
+                                    },
                                     26.0,
                                 )
                                 .clicked()
                                 {
-                                    self.toast("Instant Replay Buffer comes in Phase 4");
+                                    self.save_replay_clip();
                                 }
 
                                 if widgets::studio_button(
@@ -1480,7 +1725,7 @@ impl RustCastApp {
                                 )
                                 .clicked()
                                 {
-                                    self.toast("Encoder, Multi-Stream & Chat settings in Phase 4-6");
+                                    self.toast("Multi-Stream RTMP & Unified Twitch/TikTok Chat in Phase 5");
                                 }
                             });
                         },
@@ -2112,6 +2357,7 @@ impl eframe::App for RustCastApp {
 
         if !self.gaming_mode {
             if self.is_capturing()
+                || self.is_output_active()
                 || self.alert_until.is_some()
                 || self.status_toast.is_some()
                 || self.dragging_layer
@@ -2121,14 +2367,16 @@ impl eframe::App for RustCastApp {
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
-        } else if self.thumb_rx.is_some() {
-            ui.ctx().request_repaint();
+        } else if self.is_output_active() || self.thumb_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
 }
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        self.stop_recording();
+        self.stop_replay_buffer_discard();
         self.stop_capture();
         self.audio_mixer = None;
         self.audio_tracks.clear();

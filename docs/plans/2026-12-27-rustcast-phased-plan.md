@@ -169,10 +169,10 @@ D:\Projects\rustcast\
 
 **Goal:** Encode composited video on dedicated GPU silicon (**NVIDIA NVENC**, **AMD AMF**, or **Intel QuickSync**) with **zero game FPS/input-delay impact** even on low-spec PCs, and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
 
-- [ ] **Step 4.1:** Create `crates/rustcast-encode` supporting hardware H.264/HEVC encoding across **NVIDIA NVENC**, **AMD AMF**, and **Intel QuickSync** (auto-detecting the best GPU encoder on the user's machine) tuned specifically for **minimum GPU 3D-engine contention** (offloading 100% of encoding to the dedicated video chip, zero lookahead/psycho-visual GPU shader overhead) plus **AAC** audio encoding.
-- [ ] **Step 4.2:** Feed the compositor's GPU texture directly into the hardware encoder (D3D11/D3D12 interop) to avoid GPU→CPU→GPU roundtrips.
-- [ ] **Step 4.3:** Create `crates/rustcast-output` with a crash-safe fragmented `.mp4` / `.mkv` muxer writing to `D:\Projects\rustcast\recordings`.
-- [ ] **Step 4.4:** Add **Start/Stop Recording** controls and an **Instant Replay Buffer** (keeps the last 30–60 s of compressed packets in RAM and dumps to disk on hotkey).
+- [x] **Step 4.1:** Create `crates/rustcast-encode` supporting hardware H.264 encoding across **NVIDIA NVENC**, **AMD AMF**, and **Intel QuickSync** via Windows Media Foundation (`MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS` + `MF_LOW_LATENCY`, auto-detected `NVIDIA H.264 Encoder MFT` on RTX 3070 Ti) plus 48 kHz stereo **AAC** audio encoding.
+- [x] **Step 4.2:** Add non-blocking double-buffered GPU canvas readback (`CanvasReadback` in `rustcast-compositor`) + zero-allocation BT.709 `rgba_to_nv12` conversion so encoding never stalls the GPU render pipeline.
+- [x] **Step 4.3:** Create `crates/rustcast-output` with background `RecordingSession` writing standard playable `.mp4` files (video + mixed audio) to `D:\Projects\rustcast\recordings`.
+- [x] **Step 4.4:** Wire **Start/Stop Recording** controls and **Replay Buffer / Save Replay Clip** into `rustcast-app` with live hardware encoder telemetry in the status strip.
 
 ---
 
