@@ -2,21 +2,22 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement each phase task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build **RustCast**, a lightweight, ultra-low-latency Windows screen-capture, recording, and streaming desktop app (OBS/Streamlabs alternative) written entirely in Rust, tuned for an NVIDIA RTX 3070 Ti (NVENC).
+**Goal:** Build **RustCast**, an ultra-low-latency, potato-PC-friendly Windows capture, recording, and streaming app written 100% in Rust—engineered for **zero in-game input delay**, tiny RAM/CPU usage (< 50 MB RAM, < 2% CPU), and sub-second stream delay on everything from integrated GPUs to an RTX 3070 Ti.
 
-**Architecture:** Modular Cargo workspace separating shared types/timing (`rustcast-core`), Windows Graphics Capture (`rustcast-capture`), GPU scene compositing (`rustcast-compositor` via `wgpu`), low-latency WASAPI audio mixing (`rustcast-audio`), hardware NVENC encoding (`rustcast-encode`), recording & WHIP/RTMP streaming (`rustcast-output`), and a native desktop UI (`rustcast-app` via `eframe`/`egui` on `wgpu`). Frames flow through bounded / latest-frame lock-free handoffs instead of unbounded queues so pipeline delay never builds up.
+**Architecture:** Modular pure-Rust Cargo workspace (no Electron, no Qt, no `libobs` bloat) separating shared types/timing (`rustcast-core`), Windows Graphics Capture (`rustcast-capture`), lightweight GPU scene compositing (`rustcast-compositor` via `wgpu`), low-latency WASAPI audio mixing (`rustcast-audio`), universal hardware encoding (`rustcast-encode`: NVIDIA NVENC, AMD AMF, Intel QuickSync via Media Foundation/native APIs), recording & WHIP/RTMP streaming (`rustcast-output`), and a featherweight native UI (`rustcast-app` via `eframe`/`egui` on `wgpu`). Frames flow through single-slot latest-frame handoffs so pipeline delay never builds up, and **Gaming Mode (Pause Preview)** drops UI GPU work to ~0% while you play.
 
-**Tech Stack:** Rust (stable MSVC, edition 2024), `eframe`/`egui` (`wgpu` backend), `wgpu`, `windows-capture` (Windows Graphics Capture API), `wasapi` + `ringbuf`, NVIDIA NVENC (hardware H.264/HEVC), WHIP (WebRTC) + RTMP.
+**Tech Stack:** Rust (stable MSVC, edition 2024), `eframe`/`egui` (`wgpu` backend), `wgpu`, `windows-capture` (Windows Graphics Capture API), `wasapi` + `ringbuf`, Hardware Encoding (NVENC / AMF / QuickSync), WHIP (WebRTC) + RTMP.
 
 ## Global Constraints
 
-- **Target OS:** Windows 10/11 x64 (`x86_64-pc-windows-msvc`), optimized for NVIDIA RTX 3070 Ti (NVENC).
+- **Target OS:** Windows 10/11 x64 (`x86_64-pc-windows-msvc`), tuned for both low-spec PCs (Intel iGPU / older GTX/RX cards) and high-end GPUs (RTX 3070 Ti).
+- **Performance Budgets:** Target **< 50 MB RAM**, **< 2% CPU**, and **0% wasted GPU work** when minimized or in **Gaming Mode (Preview Paused)** so in-game FPS and mouse/keyboard input delay are untouched.
 - **Storage Split:**
-  - `C:` (Samsung NVMe SSD, ~14.8 GB free): Rust compiler toolchain (`rustc`/`cargo`) only—never bloat `C:` with large caches, SDKs, or build targets.
-  - `D:` (1 TB HDD, ~102 GB free): Project repo (`D:\Projects\rustcast`), Cargo build `target/`, Cargo crate cache (`D:\DevTools\cargo-cache`), Visual Studio Build Tools (`D:\DevTools\VSBuildTools`), and recordings (`D:\Projects\rustcast\recordings`).
-- **Low-Latency Rule:** Never buffer unbounded video frames in memory; use latest-frame / single-slot or small-ring drop-oldest handoffs so latency stays flat under load.
-- **No Electron / No WebView Core UI:** Native Rust GPU-accelerated UI (`egui`/`wgpu`) only.
-- **Milestone Discipline:** Every phase produces a runnable, testable desktop app with measurable performance metrics (FPS, frame time, latency).
+  - `C:` (Samsung NVMe SSD, ~12.4 GB free): Rust compiler toolchain (`rustc`/`cargo`) only—never bloat `C:` with large caches, SDKs, or build targets.
+  - `D:` (1 TB HDD, ~98.8 GB free): Project repo (`D:\Projects\rustcast`), Cargo build `target/`, Cargo crate cache (`D:\DevTools\cargo-cache`), Visual Studio Build Tools (`D:\DevTools\VSBuildTools`), and recordings (`D:\Projects\rustcast\recordings`).
+- **Low-Latency Rule:** Never buffer unbounded video frames in memory; use latest-frame / single-slot drop-oldest handoffs so latency stays flat under load.
+- **No Electron / No Qt / No `libobs`:** 100% native Rust engine and UI.
+- **Milestone Discipline:** Every phase produces a runnable, testable desktop app with measurable performance metrics (FPS, frame time, RAM, capture-to-display latency).
 
 ## Review Focus
 
@@ -124,8 +125,8 @@ D:\Projects\rustcast\
 - [ ] **Step 1:** Add unit test in `crates/rustcast-app/src/app.rs` for aspect-ratio fit calculation `fit_rect_preserving_aspect(available: [f32; 2], frame: [u32; 2]) -> [f32; 2]` (testing 16:9, ultrawide 21:9, and zero-size safety).
 - [ ] **Step 2:** Run `cargo test -p rustcast-app` to verify failure.
 - [ ] **Step 3:** Implement `RustCastApp`:
-  - Top bar: Monitor dropdown, **Start / Stop Capture** button, live **FPS**, **Latency (ms)**, and **Dropped Frames** counters.
-  - Center canvas: Aspect-ratio-preserving live texture updated via `egui::TextureHandle::set` whenever `consumer.take_latest()` yields a frame; requests continuous repaint only while capturing.
+  - Top bar: Monitor dropdown, **Start / Stop Capture** button, **Gaming Mode (Pause Preview)** toggle (stops UI texture uploads/repaints while keeping capture alive for zero GPU overhead), live **FPS**, **Latency (ms)**, and **Dropped Frames** counters.
+  - Center canvas: Aspect-ratio-preserving live texture updated via `egui::TextureHandle::set` whenever `consumer.take_latest()` yields a frame; zero idle repaints when not capturing or in Gaming Mode.
   - Clean shutdown: `Drop` stops active `CaptureSession`.
 - [ ] **Step 4:** Run `cargo test --workspace` and `cargo run --release -p rustcast-app`.
   - Expected: Native dark window opens instantly (<100 ms), selecting your monitor and clicking **Start Capture** shows smooth 60 FPS live preview with low single-digit millisecond capture-to-display latency.
@@ -156,11 +157,11 @@ D:\Projects\rustcast\
 
 ---
 
-## Phase 4: Hardware NVENC Encoding & Local Recording (MVP #4)
+## Phase 4: Hardware Encoding (NVENC / AMF / QuickSync) & Local Recording (MVP #4)
 
-**Goal:** Encode composited video on your **RTX 3070 Ti NVENC** chip (near-zero CPU usage) and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
+**Goal:** Encode composited video on dedicated GPU silicon (**NVIDIA NVENC**, **AMD AMF**, or **Intel QuickSync** via Windows Media Foundation / native APIs) so even low-spec PCs get near-zero CPU hit and zero in-game input delay, and write crash-safe recordings + instant replay clips to `D:\Projects\rustcast\recordings`.
 
-- [ ] **Step 4.1:** Create `crates/rustcast-encode` wrapping NVIDIA **NVENC** (H.264 & HEVC) configured for Ultra-Low-Latency (`P1`–`P4` presets, zero B-frames, strict CBR/VBR, 1–2 s keyframe interval) plus **Opus** / **AAC** audio encoding.
+- [ ] **Step 4.1:** Create `crates/rustcast-encode` supporting hardware H.264/HEVC encoding across **NVIDIA NVENC**, **AMD AMF**, and **Intel QuickSync** (auto-detecting the best GPU encoder on the user's machine) configured for Ultra-Low-Latency (zero B-frames, strict CBR/VBR, 1–2 s keyframe interval) plus **Opus** / **AAC** audio encoding.
 - [ ] **Step 4.2:** Feed the compositor's GPU texture directly into NVENC (D3D11/D3D12 interop) to avoid GPU→CPU→GPU roundtrips.
 - [ ] **Step 4.3:** Create `crates/rustcast-output` with a crash-safe fragmented `.mp4` / `.mkv` muxer writing to `D:\Projects\rustcast\recordings`.
 - [ ] **Step 4.4:** Add **Start/Stop Recording** controls and an **Instant Replay Buffer** (keeps the last 30–60 s of compressed packets in RAM and dumps to disk on hotkey).
