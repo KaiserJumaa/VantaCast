@@ -1389,8 +1389,8 @@ impl RustCastApp {
 
         egui::Panel::right("creator_rail")
             .resizable(true)
-            .default_size(270.0)
-            .size_range(220.0..=380.0)
+            .default_size(290.0)
+            .size_range(240.0..=420.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::SURFACE)
@@ -1398,6 +1398,9 @@ impl RustCastApp {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
+                let rail_w = ui.available_width();
+                ui.set_max_width(rail_w);
+
                 // Activity Feed
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1420,12 +1423,15 @@ impl RustCastApp {
                 });
                 ui.separator();
 
+                let card_inner_w = (rail_w - 16.0).max(120.0);
                 for ev in self.activities.iter().take(4) {
                     egui::Frame::new()
                         .fill(theme::ELEVATED)
                         .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(7, 5))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
+                            ui.set_width(card_inner_w);
+                            ui.set_max_width(card_inner_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 widgets::platform_badge(
@@ -1433,16 +1439,14 @@ impl RustCastApp {
                                     ev.platform.badge(),
                                     platform_color(ev.platform),
                                 );
-                                ui.label(
-                                    RichText::new(&ev.user)
-                                        .strong()
-                                        .size(11.5)
-                                        .color(theme::INK),
-                                );
-                                ui.label(
-                                    RichText::new(&ev.action)
-                                        .size(11.5)
-                                        .color(theme::MUTED),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&ev.user)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(theme::INK),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1450,12 +1454,20 @@ impl RustCastApp {
                                         ui.label(
                                             RichText::new(&ev.age)
                                                 .monospace()
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::MUTED),
                                         );
                                     },
                                 );
                             });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ev.action)
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                )
+                                .wrap(),
+                            );
                         });
                 }
 
@@ -1533,7 +1545,8 @@ impl RustCastApp {
                 ui.separator();
 
                 let input_height = 36.0;
-                let scroll_height = (ui.available_height() - input_height - 20.0).max(120.0);
+                let scroll_height = (ui.available_height() - input_height - 16.0).max(120.0);
+                let chat_inner_w = (rail_w - 18.0).max(120.0);
 
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -1541,13 +1554,19 @@ impl RustCastApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(ui.available_width(), scroll_height));
+                        ui.set_width(chat_inner_w);
+                        ui.set_max_width(chat_inner_w);
+                        ui.set_min_height(scroll_height);
                         egui::ScrollArea::vertical()
+                            .id_salt("live_chat_scroll")
+                            .auto_shrink([false, false])
                             .min_scrolled_height(scroll_height)
                             .max_height(scroll_height)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
+                                let content_w = (chat_inner_w - 12.0).max(100.0);
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
                                 for msg in &self.chat_messages {
                                     if let Some(filter) = self.chat_filter
                                         && msg.platform != filter
@@ -1555,6 +1574,7 @@ impl RustCastApp {
                                         continue;
                                     }
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.set_max_width(content_w);
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         widgets::platform_badge(
                                             ui,
@@ -1570,13 +1590,18 @@ impl RustCastApp {
                                             msg.author_rgb[2],
                                         );
                                         ui.label(
-                                            RichText::new(&msg.author)
+                                            RichText::new(format!("{}:", msg.author))
                                                 .strong()
                                                 .size(12.0)
                                                 .color(author_col),
                                         );
-                                        ui.label(
-                                            RichText::new(&msg.body).size(12.0).color(theme::INK),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg.body)
+                                                    .size(12.0)
+                                                    .color(theme::INK),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                     ui.add_space(4.0);

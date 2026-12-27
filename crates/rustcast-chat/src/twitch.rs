@@ -169,7 +169,12 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
             let user = display_name
                 .or(login)
                 .unwrap_or_else(|| "Twitch Viewer".to_owned());
-            let action = system_msg.unwrap_or_else(|| "subscribed on Twitch".to_owned());
+            let raw_action = system_msg.unwrap_or_else(|| "subscribed on Twitch".to_owned());
+            let action = raw_action
+                .strip_prefix(&user)
+                .map(|rest| rest.trim_start().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_action);
             TwitchParsedLine::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::Twitch,
                 user,
@@ -451,7 +456,7 @@ mod tests {
             TwitchParsedLine::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::Twitch,
                 user: "Kairo".to_owned(),
-                action: "Kairo subscribed at Tier 1.".to_owned(),
+                action: "subscribed at Tier 1.".to_owned(),
                 age: "now".to_owned(),
             })
         );
