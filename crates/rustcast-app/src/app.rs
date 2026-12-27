@@ -720,7 +720,7 @@ impl RustCastApp {
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
-        self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+        self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
     }
 
     fn open_add_source_modal(&mut self) {
@@ -797,10 +797,71 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand
+                    // Brand + clear live status pills (CAPTURE / REC / REPLAY)
                     icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
                     ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
-                    ui.add_space(6.0);
+
+                    if let Some(rec) = &self.recording_session {
+                        let secs_total = rec.stats().elapsed_secs as u32;
+                        let mins = secs_total / 60;
+                        let secs = secs_total % 60;
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 38))
+                            .stroke(Stroke::new(1.0, theme::LIVE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    icons::status_dot(ui, 3.5, theme::LIVE);
+                                    ui.label(
+                                        RichText::new(format!("REC {:02}:{:02}", mins, secs))
+                                            .monospace()
+                                            .strong()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(252, 165, 165)),
+                                    );
+                                });
+                            });
+                    } else if self.is_capturing() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
+                            .stroke(Stroke::new(1.0, theme::OK))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    icons::status_dot(ui, 3.5, theme::OK);
+                                    ui.label(
+                                        RichText::new("LIVE PREVIEW")
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::OK),
+                                    );
+                                });
+                            });
+                    }
+
+                    if self.replay_session.is_some() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+                            .stroke(Stroke::new(1.0, theme::WARN))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("REPLAY ARMED")
+                                        .monospace()
+                                        .strong()
+                                        .size(11.0)
+                                        .color(theme::WARN),
+                                );
+                            });
+                    }
+
+                    ui.add_space(4.0);
 
                     // Primary Monitor quick selector
                     let current_label = self
@@ -1671,20 +1732,26 @@ impl RustCastApp {
                                 }
 
                                 let is_recording = self.recording_session.is_some();
+                                let rec_label = if let Some(rec) = &self.recording_session {
+                                    let secs_total = rec.stats().elapsed_secs as u32;
+                                    format!(
+                                        "Stop Recording · {:02}:{:02}",
+                                        secs_total / 60,
+                                        secs_total % 60
+                                    )
+                                } else {
+                                    "Start Recording".to_owned()
+                                };
                                 if widgets::studio_button(
                                     ui,
-                                    if is_recording {
-                                        "Stop Recording"
-                                    } else {
-                                        "Start Recording"
-                                    },
+                                    &rec_label,
                                     None,
                                     if is_recording {
-                                        StudioButtonStyle::ActiveWarn
+                                        StudioButtonStyle::Danger
                                     } else {
                                         StudioButtonStyle::Subtle
                                     },
-                                    26.0,
+                                    27.0,
                                 )
                                 .clicked()
                                 {
@@ -2295,31 +2362,34 @@ impl RustCastApp {
                     }
                 }
 
-                // Bottom toast
+                // Bottom confirmation toast (highlighted emerald when saved)
                 if let Some((msg, until)) = &self.status_toast {
                     if Instant::now() < *until {
                         let rect = ui.max_rect();
+                        let is_saved = msg.starts_with("Saved");
+                        let border_col = if is_saved { theme::OK } else { theme::ACCENT };
+                        let toast_w = (msg.len() as f32 * 7.2 + 36.0).clamp(280.0, 480.0);
                         let toast_rect = Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.bottom() - 22.0),
-                            egui::vec2(360.0, 28.0),
+                            egui::pos2(rect.center().x, rect.bottom() - 24.0),
+                            egui::vec2(toast_w, 30.0),
                         );
                         ui.painter().rect_filled(
                             toast_rect,
-                            5.0,
-                            Color32::from_rgba_unmultiplied(16, 19, 25, 240),
+                            6.0,
+                            Color32::from_rgba_unmultiplied(12, 16, 22, 245),
                         );
                         ui.painter().rect_stroke(
                             toast_rect,
-                            5.0,
-                            Stroke::new(1.0, theme::LINE),
+                            6.0,
+                            Stroke::new(1.2, border_col),
                             StrokeKind::Inside,
                         );
                         ui.painter().text(
                             toast_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             msg,
-                            egui::FontId::proportional(12.0),
-                            theme::INK,
+                            egui::FontId::proportional(12.5),
+                            if is_saved { theme::OK } else { theme::INK },
                         );
                     } else {
                         self.status_toast = None;
