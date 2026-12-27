@@ -80,6 +80,7 @@ pub struct Layer {
     pub kind: LayerKind,
     pub transform: LayerTransform,
     pub visible: bool,
+    pub locked: bool,
 }
 
 /// An ordered stack of layers (index 0 = bottom/back, last index = top/front).
@@ -91,6 +92,18 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Returns the index of the frontmost visible, unlocked layer containing normalized point `(nx, ny)`.
+    pub fn topmost_draggable_layer_at(&self, nx: f32, ny: f32) -> Option<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, layer)| {
+                layer.visible && !layer.locked && layer.transform.contains_point(nx, ny)
+            })
+            .map(|(idx, _)| idx)
+    }
+
     /// Returns the index of the frontmost visible layer containing normalized point `(nx, ny)`.
     pub fn topmost_layer_at(&self, nx: f32, ny: f32) -> Option<usize> {
         self.layers
@@ -135,6 +148,7 @@ mod tests {
                     kind: LayerKind::DisplayCapture { monitor_index: 0 },
                     transform: LayerTransform::fullscreen(),
                     visible: true,
+                    locked: false,
                 },
                 Layer {
                     id: 11,
@@ -151,6 +165,7 @@ mod tests {
                         corner_radius: 0.04,
                     },
                     visible: true,
+                    locked: false,
                 },
             ],
         }
@@ -167,6 +182,10 @@ mod tests {
         let mut scene = sample_scene();
         assert_eq!(scene.topmost_layer_at(0.75, 0.75), Some(1));
         assert_eq!(scene.topmost_layer_at(0.10, 0.10), Some(0));
+
+        // Locking top layer skips it for dragging while still keeping it visible
+        scene.layers[1].locked = true;
+        assert_eq!(scene.topmost_draggable_layer_at(0.75, 0.75), Some(0));
 
         // Hiding top overlay falls through to display layer underneath
         scene.layers[1].visible = false;

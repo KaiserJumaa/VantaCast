@@ -8,4 +8,10 @@ license.workspace = true
 rustcast-core = { path = "../rustcast-core" }
 thiserror.workspace = true
 tracing.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-capture.workspace = true

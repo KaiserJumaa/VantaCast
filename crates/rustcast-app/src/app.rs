@@ -8,13 +8,19 @@
 use crate::icons::{self, IconKind};
 use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, TextureId};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind,
+    TextureHandle, TextureId, TextureOptions,
+};
 use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_audio::{
     AudioDeviceInfo, AudioDeviceKind, AudioMeterStream, linear_to_meter_level, list_devices,
     smooth_meter,
 };
-use rustcast_capture::{CaptureSession, WindowTarget, list_monitors, list_windows};
+use rustcast_capture::{
+    CaptureSession, ThumbnailImage, WindowTarget, capture_monitor_thumbnail,
+    capture_window_thumbnail, list_monitors, list_windows,
+};
 use rustcast_compositor::GpuCompositor;
 use rustcast_core::{
     CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
@@ -22,7 +28,15 @@ use rustcast_core::{
 };
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ThumbKey {
+    Monitor(usize),
+    Window(isize),
+}
 
 struct ActiveCapture {
     session: CaptureSession,
@@ -124,9 +138,11 @@ pub struct RustCastApp {
     dragging_layer: bool,
     next_id: u64,
 
-    // Add Source modal/popup state
+    // Add Source modal/popup state + async visual preview thumbnails
     show_add_source_modal: bool,
     image_path_draft: String,
+    source_thumbs: HashMap<ThumbKey, TextureHandle>,
+    thumb_rx: Option<Receiver<(ThumbKey, ThumbnailImage)>>,
 
     // Live WASAPI Audio Mixer
     output_devices: Vec<AudioDeviceInfo>,
@@ -197,6 +213,7 @@ impl RustCastApp {
                     kind: LayerKind::DisplayCapture { monitor_index: 0 },
                     transform: LayerTransform::fullscreen(),
                     visible: true,
+                    locked: false,
                 }],
             },
             Scene {
@@ -211,6 +228,7 @@ impl RustCastApp {
                         },
                         transform: LayerTransform::fullscreen(),
                         visible: true,
+                        locked: true,
                     },
                     Layer {
                         id: 21,
@@ -225,6 +243,7 @@ impl RustCastApp {
                             corner_radius: 0.03,
                         },
                         visible: true,
+                        locked: false,
                     },
                 ],
             },
@@ -239,6 +258,7 @@ impl RustCastApp {
                     },
                     transform: LayerTransform::fullscreen(),
                     visible: true,
+                    locked: true,
                 }],
             },
             Scene {
@@ -252,6 +272,7 @@ impl RustCastApp {
                     },
                     transform: LayerTransform::fullscreen(),
                     visible: true,
+                    locked: true,
                 }],
             },
         ];
@@ -277,6 +298,8 @@ impl RustCastApp {
             next_id: 100,
             show_add_source_modal: false,
             image_path_draft: String::new(),
+            source_thumbs: HashMap::new(),
+            thumb_rx: None,
             output_devices,
             input_devices,
             audio_tracks,
@@ -504,6 +527,70 @@ impl RustCastApp {
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn open_add_source_modal(&mut self) {
+        self.monitors = list_monitors().unwrap_or_default();
+        self.windows = list_windows().unwrap_or_default();
+        self.show_add_source_modal = true;
+        self.spawn_thumbnail_capture();
+    }
+
+    fn spawn_thumbnail_capture(&mut self) {
+        self.source_thumbs.clear();
+        let monitor_count = self.monitors.len();
+        let hwnds: Vec<isize> = self.windows.iter().map(|w| w.hwnd).collect();
+        let (tx, rx) = mpsc::channel();
+        self.thumb_rx = Some(rx);
+
+        thread::Builder::new()
+            .name("rustcast-thumbs".to_owned())
+            .spawn(move || {
+                for idx in 0..monitor_count {
+                    if let Some(img) = capture_monitor_thumbnail(idx)
+                        && tx.send((ThumbKey::Monitor(idx), img)).is_err()
+                    {
+                        return;
+                    }
+                }
+                for hwnd in hwnds {
+                    if let Some(img) = capture_window_thumbnail(hwnd)
+                        && tx.send((ThumbKey::Window(hwnd), img)).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn drain_thumbnails(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.thumb_rx else { return };
+        let mut disconnected = false;
+        for _ in 0..4 {
+            match rx.try_recv() {
+                Ok((key, img)) => {
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [img.width as usize, img.height as usize],
+                        &img.rgba,
+                    );
+                    let handle = ctx.load_texture(
+                        format!("src_thumb_{:?}", key),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.source_thumbs.insert(key, handle);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.thumb_rx = None;
+        }
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -997,8 +1084,7 @@ impl RustCastApp {
                                             )
                                             .clicked()
                                             {
-                                                self.windows = list_windows().unwrap_or_default();
-                                                self.show_add_source_modal = true;
+                                                self.open_add_source_modal();
                                             }
                                         },
                                     );
@@ -1049,6 +1135,7 @@ impl RustCastApp {
                                                     &layer.name,
                                                     is_selected,
                                                     &mut layer.visible,
+                                                    &mut layer.locked,
                                                 );
                                                 if resp.clicked() {
                                                     self.selected_layer_id = Some(layer.id);
@@ -1330,9 +1417,12 @@ impl RustCastApp {
         if !self.show_add_source_modal {
             return;
         }
+        self.drain_thumbnails(ctx);
+
         let mut open = self.show_add_source_modal;
         let mut added_layer: Option<Layer> = None;
         let mut load_img_request: Option<(u64, String)> = None;
+        let mut refresh_previews = false;
         let mut next_id = self.next_id;
         let mut alloc = || {
             let id = next_id;
@@ -1343,139 +1433,219 @@ impl RustCastApp {
         egui::Window::new("Add Source to Active Scene")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
+            .resizable(true)
+            .default_width(540.0)
+            .default_height(520.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("DISPLAY CAPTURE")
-                        .strong()
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-                for (idx, mon) in self.monitors.iter().enumerate() {
-                    if ui.button(format!("+ Display: {}", mon.name)).clicked() {
-                        let id = alloc();
-                        added_layer = Some(Layer {
-                            id,
-                            name: mon.name.clone(),
-                            kind: LayerKind::DisplayCapture { monitor_index: idx },
-                            transform: LayerTransform::fullscreen(),
-                            visible: true,
-                        });
-                    }
-                }
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("GAME / WINDOW CAPTURE")
-                        .strong()
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-                egui::ScrollArea::vertical()
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for win in &self.windows {
-                            let label = if win.process_name.is_empty() {
-                                win.title.clone()
-                            } else {
-                                format!("{} [{}]", win.title, win.process_name)
-                            };
-                            if ui.button(label).clicked() {
-                                let id = alloc();
-                                added_layer = Some(Layer {
-                                    id,
-                                    name: win.title.clone(),
-                                    kind: LayerKind::WindowCapture {
-                                        hwnd: win.hwnd,
-                                        title: win.title.clone(),
-                                    },
-                                    transform: LayerTransform {
-                                        x: 0.15,
-                                        y: 0.15,
-                                        width: 0.65,
-                                        height: 0.65,
-                                        opacity: 1.0,
-                                        corner_radius: 0.02,
-                                    },
-                                    visible: true,
-                                });
-                            }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Select a screen, open game/window, or overlay:")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Refresh Previews").clicked() {
+                            refresh_previews = true;
                         }
+                    });
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("add_source_scroll")
+                    .show(ui, |ui| {
+                        let gap = 10.0;
+                        let card_w = ((ui.available_width() - gap - 6.0) / 2.0).max(180.0);
+
+                        // Displays thumbnail grid
+                        ui.label(
+                            RichText::new("SCREENS / DISPLAYS")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        for row in self.monitors.chunks(2).enumerate() {
+                            let (row_idx, pair) = row;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (col_idx, mon) in pair.iter().enumerate() {
+                                    let idx = row_idx * 2 + col_idx;
+                                    let tex = self
+                                        .source_thumbs
+                                        .get(&ThumbKey::Monitor(idx))
+                                        .map(TextureHandle::id);
+                                    let sub = format!(
+                                        "{}x{} · {} Hz",
+                                        mon.width, mon.height, mon.refresh_rate_hz
+                                    );
+                                    if widgets::source_preview_card(
+                                        ui,
+                                        tex,
+                                        &mon.name,
+                                        &sub,
+                                        card_w,
+                                    )
+                                    .clicked()
+                                    {
+                                        let id = alloc();
+                                        added_layer = Some(Layer {
+                                            id,
+                                            name: mon.name.clone(),
+                                            kind: LayerKind::DisplayCapture { monitor_index: idx },
+                                            transform: LayerTransform::fullscreen(),
+                                            visible: true,
+                                            locked: false,
+                                        });
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+
+                        // Open Windows / Games thumbnail grid
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("GAMES & OPEN WINDOWS")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+
                         if self.windows.is_empty() {
                             ui.label(
                                 RichText::new("No capturable open windows detected")
                                     .size(12.0)
                                     .color(theme::MUTED),
                             );
+                        } else {
+                            for pair in self.windows.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for win in pair {
+                                        let tex = self
+                                            .source_thumbs
+                                            .get(&ThumbKey::Window(win.hwnd))
+                                            .map(TextureHandle::id);
+                                        let sub = if win.process_name.is_empty() {
+                                            "Window".to_owned()
+                                        } else {
+                                            win.process_name.clone()
+                                        };
+                                        if widgets::source_preview_card(
+                                            ui,
+                                            tex,
+                                            &win.title,
+                                            &sub,
+                                            card_w,
+                                        )
+                                        .clicked()
+                                        {
+                                            let id = alloc();
+                                            added_layer = Some(Layer {
+                                                id,
+                                                name: win.title.clone(),
+                                                kind: LayerKind::WindowCapture {
+                                                    hwnd: win.hwnd,
+                                                    title: win.title.clone(),
+                                                },
+                                                transform: LayerTransform {
+                                                    x: 0.15,
+                                                    y: 0.15,
+                                                    width: 0.65,
+                                                    height: 0.65,
+                                                    opacity: 1.0,
+                                                    corner_radius: 0.02,
+                                                },
+                                                visible: true,
+                                                locked: false,
+                                            });
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        }
+
+                        // Image Overlay + Backdrop
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.image_path_draft)
+                                    .hint_text(r"D:\path\to\logo.png")
+                                    .desired_width((ui.available_width() - 96.0).max(200.0)),
+                            );
+                            if ui.button("Add Image").clicked()
+                                && !self.image_path_draft.trim().is_empty()
+                            {
+                                let path_str =
+                                    self.image_path_draft.trim().trim_matches('"').to_owned();
+                                let id = alloc();
+                                let fname = Path::new(&path_str)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Image Overlay")
+                                    .to_owned();
+                                added_layer = Some(Layer {
+                                    id,
+                                    name: fname,
+                                    kind: LayerKind::ImageOverlay {
+                                        path: path_str.clone(),
+                                    },
+                                    transform: LayerTransform {
+                                        x: 0.72,
+                                        y: 0.05,
+                                        width: 0.24,
+                                        height: 0.24,
+                                        opacity: 1.0,
+                                        corner_radius: 0.03,
+                                    },
+                                    visible: true,
+                                    locked: false,
+                                });
+                                load_img_request = Some((id, path_str));
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        if ui.button("+ Add Accent Card Backdrop").clicked() {
+                            let id = alloc();
+                            added_layer = Some(Layer {
+                                id,
+                                name: "Accent Card".to_owned(),
+                                kind: LayerKind::SolidColor {
+                                    rgba: [0.09, 0.13, 0.19, 0.92],
+                                },
+                                transform: LayerTransform {
+                                    x: 0.68,
+                                    y: 0.68,
+                                    width: 0.28,
+                                    height: 0.26,
+                                    opacity: 1.0,
+                                    corner_radius: 0.04,
+                                },
+                                visible: true,
+                                locked: false,
+                            });
                         }
                     });
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
-                        .strong()
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.image_path_draft)
-                            .hint_text(r"D:\path\to\logo.png")
-                            .desired_width(300.0),
-                    );
-                    if ui.button("Add Image").clicked() && !self.image_path_draft.trim().is_empty()
-                    {
-                        let path_str = self.image_path_draft.trim().trim_matches('"').to_owned();
-                        let id = alloc();
-                        let fname = Path::new(&path_str)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Image Overlay")
-                            .to_owned();
-                        added_layer = Some(Layer {
-                            id,
-                            name: fname,
-                            kind: LayerKind::ImageOverlay {
-                                path: path_str.clone(),
-                            },
-                            transform: LayerTransform {
-                                x: 0.72,
-                                y: 0.05,
-                                width: 0.24,
-                                height: 0.24,
-                                opacity: 1.0,
-                                corner_radius: 0.03,
-                            },
-                            visible: true,
-                        });
-                        load_img_request = Some((id, path_str));
-                    }
-                });
-
-                ui.add_space(8.0);
-                if ui.button("+ Add Accent Card Backdrop").clicked() {
-                    let id = alloc();
-                    added_layer = Some(Layer {
-                        id,
-                        name: "Accent Card".to_owned(),
-                        kind: LayerKind::SolidColor {
-                            rgba: [0.09, 0.13, 0.19, 0.92],
-                        },
-                        transform: LayerTransform {
-                            x: 0.68,
-                            y: 0.68,
-                            width: 0.28,
-                            height: 0.26,
-                            opacity: 1.0,
-                            corner_radius: 0.04,
-                        },
-                        visible: true,
-                    });
-                }
             });
 
         self.next_id = next_id;
+
+        if refresh_previews {
+            self.monitors = list_monitors().unwrap_or_default();
+            self.windows = list_windows().unwrap_or_default();
+            self.spawn_thumbnail_capture();
+        }
 
         if let Some(layer) = added_layer {
             let new_id = layer.id;
@@ -1485,8 +1655,7 @@ impl RustCastApp {
                     comp.load_image_layer(&state.device, &state.queue, img_id, Path::new(&path_str))
             {
                 self.capture_error = Some(err.to_string());
-                open = false;
-                self.show_add_source_modal = open;
+                self.show_add_source_modal = false;
                 return;
             }
             if let Some(scene) = self.scenes.get_mut(self.active_scene) {
@@ -1498,6 +1667,9 @@ impl RustCastApp {
             open = false;
         }
         self.show_add_source_modal = open;
+        if !open {
+            self.thumb_rx = None;
+        }
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
@@ -1520,64 +1692,101 @@ impl RustCastApp {
                     ui.add_space(6.0);
                 }
 
-                // Compact transform inspector bar for the selected layer
+                // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas
                 let mut z_action: Option<(usize, bool)> = None;
                 if let Some(sel_id) = self.selected_layer_id
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
                     && let Some((idx, layer)) =
                         scene.layers.iter_mut().enumerate().find(|(_, l)| l.id == sel_id)
                 {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("LAYER: {}", layer.name))
-                                .monospace()
-                                .size(11.0)
-                                .color(theme::ACCENT),
-                        );
-                        ui.label(RichText::new("Scale").size(11.0).color(theme::MUTED));
-                        let mut scale = layer.transform.width;
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut scale)
-                                    .speed(0.01)
-                                    .range(0.08..=1.5)
-                                    .fixed_decimals(2),
-                            )
-                            .changed()
-                        {
-                            let ratio = (layer.transform.height / layer.transform.width.max(0.01))
-                                .clamp(0.2, 5.0);
-                            layer.transform.width = scale;
-                            layer.transform.height = (scale * ratio).clamp(0.08, 1.5);
-                        }
+                    egui::Frame::new()
+                        .fill(theme::SURFACE)
+                        .stroke(Stroke::new(1.0, theme::LINE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("LAYER: {}", layer.name))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(if layer.locked {
+                                            theme::WARN
+                                        } else {
+                                            theme::ACCENT
+                                        }),
+                                );
 
-                        ui.label(RichText::new("Radius").size(11.0).color(theme::MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut layer.transform.corner_radius)
-                                .speed(0.005)
-                                .range(0.0..=0.35)
-                                .fixed_decimals(2),
-                        );
+                                // Quick Lock / Unlock button right in the inspector
+                                let lock_lbl = if layer.locked { "Locked" } else { "Unlocked" };
+                                if widgets::top_pill_button(
+                                    ui,
+                                    if layer.locked {
+                                        IconKind::Lock
+                                    } else {
+                                        IconKind::Unlock
+                                    },
+                                    lock_lbl,
+                                    layer.locked.then_some(theme::WARN),
+                                )
+                                .clicked()
+                                {
+                                    layer.locked = !layer.locked;
+                                }
 
-                        ui.label(RichText::new("Opacity").size(11.0).color(theme::MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut layer.transform.opacity)
-                                .speed(0.02)
-                                .range(0.05..=1.0)
-                                .fixed_decimals(2),
-                        );
+                                ui.add_enabled_ui(!layer.locked, |ui| {
+                                    ui.label(RichText::new("Scale").size(11.5).color(theme::MUTED));
+                                    let mut scale = layer.transform.width;
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut scale)
+                                                .speed(0.01)
+                                                .range(0.08..=1.5)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        let ratio = (layer.transform.height
+                                            / layer.transform.width.max(0.01))
+                                        .clamp(0.2, 5.0);
+                                        layer.transform.width = scale;
+                                        layer.transform.height = (scale * ratio).clamp(0.08, 1.5);
+                                    }
 
-                        if ui.small_button("Fit Full").clicked() {
-                            layer.transform = LayerTransform::fullscreen();
-                        }
-                        if ui.small_button("Bring Forward").clicked() {
-                            z_action = Some((idx, true));
-                        }
-                        if ui.small_button("Send Back").clicked() {
-                            z_action = Some((idx, false));
-                        }
-                    });
-                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Radius").size(11.5).color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut layer.transform.corner_radius)
+                                            .speed(0.005)
+                                            .range(0.0..=0.35)
+                                            .fixed_decimals(2),
+                                    );
+
+                                    ui.label(
+                                        RichText::new("Opacity").size(11.5).color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut layer.transform.opacity)
+                                            .speed(0.02)
+                                            .range(0.05..=1.0)
+                                            .fixed_decimals(2),
+                                    );
+
+                                    if ui.small_button("Fit Full").clicked() {
+                                        layer.transform = LayerTransform::fullscreen();
+                                    }
+                                });
+
+                                if ui.small_button("Bring Forward").clicked() {
+                                    z_action = Some((idx, true));
+                                }
+                                if ui.small_button("Send Back").clicked() {
+                                    z_action = Some((idx, false));
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
                 }
                 if let Some((idx, up)) = z_action
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
@@ -1589,7 +1798,9 @@ impl RustCastApp {
                     }
                 }
 
-                let avail = ui.available_size();
+                // Use remaining rect BELOW the layer bar so the canvas NEVER overlaps it!
+                let avail_rect = ui.available_rect_before_wrap();
+                let avail = avail_rect.size();
 
                 if self.gaming_mode {
                     ui.centered_and_justified(|ui| {
@@ -1620,7 +1831,7 @@ impl RustCastApp {
                         layout::fit_rect_preserving_aspect([avail.x, avail.y], canvas_dim);
 
                     let canvas_rect = Rect::from_center_size(
-                        ui.max_rect().center(),
+                        avail_rect.center(),
                         egui::vec2(fitted[0], fitted[1]),
                     );
 
@@ -1638,12 +1849,24 @@ impl RustCastApp {
                         StrokeKind::Outside,
                     );
 
-                    // Interactive click-to-select & drag-to-move layers right on the GPU canvas!
+                    // Interactive click-to-select & drag-to-move (respecting locked layers!)
                     let canvas_resp = ui.interact(
                         canvas_rect,
                         ui.scope_id().with("gpu_canvas"),
                         egui::Sense::click_and_drag(),
                     );
+
+                    if canvas_resp.clicked()
+                        && let Some(pos) = canvas_resp.interact_pointer_pos()
+                    {
+                        let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
+                        let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
+                        if let Some(scene) = self.scenes.get(self.active_scene)
+                            && let Some(hit_idx) = scene.topmost_layer_at(nx, ny)
+                        {
+                            self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                        }
+                    }
 
                     if canvas_resp.drag_started()
                         && let Some(pos) = canvas_resp.interact_pointer_pos()
@@ -1651,7 +1874,7 @@ impl RustCastApp {
                         let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
                         let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
                         if let Some(scene) = self.scenes.get(self.active_scene)
-                            && let Some(hit_idx) = scene.topmost_layer_at(nx, ny)
+                            && let Some(hit_idx) = scene.topmost_draggable_layer_at(nx, ny)
                         {
                             self.selected_layer_id = Some(scene.layers[hit_idx].id);
                             self.dragging_layer = true;
@@ -1662,7 +1885,10 @@ impl RustCastApp {
                         && self.dragging_layer
                         && let Some(sel_id) = self.selected_layer_id
                         && let Some(scene) = self.scenes.get_mut(self.active_scene)
-                        && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == sel_id)
+                        && let Some(layer) = scene
+                            .layers
+                            .iter_mut()
+                            .find(|l| l.id == sel_id && !l.locked)
                     {
                         let delta = canvas_resp.drag_delta();
                         let dx = delta.x / canvas_rect.width().max(1.0);
@@ -1674,7 +1900,7 @@ impl RustCastApp {
                         self.dragging_layer = false;
                     }
 
-                    // Draw crisp cyan selection bounding box around the selected layer
+                    // Draw crisp selection border (amber if locked, cyan if unlocked)
                     if let Some(sel_id) = self.selected_layer_id
                         && let Some(scene) = self.scenes.get(self.active_scene)
                         && let Some(layer) =
@@ -1693,7 +1919,14 @@ impl RustCastApp {
                             ui.painter().rect_stroke(
                                 r,
                                 2.0,
-                                Stroke::new(1.5, theme::ACCENT),
+                                Stroke::new(
+                                    1.5,
+                                    if layer.locked {
+                                        theme::WARN
+                                    } else {
+                                        theme::ACCENT
+                                    },
+                                ),
                                 StrokeKind::Inside,
                             );
                         }
@@ -1800,11 +2033,14 @@ impl eframe::App for RustCastApp {
                 || self.alert_until.is_some()
                 || self.status_toast.is_some()
                 || self.dragging_layer
+                || self.thumb_rx.is_some()
             {
                 ui.ctx().request_repaint();
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
+        } else if self.thumb_rx.is_some() {
+            ui.ctx().request_repaint();
         }
     }
 }

@@ -66,32 +66,45 @@ pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) ->
 }
 
 /// OBS-style source card row with left vector icon, click-to-select body,
-/// and independent right-aligned visibility eye toggle.
+/// and independent right-aligned Lock + Visibility Eye toggles.
 pub fn source_row(
     ui: &mut egui::Ui,
     icon: IconKind,
     name: &str,
     selected: bool,
     enabled: &mut bool,
+    locked: &mut bool,
 ) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
 
-    let eye_hit = Rect::from_min_max(
-        Pos2::new(rect.right() - 28.0, rect.top()),
-        rect.max,
+    let eye_hit = Rect::from_min_max(Pos2::new(rect.right() - 26.0, rect.top()), rect.max);
+    let lock_hit = Rect::from_min_max(
+        Pos2::new(rect.right() - 50.0, rect.top()),
+        Pos2::new(rect.right() - 26.0, rect.bottom()),
     );
+
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
-        && eye_hit.contains(pos)
     {
-        *enabled = !*enabled;
+        if eye_hit.contains(pos) {
+            *enabled = !*enabled;
+        } else if lock_hit.contains(pos) {
+            *locked = !*locked;
+        }
     }
 
     let (fill, stroke) = if selected {
         (
             theme::ACCENT_SOFT,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 115)),
+            Stroke::new(
+                1.0,
+                if *locked {
+                    theme::WARN
+                } else {
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 115)
+                },
+            ),
         )
     } else if resp.hovered() {
         (theme::HOVER, Stroke::NONE)
@@ -122,7 +135,12 @@ pub fn source_row(
         },
     );
 
-    p.text(
+    // Clip label safely before the Lock + Eye icons
+    let label_clip = Rect::from_min_max(
+        Pos2::new(rect.left() + 28.0, rect.top()),
+        Pos2::new(rect.right() - 52.0, rect.bottom()),
+    );
+    p.with_clip_rect(label_clip).text(
         Pos2::new(rect.left() + 30.0, rect.center().y),
         Align2::LEFT_CENTER,
         name,
@@ -136,8 +154,29 @@ pub fn source_row(
         },
     );
 
+    // Lock toggle icon
+    let lock_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 38.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    icons::paint(
+        p,
+        lock_rect,
+        if *locked {
+            IconKind::Lock
+        } else {
+            IconKind::Unlock
+        },
+        if *locked {
+            theme::WARN
+        } else {
+            Color32::from_rgb(80, 88, 104)
+        },
+    );
+
+    // Eye visibility toggle icon
     let eye_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 15.0, rect.center().y),
+        Pos2::new(rect.right() - 14.0, rect.center().y),
         Vec2::splat(14.0),
     );
     icons::paint(
@@ -153,6 +192,79 @@ pub fn source_row(
         } else {
             Color32::from_rgb(80, 88, 104)
         },
+    );
+
+    resp
+}
+
+/// Visual thumbnail preview card for the Add Source picker (Discord-style screen/window grid).
+pub fn source_preview_card(
+    ui: &mut egui::Ui,
+    tex_id: Option<egui::TextureId>,
+    title: &str,
+    subtitle: &str,
+    card_width: f32,
+) -> Response {
+    let thumb_h = (card_width * 9.0 / 16.0).round();
+    let card_h = thumb_h + 44.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_width, card_h), Sense::click());
+
+    let p = ui.painter();
+    let fill = if resp.hovered() {
+        theme::HOVER
+    } else {
+        theme::ELEVATED
+    };
+    let border = if resp.hovered() {
+        theme::ACCENT
+    } else {
+        theme::LINE
+    };
+
+    p.rect_filled(rect, CornerRadius::same(7), fill);
+    p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let thumb_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
+        Vec2::new(card_width - 8.0, thumb_h - 4.0),
+    );
+    p.rect_filled(thumb_rect, CornerRadius::same(4), theme::VIEWPORT_BG);
+
+    if let Some(id) = tex_id {
+        p.image(
+            id,
+            thumb_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.text(
+            thumb_rect.center(),
+            Align2::CENTER_CENTER,
+            "Loading preview...",
+            FontId::proportional(11.0),
+            theme::MUTED,
+        );
+    }
+
+    let text_clip = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, thumb_rect.bottom() + 4.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 4.0),
+    );
+    let cp = p.with_clip_rect(text_clip);
+    cp.text(
+        Pos2::new(rect.left() + 8.0, thumb_rect.bottom() + 13.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.0),
+        theme::INK,
+    );
+    cp.text(
+        Pos2::new(rect.left() + 8.0, thumb_rect.bottom() + 29.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::monospace(10.5),
+        theme::MUTED,
     );
 
     resp

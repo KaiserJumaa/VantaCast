@@ -15,6 +15,8 @@ pub enum IconKind {
     Minus,
     Eye,
     EyeOff,
+    Lock,
+    Unlock,
     Sidebar,
 }
 
@@ -155,6 +157,31 @@ pub fn paint(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
             p.circle_filled(rect.center(), rect.width() * 0.12, color);
             if matches!(kind, IconKind::EyeOff) {
                 p.line_segment([Pos2::new(x(0.14), y(0.14)), Pos2::new(x(0.86), y(0.86))], stroke);
+            }
+        }
+        IconKind::Lock | IconKind::Unlock => {
+            let body = Rect::from_min_max(
+                Pos2::new(x(0.18), y(0.46)),
+                Pos2::new(x(0.82), y(0.90)),
+            );
+            p.rect_stroke(body, 2.0, stroke, StrokeKind::Inside);
+            if matches!(kind, IconKind::Lock) {
+                let shackle = vec![
+                    Pos2::new(x(0.32), y(0.46)),
+                    Pos2::new(x(0.32), y(0.24)),
+                    Pos2::new(x(0.50), y(0.14)),
+                    Pos2::new(x(0.68), y(0.24)),
+                    Pos2::new(x(0.68), y(0.46)),
+                ];
+                p.line(shackle, stroke);
+            } else {
+                let shackle = vec![
+                    Pos2::new(x(0.32), y(0.46)),
+                    Pos2::new(x(0.32), y(0.24)),
+                    Pos2::new(x(0.50), y(0.14)),
+                    Pos2::new(x(0.68), y(0.24)),
+                ];
+                p.line(shackle, stroke);
             }
         }
         IconKind::Sidebar => {

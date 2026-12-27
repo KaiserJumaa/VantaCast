@@ -1,4 +1,10 @@
-//! Windows Graphics Capture (WGC) session management for RustCast.
+//! Windows Graphics Capture (WGC) session management and source thumbnails for RustCast.
+
+pub mod thumbnail;
+
+pub use thumbnail::{
+    THUMB_HEIGHT, THUMB_WIDTH, ThumbnailImage, capture_monitor_thumbnail, capture_window_thumbnail,
+};
 
 use rustcast_core::{CaptureSource, FrameProducer, VideoFrame};
 use std::ffi::c_void;

@@ -2773,6 +2773,7 @@ dependencies = [
  "eframe",
  "rustcast-audio",
  "rustcast-capture",
+ "rustcast-compositor",
  "rustcast-core",
  "tracing",
  "tracing-subscriber",
@@ -2794,6 +2795,7 @@ dependencies = [
  "rustcast-core",
  "thiserror 2.0.24",
  "tracing",
+ "windows",
  "windows-capture",
 ]
 

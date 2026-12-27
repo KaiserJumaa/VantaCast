@@ -466,6 +466,7 @@ mod tests {
             },
             transform: LayerTransform::fullscreen(),
             visible: true,
+            locked: false,
         };
         let u_solid = LayerUniform::from_layer(&solid, [1920, 1080], false);
         assert_eq!(u_solid.params[0], 0.0);
@@ -477,6 +478,7 @@ mod tests {
             kind: LayerKind::DisplayCapture { monitor_index: 0 },
             transform: LayerTransform::fullscreen(),
             visible: true,
+            locked: false,
         };
         let u_tex = LayerUniform::from_layer(&display, [1920, 1080], true);
         assert_eq!(u_tex.params[0], 1.0);
