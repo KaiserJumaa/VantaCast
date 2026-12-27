@@ -1,10 +1,15 @@
-//! Local MP4 recording and Instant Replay Buffer orchestration for RustCast.
+//! Local MP4 recording, Save Last 30s clips, and multi-stream RTMP/RTMPS fan-out for RustCast.
 
 pub mod recorder;
 pub mod replay;
+pub mod rtmp;
 
 pub use recorder::{RecordingSession, RecordingStats};
 pub use replay::{EncodedReplayRing, ReplayPacket, make_timestamped_mp4_path};
+pub use rtmp::{
+    MultiStreamSession, MultiStreamStats, ParsedRtmpEndpoint, StreamPlatform, StreamTarget,
+    TargetState, TargetTelemetry, parse_rtmp_url,
+};
 
 use thiserror::Error;
 
@@ -15,4 +20,7 @@ pub enum OutputError {
 
     #[error("worker thread error: {0}")]
     Thread(String),
+
+    #[error("RTMP error: {0}")]
+    Rtmp(String),
 }

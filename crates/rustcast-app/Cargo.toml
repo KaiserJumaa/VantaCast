@@ -8,6 +8,7 @@ license.workspace = true
 eframe.workspace = true
 rustcast-audio = { path = "../rustcast-audio" }
 rustcast-capture = { path = "../rustcast-capture" }
+rustcast-chat = { path = "../rustcast-chat" }
 rustcast-compositor = { path = "../rustcast-compositor" }
 rustcast-core = { path = "../rustcast-core" }
 rustcast-encode = { path = "../rustcast-encode" }
