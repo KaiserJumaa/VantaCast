@@ -4,6 +4,7 @@ mod app;
 mod icons;
 mod layout;
 mod theme;
+mod widgets;
 
 use app::RustCastApp;
 use eframe::egui;

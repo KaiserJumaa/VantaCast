@@ -1,0 +1,340 @@
+//! Custom-painted RustCast studio widgets matching the Obsidian Pro hybrid design.
+
+use crate::icons::{self, IconKind};
+use crate::theme;
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Vec2,
+};
+
+/// Tiny clickable vector icon button used in dock headers (+, -, gear).
+pub fn icon_button(ui: &mut egui::Ui, kind: IconKind, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme::HOVER);
+    }
+    let icon_rect = rect.shrink(3.5);
+    let color = if resp.hovered() {
+        theme::INK
+    } else {
+        theme::MUTED
+    };
+    icons::paint(ui.painter(), icon_rect, kind, color);
+    resp.on_hover_text(tooltip)
+}
+
+/// OBS-style scene row with name on left and monospace hotkey (`F1`) on right.
+pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) -> Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+
+    let (fill, stroke, text_col, key_col) = if selected {
+        (
+            theme::ACCENT_SOFT,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 125)),
+            theme::ACCENT,
+            Color32::from_rgba_unmultiplied(34, 211, 238, 185),
+        )
+    } else if resp.hovered() {
+        (theme::HOVER, Stroke::NONE, theme::INK, theme::MUTED)
+    } else {
+        (theme::ELEVATED, Stroke::NONE, theme::INK, theme::MUTED)
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+    }
+
+    p.text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    p.text(
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        hotkey,
+        FontId::monospace(11.0),
+        key_col,
+    );
+    resp
+}
+
+/// OBS-style source card row with left vector icon and right-aligned visibility eye toggle.
+pub fn source_row(ui: &mut egui::Ui, icon: IconKind, name: &str, enabled: &mut bool) -> Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+
+    if resp.clicked() {
+        *enabled = !*enabled;
+    }
+
+    let fill = if resp.hovered() {
+        theme::HOVER
+    } else {
+        theme::ELEVATED
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+
+    let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(13.0));
+    icons::paint(
+        p,
+        icon_rect,
+        icon,
+        if *enabled { theme::MUTED } else { Color32::from_rgb(72, 80, 96) },
+    );
+
+    p.text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(12.5),
+        if *enabled { theme::INK } else { theme::MUTED },
+    );
+
+    // Right-aligned crisp cyan eye/visibility toggle
+    let eye_rect = Rect::from_center_size(Pos2::new(rect.right() - 15.0, rect.center().y), Vec2::splat(14.0));
+    icons::paint(
+        p,
+        eye_rect,
+        if *enabled { IconKind::Eye } else { IconKind::EyeOff },
+        if *enabled { theme::ACCENT } else { Color32::from_rgb(80, 88, 104) },
+    );
+
+    resp
+}
+
+/// Sleek studio audio channel: icon + label + dB readout, segmented VU meter bar, and slim slider.
+pub fn audio_channel(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    volume: &mut f32,
+    meter_level: f32,
+) {
+    let width = ui.available_width();
+
+    // Header row: icon + label on left, dB on right
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    let p = ui.painter();
+    let ic_rect = Rect::from_center_size(Pos2::new(hdr_rect.left() + 7.0, hdr_rect.center().y), Vec2::splat(13.0));
+    icons::paint(p, ic_rect, icon, theme::MUTED);
+    p.text(
+        Pos2::new(hdr_rect.left() + 20.0, hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        theme::INK,
+    );
+
+    let db_text = if *volume <= 0.005 {
+        "-inf dB".to_owned()
+    } else {
+        let db = 20.0 * volume.log10();
+        format!("{:+.1} dB", db)
+    };
+    p.text(
+        Pos2::new(hdr_rect.right(), hdr_rect.center().y),
+        Align2::RIGHT_CENTER,
+        db_text,
+        FontId::monospace(11.5),
+        theme::MUTED,
+    );
+
+    // VU meter bar (sleek 5px pill with emerald -> cyan -> amber zones)
+    let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(meter_rect, CornerRadius::same(3), theme::BG_DEEP);
+
+    let clamped = (meter_level * *volume).clamp(0.0, 1.0);
+    if clamped > 0.01 {
+        let fill_w = meter_rect.width() * clamped;
+        let g_end = (meter_rect.width() * 0.58).min(fill_w);
+        if g_end > 0.0 {
+            let r = Rect::from_min_size(meter_rect.min, Vec2::new(g_end, meter_rect.height()));
+            p.rect_filled(r, CornerRadius::same(3), theme::OK);
+        }
+        if fill_w > meter_rect.width() * 0.55 {
+            let c_start = meter_rect.left() + meter_rect.width() * 0.55;
+            let c_end = (meter_rect.left() + meter_rect.width() * 0.85).min(meter_rect.left() + fill_w);
+            if c_end > c_start {
+                let r = Rect::from_min_max(
+                    Pos2::new(c_start, meter_rect.top()),
+                    Pos2::new(c_end, meter_rect.bottom()),
+                );
+                p.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
+            }
+        }
+        if fill_w > meter_rect.width() * 0.83 {
+            let w_start = meter_rect.left() + meter_rect.width() * 0.83;
+            let w_end = meter_rect.left() + fill_w;
+            let r = Rect::from_min_max(
+                Pos2::new(w_start, meter_rect.top()),
+                Pos2::new(w_end, meter_rect.bottom()),
+            );
+            p.rect_filled(r, CornerRadius::same(2), theme::WARN);
+        }
+    }
+
+    // Custom slim slider (4px track + solid cyan thumb)
+    let (sl_rect, sl_resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+    if (sl_resp.clicked() || sl_resp.dragged())
+        && let Some(pos) = sl_resp.interact_pointer_pos()
+    {
+        let pad = 6.0;
+        let t = ((pos.x - (sl_rect.left() + pad)) / (sl_rect.width() - pad * 2.0)).clamp(0.0, 1.0);
+        *volume = t;
+    }
+
+    let p = ui.painter();
+    let pad = 6.0;
+    let track_y = sl_rect.center().y;
+    let track_left = sl_rect.left() + pad;
+    let track_right = sl_rect.right() - pad;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(track_left, track_y - 2.0),
+        Pos2::new(track_right, track_y + 2.0),
+    );
+    p.rect_filled(track_rect, CornerRadius::same(2), theme::ELEVATED);
+
+    let thumb_x = track_left + (track_right - track_left) * volume.clamp(0.0, 1.0);
+    let active_track = Rect::from_min_max(
+        Pos2::new(track_left, track_y - 2.0),
+        Pos2::new(thumb_x, track_y + 2.0),
+    );
+    p.rect_filled(active_track, CornerRadius::same(2), theme::ACCENT);
+
+    let thumb_r = if sl_resp.hovered() || sl_resp.dragged() {
+        6.5
+    } else {
+        5.5
+    };
+    p.circle_filled(Pos2::new(thumb_x, track_y), thumb_r, theme::ACCENT);
+    p.circle_stroke(
+        Pos2::new(thumb_x, track_y),
+        thumb_r,
+        Stroke::new(1.5, theme::BG_DEEP),
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum StudioButtonStyle {
+    Primary,
+    Danger,
+    Subtle,
+}
+
+/// Compact pill button for the top bar with a leading 1.5px vector icon.
+pub fn top_pill_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    accent_color: Option<Color32>,
+) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(12.0),
+        accent_color.unwrap_or(theme::INK),
+    );
+    let width = 10.0 + 13.0 + 6.0 + galley.size().x + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+
+    let fill = if resp.hovered() {
+        theme::HOVER
+    } else {
+        theme::ELEVATED
+    };
+    let stroke = Stroke::new(1.0, accent_color.unwrap_or(theme::LINE));
+    let fg = accent_color.unwrap_or(theme::INK);
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+
+    let ic_rect = Rect::from_center_size(Pos2::new(rect.left() + 16.5, rect.center().y), Vec2::splat(13.0));
+    icons::paint(p, ic_rect, icon, fg);
+    p.galley(
+        Pos2::new(rect.left() + 29.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp
+}
+
+/// Centered, crisp studio control button with optional leading vector icon.
+pub fn studio_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Option<IconKind>,
+    style: StudioButtonStyle,
+    height: f32,
+) -> Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    let (fill, stroke, fg) = match style {
+        StudioButtonStyle::Primary => (
+            if resp.hovered() {
+                Color32::from_rgb(56, 224, 248)
+            } else {
+                theme::ACCENT
+            },
+            Stroke::NONE,
+            Color32::from_rgb(5, 7, 10),
+        ),
+        StudioButtonStyle::Danger => (
+            if resp.hovered() {
+                Color32::from_rgb(248, 86, 86)
+            } else {
+                theme::LIVE
+            },
+            Stroke::NONE,
+            Color32::WHITE,
+        ),
+        StudioButtonStyle::Subtle => (
+            if resp.hovered() {
+                theme::HOVER
+            } else {
+                theme::ELEVATED
+            },
+            Stroke::new(1.0, theme::LINE),
+            theme::INK,
+        ),
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+    }
+
+    if let Some(ic) = icon {
+        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
+        let total_w = 13.0 + 6.0 + galley.size().x;
+        let start_x = rect.center().x - total_w * 0.5;
+        let ic_rect = Rect::from_center_size(Pos2::new(start_x + 6.5, rect.center().y), Vec2::splat(13.0));
+        icons::paint(p, ic_rect, ic, fg);
+        p.galley(
+            Pos2::new(start_x + 19.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            fg,
+        );
+    }
+
+    resp
+}

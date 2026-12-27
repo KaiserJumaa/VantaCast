@@ -1,7 +1,9 @@
 //! Main RustCast hybrid desktop UI: OBS bottom docks + collapsible Creator/Chat rail
 //! + Gaming Mode (0% UI GPU preview pause) + live Windows Graphics Capture preview.
 
-use crate::{icons, layout, theme};
+use crate::icons::{self, IconKind};
+use crate::widgets::{self, StudioButtonStyle};
+use crate::{layout, theme};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, TextureId};
 use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_capture::{CaptureSession, list_monitors};
@@ -47,11 +49,13 @@ pub struct RustCastApp {
     active_scene: usize,
     source_display_enabled: bool,
     source_cam_enabled: bool,
+    source_border_enabled: bool,
     source_overlay_enabled: bool,
 
     // Audio mixer placeholder state (wired to WASAPI in Phase 3)
     desktop_volume: f32,
     mic_volume: f32,
+    status_toast: Option<(String, Instant)>,
 
     // Creator rail (Activity Feed + Live Chat)
     activities: Vec<ActivityEvent>,
@@ -89,10 +93,12 @@ impl RustCastApp {
             ],
             active_scene: 0,
             source_display_enabled: true,
-            source_cam_enabled: false,
+            source_cam_enabled: true,
+            source_border_enabled: true,
             source_overlay_enabled: true,
-            desktop_volume: 0.85,
+            desktop_volume: 0.82,
             mic_volume: 0.90,
+            status_toast: None,
             activities: vec![
                 ActivityEvent {
                     user: "System".to_owned(),
@@ -287,7 +293,7 @@ impl RustCastApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Brand
-                    icons::bolt(ui, 16.0, theme::ACCENT);
+                    icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
                     ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
                     ui.add_space(6.0);
 
@@ -323,35 +329,36 @@ impl RustCastApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Creator Rail toggle
-                        let rail_label = if self.show_creator_rail {
-                            "Hide Creator Rail"
-                        } else {
-                            "Show Creator Rail"
-                        };
-                        if ui.button(rail_label).clicked() {
+                        // Creator Rail toggle with vector icon
+                        if widgets::top_pill_button(
+                            ui,
+                            IconKind::Sidebar,
+                            "Creator Rail",
+                            self.show_creator_rail.then_some(theme::ACCENT),
+                        )
+                        .clicked()
+                        {
                             self.show_creator_rail = !self.show_creator_rail;
                         }
 
-                        // Gaming Mode toggle (0% UI GPU steal)
-                        let gm_text = if self.gaming_mode {
-                            "Gaming Mode: ON"
+                        // Gaming Mode toggle (0% UI GPU steal) with vector eye icon
+                        let gm_label = if self.gaming_mode {
+                            "Gaming Mode: On"
                         } else {
-                            "Gaming Mode: OFF"
+                            "Gaming Mode: Off"
                         };
-                        let gm_btn = egui::Button::new(
-                            RichText::new(gm_text)
-                                .color(if self.gaming_mode { theme::OK } else { theme::INK })
-                                .strong(),
+                        if widgets::top_pill_button(
+                            ui,
+                            if self.gaming_mode {
+                                IconKind::EyeOff
+                            } else {
+                                IconKind::Eye
+                            },
+                            gm_label,
+                            self.gaming_mode.then_some(theme::OK),
                         )
-                        .stroke(Stroke::new(
-                            1.0,
-                            if self.gaming_mode { theme::OK } else { theme::LINE },
-                        ));
-                        if ui
-                            .add(gm_btn)
-                            .on_hover_text("Pause UI preview rendering for 0% GPU impact while gaming")
-                            .clicked()
+                        .on_hover_text("Pause UI preview rendering for 0% GPU impact while gaming")
+                        .clicked()
                         {
                             self.set_gaming_mode(!self.gaming_mode);
                         }
@@ -589,8 +596,8 @@ impl RustCastApp {
     fn draw_obs_bottom_docks(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("obs_docks")
             .resizable(true)
-            .default_size(205.0)
-            .size_range(165.0..=300.0)
+            .default_size(214.0)
+            .size_range(190.0..=300.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -613,33 +620,51 @@ impl RustCastApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             theme::dock_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2((w_scenes - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
-                                ui.set_max_width((w_scenes - 22.0).max(60.0));
-                                ui.label(
-                                    RichText::new("SCENES")
-                                        .strong()
-                                        .size(11.5)
-                                        .color(theme::MUTED),
-                                );
+                                let inner_w = (w_scenes - 22.0).max(80.0);
+                                let inner_h = (avail_h - 22.0).max(120.0);
+                                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                ui.set_max_width(inner_w);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("SCENES")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if widgets::icon_button(
+                                                ui,
+                                                IconKind::Minus,
+                                                "Remove Scene",
+                                            )
+                                            .clicked()
+                                                && self.scenes.len() > 1
+                                            {
+                                                self.scenes.remove(self.active_scene);
+                                                if self.active_scene >= self.scenes.len() {
+                                                    self.active_scene = self.scenes.len() - 1;
+                                                }
+                                            }
+                                            if widgets::icon_button(ui, IconKind::Plus, "Add Scene")
+                                                .clicked()
+                                            {
+                                                let n = self.scenes.len() + 1;
+                                                self.scenes.push(format!("Scene {}", n));
+                                            }
+                                        },
+                                    );
+                                });
                                 ui.separator();
-                                for (idx, name) in self.scenes.iter().enumerate() {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for idx in 0..self.scenes.len() {
+                                    let hotkey = format!("F{}", idx + 1);
                                     let selected = idx == self.active_scene;
-                                    let btn = egui::Button::new(
-                                        RichText::new(name)
-                                            .size(12.5)
-                                            .color(if selected { theme::ACCENT } else { theme::INK }),
-                                    )
-                                    .fill(if selected {
-                                        theme::ACCENT_SOFT
-                                    } else {
-                                        theme::ELEVATED
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if selected { theme::ACCENT } else { theme::LINE },
-                                    ))
-                                    .min_size(egui::vec2(ui.available_width(), 24.0));
-                                    if ui.add(btn).clicked() {
+                                    if widgets::scene_row(ui, &self.scenes[idx], &hotkey, selected)
+                                        .clicked()
+                                    {
                                         self.active_scene = idx;
                                     }
                                 }
@@ -653,21 +678,76 @@ impl RustCastApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             theme::dock_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2((w_sources - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
-                                ui.set_max_width((w_sources - 22.0).max(60.0));
-                                ui.label(
-                                    RichText::new("SOURCES")
-                                        .strong()
-                                        .size(11.5)
-                                        .color(theme::MUTED),
-                                );
-                                ui.separator();
+                                let inner_w = (w_sources - 22.0).max(80.0);
+                                let inner_h = (avail_h - 22.0).max(120.0);
+                                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                ui.set_max_width(inner_w);
+
                                 ui.horizontal(|ui| {
-                                    icons::monitor(ui, 13.0, theme::ACCENT);
-                                    ui.checkbox(&mut self.source_display_enabled, "Display Capture (WGC)");
+                                    ui.label(
+                                        RichText::new("SOURCES")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if widgets::icon_button(
+                                                ui,
+                                                IconKind::Gear,
+                                                "Source Properties",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.status_toast = Some((
+                                                    "Source compositor properties coming in Phase 2"
+                                                        .to_owned(),
+                                                    Instant::now() + Duration::from_secs(2),
+                                                ));
+                                            }
+                                            if widgets::icon_button(
+                                                ui,
+                                                IconKind::Plus,
+                                                "Add Source",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.status_toast = Some((
+                                                    "Multi-layer sources coming in Phase 2"
+                                                        .to_owned(),
+                                                    Instant::now() + Duration::from_secs(2),
+                                                ));
+                                            }
+                                        },
+                                    );
                                 });
-                                ui.checkbox(&mut self.source_cam_enabled, "Camera (Phase 2)");
-                                ui.checkbox(&mut self.source_overlay_enabled, "Alert Overlay");
+                                ui.separator();
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                widgets::source_row(
+                                    ui,
+                                    IconKind::Monitor,
+                                    "Game / Display",
+                                    &mut self.source_display_enabled,
+                                );
+                                widgets::source_row(
+                                    ui,
+                                    IconKind::Camera,
+                                    "Facecam 1080p",
+                                    &mut self.source_cam_enabled,
+                                );
+                                widgets::source_row(
+                                    ui,
+                                    IconKind::Image,
+                                    "Overlay Border",
+                                    &mut self.source_border_enabled,
+                                );
+                                widgets::source_row(
+                                    ui,
+                                    IconKind::Bolt,
+                                    "Native Alerts",
+                                    &mut self.source_overlay_enabled,
+                                );
                             });
                         },
                     );
@@ -678,59 +758,51 @@ impl RustCastApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             theme::dock_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2((w_audio - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
-                                ui.set_max_width((w_audio - 22.0).max(60.0));
+                                let inner_w = (w_audio - 22.0).max(80.0);
+                                let inner_h = (avail_h - 22.0).max(120.0);
+                                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                ui.set_max_width(inner_w);
+
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("AUDIO MIXER")
                                             .strong()
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(theme::MUTED),
                                     );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new("Phase 3")
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(theme::MUTED),
-                                        );
-                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("WASAPI 48kHz")
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(theme::MUTED),
+                                            );
+                                        },
+                                    );
                                 });
                                 ui.separator();
 
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Desktop Audio").size(12.0));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:3.0}%", self.desktop_volume * 100.0))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(theme::MUTED),
-                                        );
-                                    });
-                                });
-                                ui.style_mut().spacing.slider_width =
-                                    (ui.available_width() - 6.0).max(80.0);
-                                ui.add(
-                                    egui::Slider::new(&mut self.desktop_volume, 0.0..=1.0)
-                                        .show_value(false),
-                                );
+                                // Static idle level preview until Phase 3 live WASAPI meters
+                                let idle_desktop = if self.is_capturing() { 0.62 } else { 0.0 };
+                                let idle_mic = if self.is_capturing() { 0.44 } else { 0.0 };
 
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Microphone").size(12.0));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:3.0}%", self.mic_volume * 100.0))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(theme::MUTED),
-                                        );
-                                    });
-                                });
-                                ui.add(
-                                    egui::Slider::new(&mut self.mic_volume, 0.0..=1.0)
-                                        .show_value(false),
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                widgets::audio_channel(
+                                    ui,
+                                    IconKind::Speaker,
+                                    "Desktop Audio",
+                                    &mut self.desktop_volume,
+                                    idle_desktop,
+                                );
+                                ui.add_space(6.0);
+                                widgets::audio_channel(
+                                    ui,
+                                    IconKind::Mic,
+                                    "Microphone",
+                                    &mut self.mic_volume,
+                                    idle_mic,
                                 );
                             });
                         },
@@ -742,34 +814,38 @@ impl RustCastApp {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             theme::dock_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2((w_controls - 22.0).max(60.0), (avail_h - 22.0).max(80.0)));
-                                ui.set_max_width((w_controls - 22.0).max(60.0));
+                                let inner_w = (w_controls - 22.0).max(80.0);
+                                let inner_h = (avail_h - 22.0).max(120.0);
+                                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                                ui.set_max_width(inner_w);
+
                                 ui.label(
                                     RichText::new("CONTROLS")
                                         .strong()
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(theme::MUTED),
                                 );
                                 ui.separator();
+                                ui.spacing_mut().item_spacing.y = 5.0;
 
                                 let capturing = self.is_capturing();
-                                let cap_btn = egui::Button::new(
-                                    RichText::new(if capturing {
+                                if widgets::studio_button(
+                                    ui,
+                                    if capturing {
                                         "Stop Capture"
                                     } else {
                                         "Start Capture"
-                                    })
-                                    .strong()
-                                    .color(if capturing {
-                                        Color32::WHITE
+                                    },
+                                    None,
+                                    if capturing {
+                                        StudioButtonStyle::Danger
                                     } else {
-                                        Color32::from_rgb(5, 7, 10)
-                                    }),
+                                        StudioButtonStyle::Primary
+                                    },
+                                    28.0,
                                 )
-                                .fill(if capturing { theme::LIVE } else { theme::ACCENT })
-                                .min_size(egui::vec2(ui.available_width(), 28.0));
-
-                                if ui.add(cap_btn).clicked() {
+                                .clicked()
+                                {
                                     if capturing {
                                         self.stop_capture();
                                     } else {
@@ -777,16 +853,52 @@ impl RustCastApp {
                                     }
                                 }
 
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("Record (Phase 4)")
-                                        .min_size(egui::vec2(ui.available_width(), 24.0)),
-                                );
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("Stream RTMP (Phase 5)")
-                                        .min_size(egui::vec2(ui.available_width(), 24.0)),
-                                );
+                                if widgets::studio_button(
+                                    ui,
+                                    "Start Recording",
+                                    None,
+                                    StudioButtonStyle::Subtle,
+                                    26.0,
+                                )
+                                .clicked()
+                                {
+                                    self.status_toast = Some((
+                                        "Hardware NVENC/AMF/QSV recording comes in Phase 4"
+                                            .to_owned(),
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+
+                                if widgets::studio_button(
+                                    ui,
+                                    "Save 30s Replay",
+                                    None,
+                                    StudioButtonStyle::Subtle,
+                                    26.0,
+                                )
+                                .clicked()
+                                {
+                                    self.status_toast = Some((
+                                        "Instant Replay Buffer comes in Phase 4".to_owned(),
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+
+                                if widgets::studio_button(
+                                    ui,
+                                    "Settings",
+                                    Some(IconKind::Gear),
+                                    StudioButtonStyle::Subtle,
+                                    26.0,
+                                )
+                                .clicked()
+                                {
+                                    self.status_toast = Some((
+                                        "Encoder & RTMP settings panel comes in Phase 4-5"
+                                            .to_owned(),
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
                             });
                         },
                     );
@@ -907,6 +1019,37 @@ impl RustCastApp {
                         self.alert_until = None;
                     }
                 }
+
+                // Temporary bottom toast for upcoming-phase buttons
+                if let Some((msg, until)) = &self.status_toast {
+                    if Instant::now() < *until {
+                        let rect = ui.max_rect();
+                        let toast_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.bottom() - 24.0),
+                            egui::vec2(340.0, 28.0),
+                        );
+                        ui.painter().rect_filled(
+                            toast_rect,
+                            5.0,
+                            Color32::from_rgba_unmultiplied(16, 19, 25, 240),
+                        );
+                        ui.painter().rect_stroke(
+                            toast_rect,
+                            5.0,
+                            Stroke::new(1.0, theme::LINE),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            toast_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(12.0),
+                            theme::INK,
+                        );
+                    } else {
+                        self.status_toast = None;
+                    }
+                }
             });
     }
 }
@@ -922,10 +1065,11 @@ impl eframe::App for RustCastApp {
         self.draw_viewport(ui);
 
         // Zero-input-delay rule: only request continuous repaints while actively
-        // previewing a live stream (or showing a temporary alert). Idle & Gaming Mode
+        // previewing a live stream (or showing a temporary alert/toast). Idle & Gaming Mode
         // sleep at 0% GPU/CPU until user interaction.
         if (self.is_capturing() && !self.gaming_mode && self.source_display_enabled)
             || self.alert_until.is_some()
+            || self.status_toast.is_some()
         {
             ui.ctx().request_repaint();
         }
