@@ -1,7 +1,13 @@
 //! Core shared data types, timing primitives, and lock-free frame handoff
-//! for the RustCast low-latency capture and streaming engine.
+//! for the RustCast zero-input-delay capture and streaming engine.
+
+pub mod mailbox;
+pub mod metrics;
 
 use std::time::Instant;
+
+pub use mailbox::{FrameConsumer, FrameProducer, LatestFrameMailbox};
+pub use metrics::PipelineMetrics;
 
 /// Identifier for a capturable video source on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +16,7 @@ pub struct CaptureSource {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub refresh_rate_hz: u32,
 }
 
 /// A single raw RGBA video frame with a monotonic capture timestamp.
@@ -31,7 +38,7 @@ impl VideoFrame {
             .saturating_mul(4)
     }
 
-    /// Returns true if `rgba` matches `width * height * 4`.
+    /// Returns true if `rgba` matches `width * height * 4` and dimensions are non-zero.
     pub fn is_valid(&self) -> bool {
         self.width > 0
             && self.height > 0
@@ -60,5 +67,13 @@ mod tests {
             captured_at: Instant::now(),
         };
         assert!(!invalid.is_valid());
+
+        let zero_dim = VideoFrame {
+            width: 0,
+            height: 10,
+            rgba: vec![],
+            captured_at: Instant::now(),
+        };
+        assert!(!zero_dim.is_valid());
     }
 }
