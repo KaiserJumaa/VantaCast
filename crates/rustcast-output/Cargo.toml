@@ -1,0 +1,11 @@
+[package]
+name = "rustcast-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-core = { path = "../rustcast-core" }
+rustcast-encode = { path = "../rustcast-encode" }
+thiserror.workspace = true
+tracing.workspace = true

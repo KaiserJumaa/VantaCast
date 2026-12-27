@@ -2836,6 +2836,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcast-output"
+version = "0.1.0"
+dependencies = [
+ "rustcast-core",
+ "rustcast-encode",
+ "thiserror 2.0.24",
+ "tracing",
+]
+
+[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
