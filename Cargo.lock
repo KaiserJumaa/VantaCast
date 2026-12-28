@@ -3331,6 +3331,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tungstenite",
+ "windows",
 ]
 
 [[package]]

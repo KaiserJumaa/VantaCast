@@ -1,5 +1,8 @@
 //! Real-time Kick Live Chat connector using Kick's public v2 channel + messages API
 //! (`kick.com/api/v2/channels/{slug}` -> `kick.com/api/v2/channels/{id}/messages`) — zero login needed.
+//!
+//! Uses Windows' native `WinHttp` HTTP/2 + Schannel networking stack for zero-overhead,
+//! clean OS-native HTTPS requests.
 
 use crate::{
     ChatBadge, ChatError, ChatEvent, ChatPlatform, PlatformConnectionState, UnifiedChatMessage,
@@ -7,11 +10,21 @@ use crate::{
 };
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
+};
+use windows::core::{HSTRING, PCWSTR};
 
 const DEFAULT_KICK_RGB: [u8; 3] = [83, 252, 24];
 
@@ -155,6 +168,110 @@ fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+/// Performs an OS-native HTTPS GET via Windows `WinHttp` (HTTP/2 + Schannel) and returns `(status, body)`.
+fn winhttp_get(host: &str, path: &str) -> Result<(u32, String), String> {
+    unsafe {
+        let ua = HSTRING::from(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        );
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_owned());
+        }
+        let _ = WinHttpSetTimeouts(session, 6000, 6000, 6000, 8000);
+        let h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        let _ = WinHttpSetOption(
+            Some(session),
+            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+            Some(std::slice::from_raw_parts(
+                (&h2_flag as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>(),
+            )),
+        );
+
+        let host_w = HSTRING::from(host);
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".to_owned());
+        }
+
+        let verb = HSTRING::from("GET");
+        let path_w = HSTRING::from(path);
+        let req = WinHttpOpenRequest(
+            conn,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".to_owned());
+        }
+
+        let hdrs: Vec<u16> = "Accept: application/json\r\nAccept-Language: en-US,en;q=0.9\r\n"
+            .encode_utf16()
+            .collect();
+        let _ = WinHttpAddRequestHeaders(req, &hdrs, 0x2000_0000);
+
+        let result = (|| -> Result<(u32, String), String> {
+            WinHttpSendRequest(req, None, None, 0, 0, 0)
+                .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+            WinHttpReceiveResponse(req, std::ptr::null_mut())
+                .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
+
+            let mut status_code: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status_code as *mut u32).cast::<c_void>()),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| format!("WinHttpQueryHeaders: {e}"))?;
+
+            let mut body = Vec::new();
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                    break;
+                }
+                let mut chunk = vec![0u8; (avail as usize).min(32_768)];
+                let mut read: u32 = 0;
+                if WinHttpReadData(req, chunk.as_mut_ptr().cast::<c_void>(), chunk.len() as u32, &mut read)
+                    .is_err()
+                    || read == 0
+                {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
+                if body.len() > 262_144 {
+                    break;
+                }
+            }
+
+            Ok((status_code, String::from_utf8_lossy(&body).into_owned()))
+        })();
+
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        result
+    }
+}
+
 pub(crate) fn spawn_kick_worker(
     channel: String,
     event_tx: Sender<ChatEvent>,
@@ -175,159 +292,112 @@ fn run_kick_loop(
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            set_status(
-                &status_slot,
-                &event_tx,
-                ChatPlatform::Kick,
-                PlatformConnectionState::Error(format!("runtime error: {e}")),
-            );
-            return;
-        }
-    };
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
-    rt.block_on(async move {
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
+    while !stop_flag.load(Ordering::Acquire) {
+        set_status(
+            &status_slot,
+            &event_tx,
+            ChatPlatform::Kick,
+            PlatformConnectionState::Connecting,
+        );
+
+        let info_path = format!("/api/v2/channels/{channel}");
+        let channel_id = match winhttp_get("kick.com", &info_path) {
+            Ok((200, body)) => serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("id").and_then(Value::as_u64)),
+            Ok((code, _)) => {
                 set_status(
                     &status_slot,
                     &event_tx,
                     ChatPlatform::Kick,
-                    PlatformConnectionState::Error(e.to_string()),
+                    PlatformConnectionState::Error(format!(
+                        "Kick channel '{channel}' returned HTTP {code}"
+                    )),
                 );
-                return;
+                None
+            }
+            Err(err) => {
+                set_status(
+                    &status_slot,
+                    &event_tx,
+                    ChatPlatform::Kick,
+                    PlatformConnectionState::Error(err),
+                );
+                None
             }
         };
 
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let Some(cid) = channel_id else {
+            sleep_interruptible(Duration::from_secs(6), &stop_flag);
+            continue;
+        };
 
-        while !stop_flag.load(Ordering::Acquire) {
-            set_status(
-                &status_slot,
-                &event_tx,
-                ChatPlatform::Kick,
-                PlatformConnectionState::Connecting,
-            );
+        set_status(
+            &status_slot,
+            &event_tx,
+            ChatPlatform::Kick,
+            PlatformConnectionState::Connected(channel.clone()),
+        );
 
-            let info_url = format!("https://kick.com/api/v2/channels/{channel}");
-            let channel_id = match client
-                .get(&info_url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                    Ok(v) => v.get("id").and_then(Value::as_u64),
-                    Err(_) => None,
-                },
-                Ok(resp) => {
-                    set_status(
-                        &status_slot,
-                        &event_tx,
-                        ChatPlatform::Kick,
-                        PlatformConnectionState::Error(format!(
-                            "Kick channel '{channel}' returned HTTP {}",
-                            resp.status().as_u16()
-                        )),
-                    );
-                    None
-                }
-                Err(err) => {
-                    set_status(
-                        &status_slot,
-                        &event_tx,
-                        ChatPlatform::Kick,
-                        PlatformConnectionState::Error(err.to_string()),
-                    );
-                    None
-                }
-            };
+        let msgs_path = format!("/api/v2/channels/{cid}/messages");
+        let mut first_batch = true;
 
-            let Some(cid) = channel_id else {
-                sleep_async_interruptible(Duration::from_secs(6), &stop_flag).await;
-                continue;
-            };
-
-            set_status(
-                &status_slot,
-                &event_tx,
-                ChatPlatform::Kick,
-                PlatformConnectionState::Connected(channel.clone()),
-            );
-
-            let msgs_url = format!("https://kick.com/api/v2/channels/{cid}/messages");
-            let mut first_batch = true;
-
-            loop {
-                if stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-
-                match client
-                    .get(&msgs_url)
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            let parsed = parse_kick_messages_json(&val);
-                            let total = parsed.len();
-                            let skip = if first_batch && total > 10 {
-                                total - 10
-                            } else {
-                                0
-                            };
-                            first_batch = false;
-
-                            for (idx, (id, msg)) in parsed.into_iter().enumerate() {
-                                if !id.is_empty() && !seen_ids.insert(id) {
-                                    continue;
-                                }
-                                if idx >= skip {
-                                    let _ = event_tx.send(ChatEvent::Message(msg));
-                                }
-                            }
-                            if seen_ids.len() > 800 {
-                                seen_ids.clear();
-                            }
-                        }
-                    }
-                    Ok(resp) => {
-                        tracing::warn!(status = %resp.status(), "Kick messages poll failed");
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "Kick messages network error");
-                        break;
-                    }
-                }
-
-                sleep_async_interruptible(Duration::from_millis(1200), &stop_flag).await;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return;
             }
 
-            sleep_async_interruptible(Duration::from_secs(5), &stop_flag).await;
+            match winhttp_get("kick.com", &msgs_path) {
+                Ok((200, body)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                        let parsed = parse_kick_messages_json(&val);
+                        let total = parsed.len();
+                        let skip = if first_batch && total > 10 {
+                            total - 10
+                        } else {
+                            0
+                        };
+                        first_batch = false;
+
+                        for (idx, (id, msg)) in parsed.into_iter().enumerate() {
+                            if !id.is_empty() && !seen_ids.insert(id) {
+                                continue;
+                            }
+                            if idx >= skip {
+                                let _ = event_tx.send(ChatEvent::Message(msg));
+                            }
+                        }
+                        if seen_ids.len() > 800 {
+                            seen_ids.clear();
+                        }
+                    }
+                }
+                Ok((code, _)) => {
+                    tracing::warn!(code, "Kick messages poll failed");
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Kick messages WinHttp error");
+                    break;
+                }
+            }
+
+            sleep_interruptible(Duration::from_millis(1200), &stop_flag);
         }
-    });
+
+        sleep_interruptible(Duration::from_secs(5), &stop_flag);
+    }
 }
 
-async fn sleep_async_interruptible(dur: Duration, stop_flag: &AtomicBool) {
+fn sleep_interruptible(dur: Duration, stop_flag: &AtomicBool) {
     let steps = (dur.as_millis() / 100).max(1);
     for _ in 0..steps {
         if stop_flag.load(Ordering::Acquire) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -339,7 +409,10 @@ mod tests {
     #[test]
     fn normalizes_kick_channels_and_cleans_emotes() {
         assert_eq!(normalize_kick_channel("https://kick.com/xQc").unwrap(), "xqc");
-        assert_eq!(normalize_kick_channel("@Trainwreckstv").unwrap(), "trainwreckstv");
+        assert_eq!(
+            normalize_kick_channel("@Trainwreckstv").unwrap(),
+            "trainwreckstv"
+        );
         assert!(normalize_kick_channel("   ").is_err());
 
         assert_eq!(
@@ -387,5 +460,19 @@ mod tests {
             parsed[1].1.badges,
             vec![ChatBadge::Moderator, ChatBadge::Subscriber]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_kick_winhttp_returns_200_for_channel_and_messages() {
+        let (code, body) = winhttp_get("kick.com", "/api/v2/channels/greekgodx").unwrap();
+        println!("Kick greekgodx HTTP status = {code}, len = {}", body.len());
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        let cid = val.get("id").and_then(Value::as_u64).expect("channel id");
+        let (mcode, mbody) =
+            winhttp_get("kick.com", &format!("/api/v2/channels/{cid}/messages")).unwrap();
+        println!("Kick messages HTTP status = {mcode}, len = {}", mbody.len());
+        assert_eq!(mcode, 200);
     }
 }
