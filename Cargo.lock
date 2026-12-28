@@ -3426,8 +3426,11 @@ dependencies = [
  "rustcast-encode",
  "rustcast-extensions",
  "rustcast-output",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]
@@ -3477,6 +3480,9 @@ dependencies = [
 [[package]]
 name = "rustcast-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "rustcast-encode"

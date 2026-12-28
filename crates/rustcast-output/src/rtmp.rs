@@ -421,7 +421,7 @@ impl MultiStreamSession {
             audio_sample_rate: Some(config.audio_sample_rate),
             audio_channels: Some(config.audio_channels as u32),
             audio_is_stereo: Some(config.audio_channels >= 2),
-            encoder: Some("RustCast Native Hardware RTMP".to_owned()),
+            encoder: Some("VantaCast Native Hardware RTMP".to_owned()),
         };
 
         for (target, endpoint) in parsed_targets {
