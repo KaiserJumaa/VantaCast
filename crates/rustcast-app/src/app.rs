@@ -5,7 +5,7 @@
 //! - Live Windows WASAPI multi-track audio mixer (multiple outputs + multiple mics)
 //! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
-use crate::config::{SavedAudioTrack, SavedStreamTarget, StudioConfig};
+use crate::config::{BroadcastInfo, SavedAudioTrack, SavedStreamTarget, StudioConfig};
 use crate::connect;
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
 use crate::icons::{self, IconKind};
@@ -254,6 +254,10 @@ pub struct RustCastApp {
     fast_connect_spring: Spring1D,
     fast_connect_tab_spring: Spring1D,
     fast_connect_just_opened: bool,
+    broadcast_info: BroadcastInfo,
+    show_go_live_modal: bool,
+    go_live_spring: Spring1D,
+    go_live_just_opened: bool,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -713,6 +717,13 @@ impl RustCastApp {
             fast_connect_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             fast_connect_tab_spring: Spring1D::new(0.0, SpringConfig::snappy()),
             fast_connect_just_opened: false,
+            broadcast_info: saved_cfg
+                .as_ref()
+                .map(|c| c.broadcast.clone())
+                .unwrap_or_default(),
+            show_go_live_modal: false,
+            go_live_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            go_live_just_opened: false,
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -813,6 +824,7 @@ impl RustCastApp {
             show_creator_rail: self.show_creator_rail,
             hotkeys_enabled: self.hotkeys.is_enabled(),
             stream_bitrate_kbps: self.stream_bitrate_kbps,
+            broadcast: self.broadcast_info.clone(),
             scenes: self.scenes.clone(),
             active_scene: self.active_scene,
             audio_tracks: self
@@ -1084,6 +1096,25 @@ impl RustCastApp {
             || self.is_streaming()
     }
 
+    fn open_go_live_modal(&mut self) {
+        self.show_output_popover = false;
+        self.output_popover_spring.set_target(0.0, self.reduced_motion);
+        self.show_framing_popover = false;
+        self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+        self.close_fast_connect();
+        self.show_settings_modal = false;
+
+        self.show_go_live_modal = true;
+        self.go_live_just_opened = true;
+        self.go_live_spring.set_target(1.0, self.reduced_motion);
+    }
+
+    fn close_go_live_modal(&mut self) {
+        self.show_go_live_modal = false;
+        self.go_live_just_opened = false;
+        self.go_live_spring.set_target(0.0, self.reduced_motion);
+    }
+
     fn start_stream(&mut self) {
         if self.is_streaming() {
             return;
@@ -1102,6 +1133,7 @@ impl RustCastApp {
             return;
         }
 
+        let _ = self.save_studio_config();
         if !self.capturing_enabled {
             self.start_capture();
         }
@@ -1193,7 +1225,9 @@ impl RustCastApp {
                 kind: ActivityKind::System,
                 user: "Stream".to_owned(),
                 action: format!(
-                    "Went live to {} platform{} ({})",
+                    "Live: \"{}\" [{}] · {} platform{} ({})",
+                    self.broadcast_info.title.trim(),
+                    self.broadcast_info.category.trim(),
                     started_platforms,
                     if started_platforms == 1 { "" } else { "s" },
                     mode_note
@@ -1838,6 +1872,7 @@ impl RustCastApp {
             || !self.framing_fit_spring.is_settled()
             || !self.fast_connect_spring.is_settled()
             || !self.fast_connect_tab_spring.is_settled()
+            || !self.go_live_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -3268,7 +3303,7 @@ impl RustCastApp {
                                     if is_streaming {
                                         self.stop_stream();
                                     } else {
-                                        self.start_stream();
+                                        self.open_go_live_modal();
                                     }
                                 }
 
@@ -6283,6 +6318,601 @@ impl RustCastApp {
         }
     }
 
+    /// Pre-Flight Go-Live Broadcast Setup modal: lets the streamer verify/edit Stream Name,
+    /// Game/Genre, Tags, Language, per-platform targets (Twitch / TikTok / YouTube / Kick),
+    /// Canvas routing (16:9 / 9:16), and Mic status right before going live.
+    fn draw_go_live_modal(&mut self, ctx: &egui::Context) {
+        let anim_t = self.go_live_spring.value.clamp(0.0, 1.0);
+        if !self.show_go_live_modal && anim_t <= 0.01 {
+            return;
+        }
+        let interactive = self.show_go_live_modal;
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_go_live_modal();
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let can_dismiss_scrim = interactive && !self.go_live_just_opened;
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("go_live_backdrop_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(vp.min)
+            .interactable(can_dismiss_scrim)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, (165.0 * anim_t) as u8),
+                );
+                if can_dismiss_scrim && resp.clicked() {
+                    dismiss = true;
+                }
+            });
+
+        if dismiss {
+            self.close_go_live_modal();
+            return;
+        }
+
+        let [modal_w, modal_h] = layout::compute_add_source_modal_size([vp.width(), vp.height()]);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * 16.0
+        };
+        let sheet_pos = Pos2::new(
+            (vp.center().x - modal_w * 0.5).max(vp.left() + 12.0),
+            (vp.center().y + slide_y - modal_h * 0.5).max(vp.top() + 12.0),
+        );
+
+        let mut toast_msg: Option<String> = None;
+        let mut do_go_live = false;
+        let mut do_save_close = false;
+        let mut do_cancel = false;
+
+        egui::Area::new(egui::Id::unique("go_live_preflight_sheet"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(sheet_pos)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::ACCENT))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 14],
+                        blur: 32,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (160.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        let inner_w = (modal_w - 28.0).max(280.0);
+                        let inner_h = (modal_h - 28.0).max(300.0);
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+
+                        // Header
+                        ui.horizontal(|ui| {
+                            icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
+                            ui.label(
+                                RichText::new("Go Live — Broadcast Info & Check")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized(
+                                            egui::vec2(64.0, 26.0),
+                                            egui::Button::new("Cancel"),
+                                        )
+                                        .on_hover_text("Cancel (Esc)")
+                                        .clicked()
+                                    {
+                                        do_cancel = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        let footer_h = 42.0;
+                        let scroll_h = (ui.available_height() - footer_h - 8.0).max(160.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("go_live_preflight_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                let content_w = (inner_w - 10.0).max(240.0);
+                                ui.set_max_width(content_w);
+
+                                // 1. Stream Title (Name)
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("STREAM NAME / TITLE")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("Copy Title")
+                                                .on_hover_text(
+                                                    "Copy stream title to clipboard for Twitch/TikTok/YouTube/Kick",
+                                                )
+                                                .clicked()
+                                            {
+                                                match connect::write_clipboard_text(
+                                                    self.broadcast_info.title.trim(),
+                                                ) {
+                                                    Ok(()) => {
+                                                        toast_msg = Some(
+                                                            "Copied stream title to clipboard"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e),
+                                                }
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}/140",
+                                                    self.broadcast_info.title.chars().count()
+                                                ))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(theme::MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+                                let title_edit = ui.add_sized(
+                                    egui::vec2(content_w, 30.0),
+                                    egui::TextEdit::singleline(&mut self.broadcast_info.title)
+                                        .char_limit(140)
+                                        .hint_text("e.g. Ranked Grind — Road to Immortal!"),
+                                );
+                                if self.go_live_just_opened {
+                                    title_edit.request_focus();
+                                    self.go_live_just_opened = false;
+                                }
+
+                                ui.add_space(8.0);
+
+                                // 2. Game / Category / Genre
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("GAME / GENRE / CATEGORY")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Copy Genre").clicked() {
+                                                match connect::write_clipboard_text(
+                                                    self.broadcast_info.category.trim(),
+                                                ) {
+                                                    Ok(()) => {
+                                                        toast_msg = Some(
+                                                            "Copied game/genre to clipboard"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e),
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_sized(
+                                    egui::vec2(content_w, 28.0),
+                                    egui::TextEdit::singleline(&mut self.broadcast_info.category)
+                                        .hint_text("e.g. Valorant, Bloodborne, Just Chatting..."),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                    for &genre in connect::QUICK_GENRES {
+                                        let active = self
+                                            .broadcast_info
+                                            .category
+                                            .eq_ignore_ascii_case(genre);
+                                        if widgets::filter_pill(ui, genre, active, theme::ACCENT)
+                                            .clicked()
+                                        {
+                                            self.broadcast_info.category = genre.to_owned();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+
+                                // 3. Tags, Language & Mature flag
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Tags").size(11.5).color(theme::MUTED),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2((content_w - 235.0).max(120.0), 26.0),
+                                        egui::TextEdit::singleline(&mut self.broadcast_info.tags)
+                                            .hint_text("English, Competitive, Ranked"),
+                                    );
+                                    egui::ComboBox::from_id_salt("go_live_lang_combo")
+                                        .width(90.0)
+                                        .selected_text(&self.broadcast_info.language)
+                                        .show_ui(ui, |ui| {
+                                            for lang in [
+                                                "English",
+                                                "Spanish",
+                                                "French",
+                                                "German",
+                                                "Portuguese",
+                                                "Arabic",
+                                                "Japanese",
+                                                "Other",
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.broadcast_info.language,
+                                                    lang.to_owned(),
+                                                    lang,
+                                                );
+                                            }
+                                        });
+                                    ui.checkbox(&mut self.broadcast_info.mature_content, "18+");
+                                });
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+
+                                // 4. Per-Platform Destinations (Twitch / TikTok / YouTube / Kick)
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("PLATFORMS & SYNC DASHBOARDS")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Edit Info copies your title & opens that platform's live dashboard",
+                                                )
+                                                .size(10.0)
+                                                .color(theme::MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                for target in &mut self.stream_targets {
+                                    let has_key = !target.stream_key.trim().is_empty();
+                                    let plat_col = stream_platform_color(target.platform);
+                                    egui::Frame::new()
+                                        .fill(theme::ELEVATED)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if target.enabled && has_key {
+                                                plat_col
+                                            } else if target.enabled {
+                                                theme::WARN
+                                            } else {
+                                                theme::LINE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::Checkbox::without_text(
+                                                    &mut target.enabled,
+                                                ));
+                                                icons::draw_stream_platform_logo(
+                                                    ui,
+                                                    target.platform,
+                                                    17.0,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&target.name)
+                                                        .strong()
+                                                        .size(12.0)
+                                                        .color(theme::INK),
+                                                );
+
+                                                // Quick 16:9 / 9:16 screen selector right in Go Live
+                                                let canvas_lbl = target.canvas.short_label();
+                                                let canvas_col =
+                                                    if target.canvas == CanvasTarget::Vertical {
+                                                        theme::TIKTOK
+                                                    } else {
+                                                        theme::TWITCH
+                                                    };
+                                                if widgets::filter_pill(
+                                                    ui,
+                                                    canvas_lbl,
+                                                    true,
+                                                    canvas_col,
+                                                )
+                                                .on_hover_text(
+                                                    "Click to toggle between 16:9 Landscape and 9:16 Vertical screen",
+                                                )
+                                                .clicked()
+                                                {
+                                                    target.canvas =
+                                                        if target.canvas == CanvasTarget::Landscape
+                                                        {
+                                                            CanvasTarget::Vertical
+                                                        } else {
+                                                            CanvasTarget::Landscape
+                                                        };
+                                                }
+
+                                                if has_key {
+                                                    ui.label(
+                                                        RichText::new("KEY READY")
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(9.5)
+                                                            .color(theme::OK),
+                                                    );
+                                                } else if target.enabled {
+                                                    ui.label(
+                                                        RichText::new("NEEDS KEY")
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(9.5)
+                                                            .color(theme::WARN),
+                                                    );
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if let Some(mgr_url) =
+                                                            connect::platform_stream_manager_url(
+                                                                target.platform,
+                                                            )
+                                                            && ui
+                                                                .small_button("Edit Info ->")
+                                                                .on_hover_text(format!(
+                                                                    "Copy your Title & open {} dashboard to verify title/genre",
+                                                                    target.name
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            let _ = connect::write_clipboard_text(
+                                                                self.broadcast_info.title.trim(),
+                                                            );
+                                                            match connect::open_url_in_browser(
+                                                                mgr_url,
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    toast_msg = Some(format!(
+                                                                        "Copied title & opened {} dashboard",
+                                                                        target.name
+                                                                    ));
+                                                                }
+                                                                Err(e) => toast_msg = Some(e),
+                                                            }
+                                                        }
+                                                        if !has_key {
+                                                            if ui
+                                                                .small_button("Paste Key")
+                                                                .clicked()
+                                                            {
+                                                                if let Some(k) =
+                                                                    connect::read_clipboard_text()
+                                                                {
+                                                                    target.stream_key = k;
+                                                                    target.enabled = true;
+                                                                    toast_msg = Some(format!(
+                                                                        "Pasted {} stream key",
+                                                                        target.name
+                                                                    ));
+                                                                } else {
+                                                                    toast_msg = Some(
+                                                                        "Clipboard is empty"
+                                                                            .to_owned(),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if let Some(key_url) =
+                                                                connect::platform_stream_key_url(
+                                                                    target.platform,
+                                                                )
+                                                                && ui
+                                                                    .small_button("Get Key ->")
+                                                                    .clicked()
+                                                            {
+                                                                let _ = connect::open_url_in_browser(
+                                                                    key_url,
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+
+                                ui.add_space(6.0);
+
+                                // 5. Pre-Flight Technical & Mic Check Strip
+                                let mut any_mic_muted = false;
+                                for t in &self.audio_tracks {
+                                    if t.kind == AudioDeviceKind::InputMic && t.muted {
+                                        any_mic_muted = true;
+                                    }
+                                }
+                                let enabled_land = self
+                                    .stream_targets
+                                    .iter()
+                                    .any(|t| t.enabled && t.canvas == CanvasTarget::Landscape);
+                                let enabled_vert = self
+                                    .stream_targets
+                                    .iter()
+                                    .any(|t| t.enabled && t.canvas == CanvasTarget::Vertical);
+                                let ldim = self.landscape_res.dimensions();
+                                let vdim = self.vertical_res.dimensions();
+                                let out_summary = match (enabled_land, enabled_vert) {
+                                    (true, true) => format!(
+                                        "Dual Output: 16:9 {}x{} + 9:16 {}x{} @ {}fps · {} kbps",
+                                        ldim[0],
+                                        ldim[1],
+                                        vdim[0],
+                                        vdim[1],
+                                        self.output_fps,
+                                        self.stream_bitrate_kbps
+                                    ),
+                                    (false, true) => format!(
+                                        "Vertical Output: 9:16 {}x{} @ {}fps · {} kbps",
+                                        vdim[0], vdim[1], self.output_fps, self.stream_bitrate_kbps
+                                    ),
+                                    _ => format!(
+                                        "Landscape Output: 16:9 {}x{} @ {}fps · {} kbps",
+                                        ldim[0], ldim[1], self.output_fps, self.stream_bitrate_kbps
+                                    ),
+                                };
+                                egui::Frame::new()
+                                    .fill(theme::BG_DEEP)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if any_mic_muted {
+                                            theme::WARN
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(out_summary)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                        if any_mic_muted {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Warning: Your Microphone is currently MUTED.",
+                                                    )
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(theme::WARN),
+                                                );
+                                                if ui.small_button("Unmute Mic").clicked() {
+                                                    for tr in &mut self.audio_tracks {
+                                                        if tr.kind == AudioDeviceKind::InputMic {
+                                                            tr.muted = false;
+                                                            if let Some(m) = &self.audio_mixer {
+                                                                m.set_track_muted(tr.id, false);
+                                                            }
+                                                        }
+                                                    }
+                                                    toast_msg =
+                                                        Some("Microphone unmuted!".to_owned());
+                                                }
+                                            });
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Footer action bar
+                        let ready_count = self
+                            .stream_targets
+                            .iter()
+                            .filter(|t| t.enabled && !t.stream_key.trim().is_empty())
+                            .count();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized(
+                                    egui::vec2(110.0, 30.0),
+                                    egui::Button::new("Save Info Only"),
+                                )
+                                .clicked()
+                            {
+                                do_save_close = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let go_label = if ready_count > 0 {
+                                        format!(
+                                            "Confirm & Go Live ({} {})",
+                                            ready_count,
+                                            if ready_count == 1 {
+                                                "Platform"
+                                            } else {
+                                                "Platforms"
+                                            }
+                                        )
+                                    } else {
+                                        "Add Stream Key to Go Live".to_owned()
+                                    };
+                                    let btn = ui.add_sized(
+                                        egui::vec2(210.0, 30.0),
+                                        egui::Button::new(
+                                            RichText::new(go_label)
+                                                .strong()
+                                                .color(Color32::from_rgb(5, 7, 10)),
+                                        )
+                                        .fill(if ready_count > 0 {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::WARN
+                                        }),
+                                    );
+                                    if btn.clicked() {
+                                        do_go_live = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+        if do_cancel {
+            self.close_go_live_modal();
+        } else if do_save_close {
+            let _ = self.save_studio_config();
+            self.toast("Saved broadcast title, genre & tags");
+            self.close_go_live_modal();
+        } else if do_go_live {
+            let _ = self.save_studio_config();
+            self.close_go_live_modal();
+            self.start_stream();
+        }
+    }
+
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(
@@ -6718,6 +7348,7 @@ impl eframe::App for RustCastApp {
         self.framing_fit_spring.step(dt_secs, rm);
         self.fast_connect_spring.step(dt_secs, rm);
         self.fast_connect_tab_spring.step(dt_secs, rm);
+        self.go_live_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
@@ -6738,6 +7369,7 @@ impl eframe::App for RustCastApp {
         self.draw_output_popover(ui.ctx());
         self.draw_framing_popover(ui.ctx());
         self.draw_fast_connect_popover(ui.ctx());
+        self.draw_go_live_modal(ui.ctx());
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
         self.draw_tikfinity_confirm_modal(ui.ctx());

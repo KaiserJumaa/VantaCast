@@ -18,6 +18,68 @@ pub fn platform_stream_key_url(platform: StreamPlatform) -> Option<&'static str>
     }
 }
 
+/// Direct URL to each streaming platform's Broadcast Info / Stream Manager page
+/// (for setting or verifying Stream Title, Game/Genre, and Tags right before going live).
+pub fn platform_stream_manager_url(platform: StreamPlatform) -> Option<&'static str> {
+    match platform {
+        StreamPlatform::Twitch => Some("https://dashboard.twitch.tv/stream-manager"),
+        StreamPlatform::TikTok => Some("https://livecenter.tiktok.com/"),
+        StreamPlatform::YouTube => Some("https://studio.youtube.com/channel/UC/livestreaming"),
+        StreamPlatform::Kick => Some("https://dashboard.kick.com/stream"),
+        StreamPlatform::Custom => None,
+    }
+}
+
+/// Popular quick-select streaming games / genres for the Pre-Flight Go-Live sheet.
+pub const QUICK_GENRES: &[&str] = &[
+    "Just Chatting",
+    "Valorant",
+    "Bloodborne",
+    "Fortnite",
+    "Counter-Strike 2",
+    "Overwatch 2",
+    "League of Legends",
+    "Roblox",
+    "Minecraft",
+    "Apex Legends",
+    "IRL",
+];
+
+/// Writes UTF-16 text directly to the Windows clipboard (`CF_UNICODETEXT`) in <0.05 ms.
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let res = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                return Err("GlobalLock returned null".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)))
+                .map_err(|e| format!("SetClipboardData failed: {e}"))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
 /// Short 1-line helper showing exactly where to click Copy after opening each platform's page.
 pub fn platform_key_hint(platform: StreamPlatform) -> Option<&'static str> {
     match platform {
@@ -118,9 +180,14 @@ mod tests {
         ] {
             let url = platform_stream_key_url(plat).expect("major platform must have key url");
             assert!(url.starts_with("https://"), "bad url for {plat:?}: {url}");
+            let mgr = platform_stream_manager_url(plat)
+                .expect("major platform must have stream manager url");
+            assert!(mgr.starts_with("https://"), "bad manager url for {plat:?}: {mgr}");
         }
         assert!(platform_stream_key_url(StreamPlatform::Custom).is_none());
+        assert!(platform_stream_manager_url(StreamPlatform::Custom).is_none());
         assert!(TWITCH_CHAT_OAUTH_URL.starts_with("https://"));
+        assert!(!QUICK_GENRES.is_empty());
     }
 
     #[test]

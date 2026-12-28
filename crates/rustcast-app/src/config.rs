@@ -86,6 +86,37 @@ impl SavedStreamTarget {
     }
 }
 
+fn default_stream_language() -> String {
+    "English".to_owned()
+}
+
+/// Saved pre-flight broadcast metadata (Stream Name, Game/Genre, Tags, Language).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BroadcastInfo {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tags: String,
+    #[serde(default = "default_stream_language")]
+    pub language: String,
+    #[serde(default)]
+    pub mature_content: bool,
+}
+
+impl Default for BroadcastInfo {
+    fn default() -> Self {
+        Self {
+            title: "Live Gaming Stream".to_owned(),
+            category: "Just Chatting".to_owned(),
+            tags: "English, Gaming".to_owned(),
+            language: default_stream_language(),
+            mature_content: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudioConfig {
     pub canvas_preset: CanvasPreset,
@@ -100,6 +131,8 @@ pub struct StudioConfig {
     pub show_creator_rail: bool,
     pub hotkeys_enabled: bool,
     pub stream_bitrate_kbps: u32,
+    #[serde(default)]
+    pub broadcast: BroadcastInfo,
     pub scenes: Vec<Scene>,
     pub active_scene: usize,
     pub audio_tracks: Vec<SavedAudioTrack>,
@@ -154,6 +187,13 @@ mod tests {
             show_creator_rail: true,
             hotkeys_enabled: true,
             stream_bitrate_kbps: 6000,
+            broadcast: BroadcastInfo {
+                title: "Valorant Ranked to Immortal".to_owned(),
+                category: "Valorant".to_owned(),
+                tags: "English, Ranked, FPS".to_owned(),
+                language: "English".to_owned(),
+                mature_content: false,
+            },
             scenes: vec![Scene {
                 id: 1,
                 name: "Main Gameplay".to_owned(),
