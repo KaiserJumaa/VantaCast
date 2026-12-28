@@ -1804,6 +1804,13 @@ impl RustCastApp {
         if let Some(pos) = anchor {
             self.fast_connect_anchor = pos;
         }
+        // Close competing popovers/windows so the scrim & sheet stay cleanly stacked
+        self.show_output_popover = false;
+        self.output_popover_spring.set_target(0.0, self.reduced_motion);
+        self.show_framing_popover = false;
+        self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+        self.show_settings_modal = false;
+
         self.fast_connect_tab = tab;
         self.fast_connect_tab_spring
             .set_target(tab.index() as f32, self.reduced_motion);
@@ -3417,11 +3424,11 @@ impl RustCastApp {
             (1.0 - anim_t) * 18.0
         };
 
-        // 1. Dimmed anchored backdrop scrim: clicking outside dismisses cleanly (separate from activation)
+        // 1. Dimmed anchored backdrop scrim strictly BELOW the Foreground sheet (Order::Middle < Order::Foreground)
         let mut backdrop_dismissed = false;
         let scrim_alpha = (165.0 * anim_t).round() as u8;
         egui::Area::new(egui::Id::unique("add_source_backdrop_scrim"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(vp.min)
             .interactable(interactive)
             .show(ctx, |ui| {
@@ -4864,6 +4871,7 @@ impl RustCastApp {
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
         egui::Window::new("TikTok Live — Performance Notice")
+            .order(egui::Order::Tooltip)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -5164,7 +5172,7 @@ impl RustCastApp {
         let vp = ctx.content_rect();
         let mut dismiss = false;
         egui::Area::new(egui::Id::unique("output_popover_scrim"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(vp.min)
             .interactable(interactive)
             .show(ctx, |ui| {
@@ -5358,7 +5366,7 @@ impl RustCastApp {
         let vp = ctx.content_rect();
         let mut dismiss = false;
         egui::Area::new(egui::Id::unique("framing_popover_scrim"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(vp.min)
             .interactable(interactive)
             .show(ctx, |ui| {
@@ -5639,10 +5647,11 @@ impl RustCastApp {
 
         let vp = ctx.content_rect();
         let mut dismiss = false;
+        let can_dismiss_scrim = interactive && !self.fast_connect_just_opened;
         egui::Area::new(egui::Id::unique("fast_connect_scrim"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(vp.min)
-            .interactable(interactive)
+            .interactable(can_dismiss_scrim)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
                 ui.painter().rect_filled(
@@ -5650,7 +5659,7 @@ impl RustCastApp {
                     0.0,
                     Color32::from_rgba_unmultiplied(4, 6, 10, (110.0 * anim_t) as u8),
                 );
-                if interactive && resp.clicked() {
+                if can_dismiss_scrim && resp.clicked() {
                     dismiss = true;
                 }
             });
