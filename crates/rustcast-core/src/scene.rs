@@ -1,7 +1,9 @@
 //! Scene, layer, and normalized GPU transform models for RustCast.
 
+use serde::{Deserialize, Serialize};
+
 /// Output canvas aspect/resolution preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CanvasPreset {
     Landscape16x9,
     Vertical9x16,
@@ -24,7 +26,7 @@ impl CanvasPreset {
 }
 
 /// Normalized `[0.0..1.0]` rectangle & visual properties on the compositing canvas.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LayerTransform {
     pub x: f32,
     pub y: f32,
@@ -64,7 +66,7 @@ impl LayerTransform {
 }
 
 /// Source kind backing a composited layer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LayerKind {
     DisplayCapture { monitor_index: usize },
     WindowCapture { hwnd: isize, title: String },
@@ -74,7 +76,7 @@ pub enum LayerKind {
 }
 
 /// A single composited visual layer inside a [`Scene`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u64,
     pub name: String,
@@ -85,7 +87,7 @@ pub struct Layer {
 }
 
 /// An ordered stack of layers (index 0 = bottom/back, last index = top/front).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: u64,
     pub name: String,

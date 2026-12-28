@@ -5,6 +5,8 @@
 //! - Live Windows WASAPI multi-track audio mixer (multiple outputs + multiple mics)
 //! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
+use crate::config::{SavedAudioTrack, SavedStreamTarget, StudioConfig};
+use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
 use crate::icons::{self, IconKind};
 use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
@@ -70,6 +72,7 @@ struct AudioTrackUi {
 enum SettingsTab {
     MultiStream,
     LiveChat,
+    HotkeysStorage,
 }
 
 fn stream_platform_color(platform: StreamPlatform) -> Color32 {
@@ -111,9 +114,13 @@ pub struct RustCastApp {
     show_stream_keys: bool,
     next_target_id: u64,
 
-    // Settings Modal
+    // Settings Modal, Persistence, Global In-Game Hotkeys & Live RAM Telemetry
     show_settings_modal: bool,
     settings_tab: SettingsTab,
+    hotkeys: GlobalHotkeyListener,
+    auto_connect_chat: bool,
+    ram_mb: f32,
+    last_ram_tick: Instant,
 
     // Per-layer live WGC capture sessions
     capturing_enabled: bool,
@@ -189,28 +196,50 @@ impl RustCastApp {
         let _ = std::fs::create_dir_all(&recordings_dir);
         let audio_mixer = AudioMixer::start(master_clock).ok();
 
-        let audio_tracks = vec![
-            AudioTrackUi {
-                id: 1,
-                label: "Desktop Audio".to_owned(),
-                kind: AudioDeviceKind::OutputLoopback,
-                selected_device_id: None,
-                volume: 0.85,
-                muted: false,
-                noise_gate: false,
-                smoothed_meter: 0.0,
-            },
-            AudioTrackUi {
-                id: 2,
-                label: "Microphone".to_owned(),
-                kind: AudioDeviceKind::InputMic,
-                selected_device_id: None,
-                volume: 0.90,
-                muted: false,
-                noise_gate: true,
-                smoothed_meter: 0.0,
-            },
-        ];
+        let saved_cfg = StudioConfig::load_from(&StudioConfig::default_path());
+
+        let audio_tracks: Vec<AudioTrackUi> = if let Some(cfg) = &saved_cfg
+            && !cfg.audio_tracks.is_empty()
+        {
+            cfg.audio_tracks
+                .iter()
+                .map(|t| AudioTrackUi {
+                    id: t.id,
+                    label: t.label.clone(),
+                    kind: t.kind(),
+                    selected_device_id: t.selected_device_id.clone(),
+                    volume: t.volume,
+                    muted: t.muted,
+                    noise_gate: t.noise_gate,
+                    smoothed_meter: 0.0,
+                })
+                .collect()
+        } else {
+            vec![
+                AudioTrackUi {
+                    id: 1,
+                    label: "Desktop Audio".to_owned(),
+                    kind: AudioDeviceKind::OutputLoopback,
+                    selected_device_id: None,
+                    volume: 0.85,
+                    muted: false,
+                    noise_gate: false,
+                    smoothed_meter: 0.0,
+                },
+                AudioTrackUi {
+                    id: 2,
+                    label: "Microphone".to_owned(),
+                    kind: AudioDeviceKind::InputMic,
+                    selected_device_id: None,
+                    volume: 0.90,
+                    muted: false,
+                    noise_gate: true,
+                    smoothed_meter: 0.0,
+                },
+            ]
+        };
+
+        let next_track_id = audio_tracks.iter().map(|t| t.id).max().unwrap_or(2) + 1;
 
         if let Some(mixer) = &audio_mixer {
             for t in &audio_tracks {
@@ -221,10 +250,16 @@ impl RustCastApp {
                     t.volume,
                     t.noise_gate,
                 );
+                if t.muted {
+                    mixer.set_track_muted(t.id, true);
+                }
             }
         }
 
-        let canvas_preset = CanvasPreset::Landscape16x9;
+        let canvas_preset = saved_cfg
+            .as_ref()
+            .map(|c| c.canvas_preset)
+            .unwrap_or(CanvasPreset::Landscape16x9);
         let wgpu_state = cc.wgpu_render_state.clone();
         let (compositor, compositor_tex_id, canvas_readback) = if let Some(state) = &wgpu_state {
             let dim = canvas_preset.dimensions();
@@ -240,7 +275,7 @@ impl RustCastApp {
             (None, None, None)
         };
 
-        let scenes = vec![
+        let default_scenes = vec![
             Scene {
                 id: 1,
                 name: "Main Gameplay".to_owned(),
@@ -314,9 +349,101 @@ impl RustCastApp {
             },
         ];
 
+        let scenes = match &saved_cfg {
+            Some(cfg) if !cfg.scenes.is_empty() => cfg.scenes.clone(),
+            _ => default_scenes,
+        };
+        let active_scene = saved_cfg
+            .as_ref()
+            .map(|c| c.active_scene.min(scenes.len().saturating_sub(1)))
+            .unwrap_or(0);
+        let selected_layer_id = scenes
+            .get(active_scene)
+            .and_then(|s| s.layers.last().map(|l| l.id));
+        let next_id = scenes
+            .iter()
+            .flat_map(|s| s.layers.iter().map(|l| l.id).chain(std::iter::once(s.id)))
+            .max()
+            .unwrap_or(100)
+            + 1;
+
+        let default_targets = vec![
+            StreamTarget {
+                id: 1,
+                platform: StreamPlatform::Twitch,
+                name: "Twitch".to_owned(),
+                ingest_url: StreamPlatform::Twitch.default_ingest_url().to_owned(),
+                stream_key: String::new(),
+                enabled: true,
+            },
+            StreamTarget {
+                id: 2,
+                platform: StreamPlatform::TikTok,
+                name: "TikTok Live".to_owned(),
+                ingest_url: StreamPlatform::TikTok.default_ingest_url().to_owned(),
+                stream_key: String::new(),
+                enabled: false,
+            },
+            StreamTarget {
+                id: 3,
+                platform: StreamPlatform::YouTube,
+                name: "YouTube".to_owned(),
+                ingest_url: StreamPlatform::YouTube.default_ingest_url().to_owned(),
+                stream_key: String::new(),
+                enabled: false,
+            },
+            StreamTarget {
+                id: 4,
+                platform: StreamPlatform::Kick,
+                name: "Kick".to_owned(),
+                ingest_url: StreamPlatform::Kick.default_ingest_url().to_owned(),
+                stream_key: String::new(),
+                enabled: false,
+            },
+        ];
+        let stream_targets: Vec<StreamTarget> = match &saved_cfg {
+            Some(cfg) if !cfg.stream_targets.is_empty() => cfg
+                .stream_targets
+                .iter()
+                .cloned()
+                .map(SavedStreamTarget::into_target)
+                .collect(),
+            _ => default_targets,
+        };
+        let next_target_id = stream_targets.iter().map(|t| t.id).max().unwrap_or(9) + 1;
+        let stream_bitrate_kbps = saved_cfg
+            .as_ref()
+            .map(|c| c.stream_bitrate_kbps)
+            .unwrap_or(6000);
+        let show_creator_rail = saved_cfg
+            .as_ref()
+            .map(|c| c.show_creator_rail)
+            .unwrap_or(true);
+        let hotkeys_enabled = saved_cfg.as_ref().map(|c| c.hotkeys_enabled).unwrap_or(true);
+        let auto_connect_chat = saved_cfg
+            .as_ref()
+            .map(|c| c.auto_connect_chat)
+            .unwrap_or(false);
+        let twitch_channel_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.twitch_channel.clone())
+            .unwrap_or_default();
+        let twitch_username_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.twitch_username.clone())
+            .unwrap_or_default();
+        let tiktok_username_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.tiktok_handle.clone())
+            .unwrap_or_default();
+        let tiktok_bridge_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.tiktok_ws_relay.clone())
+            .unwrap_or_default();
+
         let (web_overlay_tx, web_overlay_rx) = mpsc::channel();
 
-        Self {
+        let mut app = Self {
             monitors,
             windows,
             selected_monitor: 0,
@@ -334,58 +461,29 @@ impl RustCastApp {
             replay_session: None,
             replay_audio_sink_id: None,
             replay_temp_path: None,
-            stream_targets: vec![
-                StreamTarget {
-                    id: 1,
-                    platform: StreamPlatform::Twitch,
-                    name: "Twitch".to_owned(),
-                    ingest_url: StreamPlatform::Twitch.default_ingest_url().to_owned(),
-                    stream_key: String::new(),
-                    enabled: true,
-                },
-                StreamTarget {
-                    id: 2,
-                    platform: StreamPlatform::TikTok,
-                    name: "TikTok Live".to_owned(),
-                    ingest_url: StreamPlatform::TikTok.default_ingest_url().to_owned(),
-                    stream_key: String::new(),
-                    enabled: false,
-                },
-                StreamTarget {
-                    id: 3,
-                    platform: StreamPlatform::YouTube,
-                    name: "YouTube".to_owned(),
-                    ingest_url: StreamPlatform::YouTube.default_ingest_url().to_owned(),
-                    stream_key: String::new(),
-                    enabled: false,
-                },
-                StreamTarget {
-                    id: 4,
-                    platform: StreamPlatform::Kick,
-                    name: "Kick".to_owned(),
-                    ingest_url: StreamPlatform::Kick.default_ingest_url().to_owned(),
-                    stream_key: String::new(),
-                    enabled: false,
-                },
-            ],
-            stream_bitrate_kbps: 6000,
+            stream_targets,
+            stream_bitrate_kbps,
             stream_session: None,
             stream_audio_sink_id: None,
             show_stream_keys: false,
-            next_target_id: 10,
+            next_target_id,
             show_settings_modal: false,
             settings_tab: SettingsTab::MultiStream,
+            hotkeys: GlobalHotkeyListener::start(hotkeys_enabled),
+            auto_connect_chat,
+            ram_mb: current_process_ram_mb(),
+            last_ram_tick: Instant::now(),
             capturing_enabled: false,
             active_captures: HashMap::new(),
             metrics: PipelineMetrics::new(60),
             capture_error,
             gaming_mode: false,
-            show_creator_rail: true,
+            show_creator_rail,
             scenes,
-            active_scene: 0,
-            selected_layer_id: Some(10),
+            active_scene,
+            selected_layer_id,
             dragging_layer: false,
-            next_id: 100,
+            next_id,
             show_add_source_modal: false,
             image_path_draft: String::new(),
             ext_name_draft: "Valorant Rank Overlay".to_owned(),
@@ -403,16 +501,16 @@ impl RustCastApp {
             output_devices,
             input_devices,
             audio_tracks,
-            next_track_id: 3,
+            next_track_id,
             last_meter_tick: Instant::now(),
             status_toast: None,
             chat_manager: UnifiedChatManager::new(),
             chat_filter: None,
-            twitch_channel_draft: String::new(),
-            twitch_username_draft: String::new(),
+            twitch_channel_draft,
+            twitch_username_draft,
             twitch_oauth_draft: String::new(),
-            tiktok_username_draft: String::new(),
-            tiktok_bridge_draft: String::new(),
+            tiktok_username_draft,
+            tiktok_bridge_draft,
             activities: vec![
                 UnifiedActivityEvent {
                     platform: ChatPlatform::System,
@@ -438,6 +536,152 @@ impl RustCastApp {
             }],
             chat_draft: String::new(),
             alert_until: None,
+        };
+
+        // Reload saved ImageOverlay textures & start saved WebOverlay workers
+        app.reload_saved_static_layers();
+        app.sync_scene_web_overlays();
+
+        // Auto-connect saved chat channels on startup if enabled
+        if app.auto_connect_chat {
+            if !app.twitch_channel_draft.trim().is_empty() {
+                let _ = app.chat_manager.connect_twitch(
+                    &app.twitch_channel_draft,
+                    Some(&app.twitch_username_draft),
+                    None,
+                );
+            }
+            if !app.tiktok_username_draft.trim().is_empty()
+                || !app.tiktok_bridge_draft.trim().is_empty()
+            {
+                let handle = if app.tiktok_username_draft.trim().is_empty() {
+                    "tiktok"
+                } else {
+                    app.tiktok_username_draft.trim()
+                };
+                let _ = app
+                    .chat_manager
+                    .connect_tiktok(handle, Some(&app.tiktok_bridge_draft));
+            }
+        }
+
+        app
+    }
+
+    fn reload_saved_static_layers(&mut self) {
+        if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
+            for scene in &self.scenes {
+                for layer in &scene.layers {
+                    if let LayerKind::ImageOverlay { path } = &layer.kind {
+                        let _ = comp.load_image_layer(
+                            &state.device,
+                            &state.queue,
+                            layer.id,
+                            Path::new(path),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_studio_config(&self) -> Result<(), String> {
+        let cfg = StudioConfig {
+            canvas_preset: self.canvas_preset,
+            show_creator_rail: self.show_creator_rail,
+            hotkeys_enabled: self.hotkeys.is_enabled(),
+            stream_bitrate_kbps: self.stream_bitrate_kbps,
+            scenes: self.scenes.clone(),
+            active_scene: self.active_scene,
+            audio_tracks: self
+                .audio_tracks
+                .iter()
+                .map(|t| SavedAudioTrack {
+                    id: t.id,
+                    label: t.label.clone(),
+                    is_mic: t.kind == AudioDeviceKind::InputMic,
+                    selected_device_id: t.selected_device_id.clone(),
+                    volume: t.volume,
+                    muted: t.muted,
+                    noise_gate: t.noise_gate,
+                })
+                .collect(),
+            stream_targets: self
+                .stream_targets
+                .iter()
+                .map(SavedStreamTarget::from_target)
+                .collect(),
+            twitch_channel: self.twitch_channel_draft.clone(),
+            twitch_username: self.twitch_username_draft.clone(),
+            tiktok_handle: self.tiktok_username_draft.clone(),
+            tiktok_ws_relay: self.tiktok_bridge_draft.clone(),
+            auto_connect_chat: self.auto_connect_chat,
+        };
+        cfg.save_to(&StudioConfig::default_path())
+    }
+
+    fn process_global_hotkeys(&mut self) {
+        for action in self.hotkeys.drain_actions() {
+            match action {
+                HotkeyAction::SwitchScene(idx) => {
+                    if idx < self.scenes.len() && idx != self.active_scene {
+                        self.active_scene = idx;
+                        self.selected_layer_id = self
+                            .scenes
+                            .get(idx)
+                            .and_then(|s| s.layers.last().map(|l| l.id));
+                        self.sync_scene_captures();
+                        if let Some(s) = self.scenes.get(idx) {
+                            self.toast(format!("Switched Scene: {}", s.name));
+                        }
+                    }
+                }
+                HotkeyAction::ToggleMicMute => {
+                    let mut any_muted = false;
+                    let mut target_mute = true;
+                    if let Some(first_mic) = self
+                        .audio_tracks
+                        .iter()
+                        .find(|t| t.kind == AudioDeviceKind::InputMic)
+                    {
+                        target_mute = !first_mic.muted;
+                    }
+                    for track in &mut self.audio_tracks {
+                        if track.kind == AudioDeviceKind::InputMic {
+                            track.muted = target_mute;
+                            any_muted = true;
+                            if let Some(mixer) = &self.audio_mixer {
+                                mixer.set_track_muted(track.id, target_mute);
+                            }
+                        }
+                    }
+                    if any_muted {
+                        self.toast(if target_mute {
+                            "Microphone Muted (Hotkey)"
+                        } else {
+                            "Microphone Unmuted (Hotkey)"
+                        });
+                    }
+                }
+                HotkeyAction::ToggleRecording => {
+                    if self.recording_session.is_some() {
+                        self.stop_recording();
+                    } else {
+                        self.start_recording();
+                    }
+                }
+                HotkeyAction::SaveLast30sClip => {
+                    self.save_replay_clip();
+                }
+                HotkeyAction::ToggleGamingMode => {
+                    self.set_gaming_mode(!self.gaming_mode);
+                    self.toast(if self.gaming_mode {
+                        "Gaming Mode ON (0% UI GPU)"
+                    } else {
+                        "Gaming Mode OFF"
+                    });
+                }
+            }
         }
     }
 
@@ -1492,7 +1736,8 @@ impl RustCastApp {
                         let dim = self.canvas_preset.dimensions();
                         ui.label(
                             RichText::new(format!(
-                                "Canvas {}x{} ({}) · Native Rust wgpu",
+                                "RAM {:.0} MB · Canvas {}x{} ({}) · Native Rust wgpu",
+                                self.ram_mb,
                                 dim[0],
                                 dim[1],
                                 self.canvas_preset.label()
@@ -2835,6 +3080,16 @@ impl RustCastApp {
                     {
                         self.settings_tab = SettingsTab::LiveChat;
                     }
+                    if widgets::filter_pill(
+                        ui,
+                        "Hotkeys & Storage",
+                        self.settings_tab == SettingsTab::HotkeysStorage,
+                        theme::OK,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::HotkeysStorage;
+                    }
                 });
                 ui.separator();
 
@@ -3114,16 +3369,65 @@ impl RustCastApp {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Optional WS Relay:")
+                                        RichText::new("WS Relay:")
                                             .size(11.0)
                                             .color(theme::MUTED),
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.tiktok_bridge_draft)
-                                            .hint_text("ws://127.0.0.1:21213/ (TikFinity / local bridge)")
-                                            .desired_width(290.0),
+                                            .hint_text("ws://127.0.0.1:21213/")
+                                            .desired_width(210.0),
                                     );
+                                    if ui
+                                        .button("1-Click Link TikFinity")
+                                        .on_hover_text(
+                                            "Auto-fill ws://127.0.0.1:21213/ and connect to running TikFinity",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.tiktok_bridge_draft =
+                                            "ws://127.0.0.1:21213/".to_owned();
+                                        let handle = if self.tiktok_username_draft.trim().is_empty()
+                                        {
+                                            "tiktok"
+                                        } else {
+                                            self.tiktok_username_draft.trim()
+                                        };
+                                        match self.chat_manager.connect_tiktok(
+                                            handle,
+                                            Some(&self.tiktok_bridge_draft),
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some(
+                                                    "Linking to TikFinity on ws://127.0.0.1:21213/..."
+                                                        .to_owned(),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
                                 });
+                                ui.add_space(5.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                                    .stroke(Stroke::new(1.0, theme::WARN))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "PERFORMANCE NOTICE: TikTok blocks direct unauthenticated chat (HTTP 403), so live TikTok chat requires TikFinity running externally (~150-300 MB RAM, ~1% CPU). Keep TikFinity minimized to tray with Hardware Acceleration OFF for ~0 ms in-game input delay.",
+                                                )
+                                                .size(10.5)
+                                                .color(theme::WARN),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!("Status: {:?}", tt_status))
                                         .monospace()
@@ -3131,6 +3435,12 @@ impl RustCastApp {
                                         .color(theme::MUTED),
                                 );
                             });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.auto_connect_chat,
+                            "Auto-connect saved Twitch / TikFinity chat when app launches",
+                        );
 
                         ui.add_space(8.0);
                         if ui
@@ -3168,6 +3478,80 @@ impl RustCastApp {
                             toast_msg =
                                 Some("Added sample Twitch + TikTok chat & events".to_owned());
                         }
+                    }
+                    SettingsTab::HotkeysStorage => {
+                        let mut hk_on = self.hotkeys.is_enabled();
+                        if ui
+                            .checkbox(
+                                &mut hk_on,
+                                "Enable Global In-Game Hotkeys (works even while tabbed into fullscreen games)",
+                            )
+                            .changed()
+                        {
+                            self.hotkeys.set_enabled(hk_on);
+                            toast_msg = Some(if hk_on {
+                                "Global in-game hotkeys enabled".to_owned()
+                            } else {
+                                "Global in-game hotkeys paused".to_owned()
+                            });
+                        }
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                for &(keys, desc) in HOTKEY_BINDINGS {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{keys:<24}"))
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5)
+                                                .color(theme::ACCENT),
+                                        );
+                                        ui.label(RichText::new(desc).size(12.0).color(theme::INK));
+                                    });
+                                }
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("PROFILE & STORAGE (D: DRIVE)")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Config: {}\nRecordings: {}",
+                                StudioConfig::default_path().display(),
+                                self.recordings_dir.display()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save Profile Now").clicked() {
+                                match self.save_studio_config() {
+                                    Ok(()) => {
+                                        toast_msg =
+                                            Some("Saved studio profile to D: drive".to_owned());
+                                    }
+                                    Err(err) => {
+                                        toast_msg = Some(format!("Save error: {err}"));
+                                    }
+                                }
+                            }
+                            if ui.button("Open Recordings Folder").clicked() {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(&self.recordings_dir)
+                                    .spawn();
+                            }
+                        });
                     }
                 }
             });
@@ -3558,10 +3942,15 @@ impl RustCastApp {
 
 impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.process_global_hotkeys();
         self.poll_and_composite();
         self.drain_chat_events();
 
         let now = Instant::now();
+        if now.saturating_duration_since(self.last_ram_tick) >= Duration::from_secs(1) {
+            self.last_ram_tick = now;
+            self.ram_mb = current_process_ram_mb();
+        }
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
         self.last_meter_tick = now;
         if !self.gaming_mode
@@ -3604,6 +3993,7 @@ impl eframe::App for RustCastApp {
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        let _ = self.save_studio_config();
         for (_, w) in self.web_overlay_workers.drain() {
             w.stop();
         }
