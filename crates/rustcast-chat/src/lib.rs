@@ -15,7 +15,10 @@ pub use kick::{clean_kick_emotes, normalize_kick_channel, parse_kick_messages_js
 pub use tiktok::{
     DEFAULT_TIKFINITY_WS_URL, normalize_tiktok_relay_url, parse_tiktok_bridge_json,
 };
-pub use twitch::{TwitchParsedLine, normalize_twitch_channel, parse_twitch_irc_line};
+pub use twitch::{
+    TwitchBroadcastUpdate, TwitchParsedLine, TwitchSyncResult, normalize_twitch_channel,
+    parse_twitch_irc_line, sync_twitch_broadcast_info,
+};
 pub use youtube::{YouTubeTarget, normalize_youtube_target, parse_youtube_chat_response};
 
 #[derive(Debug, Error)]

@@ -437,6 +437,229 @@ fn sleep_interruptible(dur: Duration, stop_flag: &AtomicBool) {
     }
 }
 
+/// Desired Twitch channel metadata to push via Twitch Helix API (`PATCH /helix/channels`).
+#[derive(Debug, Clone)]
+pub struct TwitchBroadcastUpdate {
+    pub title: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub language: String,
+}
+
+/// Successful response from syncing Twitch broadcast title & game category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwitchSyncResult {
+    pub channel_login: String,
+    pub resolved_game: Option<String>,
+}
+
+/// Strips optional `oauth:` or `Bearer ` prefix from a pasted Twitch token.
+pub fn strip_twitch_oauth_prefix(raw: &str) -> String {
+    let t = raw.trim();
+    t.strip_prefix("oauth:")
+        .or_else(|| t.strip_prefix("Bearer "))
+        .or_else(|| t.strip_prefix("OAuth "))
+        .unwrap_or(t)
+        .trim()
+        .to_owned()
+}
+
+/// Maps UI language label to Twitch Helix ISO-639-1 2-letter language code.
+pub fn language_to_iso_code(lang: &str) -> Option<&'static str> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "english" | "en" => Some("en"),
+        "spanish" | "es" => Some("es"),
+        "french" | "fr" => Some("fr"),
+        "german" | "de" => Some("de"),
+        "portuguese" | "pt" => Some("pt"),
+        "arabic" | "ar" => Some("ar"),
+        "japanese" | "ja" => Some("ja"),
+        _ => None,
+    }
+}
+
+/// Sanitizes comma-separated tags for Twitch Helix (max 10 tags, alphanumeric only, <= 25 chars each).
+pub fn sanitize_twitch_tags(raw_tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in raw_tags {
+        let cleaned: String = tag
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(25)
+            .collect();
+        if !cleaned.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            out.push(cleaned);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Pushes Stream Title, Game/Category, Language, and Tags directly to the user's Twitch channel
+/// using Twitch's official Helix API (`/oauth2/validate` -> `/helix/games` -> `PATCH /helix/channels`).
+pub fn sync_twitch_broadcast_info(
+    oauth_token: &str,
+    update: &TwitchBroadcastUpdate,
+) -> Result<TwitchSyncResult, String> {
+    let token = strip_twitch_oauth_prefix(oauth_token);
+    if token.is_empty() {
+        return Err(
+            "Paste a Twitch Auth Token (with channel:manage:broadcast) to auto-update Twitch title & game."
+                .to_owned(),
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("async runtime error: {e}"))?;
+
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
+
+        let val_resp = client
+            .get("https://id.twitch.tv/oauth2/validate")
+            .header("Authorization", format!("OAuth {token}"))
+            .send()
+            .await
+            .map_err(|e| format!("Twitch validate failed: {e}"))?;
+
+        if !val_resp.status().is_success() {
+            return Err(format!(
+                "Twitch auth token invalid or expired (HTTP {}). Click 'Get Twitch Auth ->' to generate a fresh token.",
+                val_resp.status().as_u16()
+            ));
+        }
+
+        let val_json: serde_json::Value = val_resp
+            .json()
+            .await
+            .map_err(|e| format!("parse Twitch validate JSON: {e}"))?;
+
+        let client_id = val_json
+            .get("client_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Twitch validate missing client_id".to_owned())?
+            .to_owned();
+        let user_id = val_json
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Twitch validate missing user_id".to_owned())?
+            .to_owned();
+        let login = val_json
+            .get("login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("your channel")
+            .to_owned();
+
+        let has_scope = val_json
+            .get("scopes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|s| s.as_str() == Some("channel:manage:broadcast"))
+            })
+            .unwrap_or(false);
+        if !has_scope {
+            return Err(
+                "Token needs 'channel:manage:broadcast'. On twitchtokengenerator.com, pick Custom Scope Token -> check 'channel:manage:broadcast' -> Paste Token."
+                    .to_owned(),
+            );
+        }
+
+        let mut game_id: Option<String> = None;
+        let mut resolved_game: Option<String> = None;
+        let cat = update.category.trim();
+        if !cat.is_empty() {
+            if let Ok(resp) = client
+                .get("https://api.twitch.tv/helix/games")
+                .query(&[("name", cat)])
+                .header("Client-Id", &client_id)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                && resp.status().is_success()
+                && let Ok(j) = resp.json::<serde_json::Value>().await
+                && let Some(first) = j.get("data").and_then(|d| d.as_array()).and_then(|a| a.first())
+            {
+                game_id = first.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                resolved_game = first.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+            }
+
+            if game_id.is_none()
+                && let Ok(resp) = client
+                    .get("https://api.twitch.tv/helix/search/categories")
+                    .query(&[("query", cat), ("first", "1")])
+                    .header("Client-Id", &client_id)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .send()
+                    .await
+                && resp.status().is_success()
+                && let Ok(j) = resp.json::<serde_json::Value>().await
+                && let Some(first) = j.get("data").and_then(|d| d.as_array()).and_then(|a| a.first())
+            {
+                game_id = first.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                resolved_game = first.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+            }
+        }
+
+        let mut body = serde_json::Map::new();
+        let title_clean = update.title.trim();
+        if !title_clean.is_empty() {
+            body.insert(
+                "title".to_owned(),
+                serde_json::Value::String(title_clean.chars().take(140).collect()),
+            );
+        }
+        if let Some(gid) = &game_id {
+            body.insert("game_id".to_owned(), serde_json::Value::String(gid.clone()));
+        }
+        if let Some(iso) = language_to_iso_code(&update.language) {
+            body.insert(
+                "broadcaster_language".to_owned(),
+                serde_json::Value::String(iso.to_owned()),
+            );
+        }
+        let tags = sanitize_twitch_tags(&update.tags);
+        if !tags.is_empty() {
+            body.insert(
+                "tags".to_owned(),
+                serde_json::Value::Array(tags.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+
+        let patch_resp = client
+            .patch("https://api.twitch.tv/helix/channels")
+            .query(&[("broadcaster_id", user_id.as_str())])
+            .header("Client-Id", &client_id)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::Value::Object(body))
+            .send()
+            .await
+            .map_err(|e| format!("Twitch channel update failed: {e}"))?;
+
+        if !patch_resp.status().is_success() {
+            let status = patch_resp.status().as_u16();
+            let err_txt = patch_resp.text().await.unwrap_or_default();
+            return Err(format!("Twitch rejected update (HTTP {status}): {err_txt}"));
+        }
+
+        Ok(TwitchSyncResult {
+            channel_login: login,
+            resolved_game,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +710,20 @@ mod tests {
                 age: "now".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn twitch_oauth_strip_language_and_tag_sanitization_work() {
+        assert_eq!(strip_twitch_oauth_prefix("oauth:abc123"), "abc123");
+        assert_eq!(strip_twitch_oauth_prefix("Bearer xyz789"), "xyz789");
+        assert_eq!(language_to_iso_code("English"), Some("en"));
+        assert_eq!(language_to_iso_code("Japanese"), Some("ja"));
+        assert_eq!(language_to_iso_code("Other"), None);
+        let tags = sanitize_twitch_tags(&[
+            "  Ranked FPS! ".to_owned(),
+            "rankedfps".to_owned(),
+            "No-Backseating".to_owned(),
+        ]);
+        assert_eq!(tags, vec!["RankedFPS".to_owned(), "NoBackseating".to_owned()]);
     }
 }

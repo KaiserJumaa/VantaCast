@@ -90,13 +90,117 @@ fn default_stream_language() -> String {
     "English".to_owned()
 }
 
-/// Saved pre-flight broadcast metadata (Stream Name, Game/Genre, Tags, Language).
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_hud_opacity() -> f32 {
+    0.72
+}
+
+fn default_hud_width() -> i32 {
+    350
+}
+
+fn default_hud_height() -> i32 {
+    260
+}
+
+fn default_hud_font() -> i32 {
+    15
+}
+
+/// Which screen corner the 1-monitor transparent in-game Chat HUD anchors to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HudCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudCorner {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopRight => 1,
+            Self::BottomLeft => 2,
+            Self::BottomRight => 3,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::TopLeft,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopRight,
+        }
+    }
+}
+
+/// Settings for the 1-monitor transparent click-through in-game Chat HUD overlay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatHudConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_hud_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub corner: HudCorner,
+    #[serde(default = "default_hud_width")]
+    pub width: i32,
+    #[serde(default = "default_hud_height")]
+    pub height: i32,
+    #[serde(default = "default_hud_font")]
+    pub font_size: i32,
+    #[serde(default = "default_true_flag")]
+    pub hide_from_capture: bool,
+    #[serde(default = "default_true_flag")]
+    pub click_through: bool,
+}
+
+impl Default for ChatHudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opacity: default_hud_opacity(),
+            corner: HudCorner::TopRight,
+            width: default_hud_width(),
+            height: default_hud_height(),
+            font_size: default_hud_font(),
+            hide_from_capture: true,
+            click_through: true,
+        }
+    }
+}
+
+/// Saved pre-flight broadcast metadata (shared OR independent per-platform Title & Game/Genre).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BroadcastInfo {
+    #[serde(default = "default_true_flag")]
+    pub same_for_all: bool,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub category: String,
+    #[serde(default)]
+    pub twitch_title: String,
+    #[serde(default)]
+    pub twitch_category: String,
+    #[serde(default)]
+    pub youtube_title: String,
+    #[serde(default)]
+    pub youtube_category: String,
+    #[serde(default)]
+    pub tiktok_title: String,
+    #[serde(default)]
+    pub tiktok_category: String,
+    #[serde(default)]
+    pub kick_title: String,
+    #[serde(default)]
+    pub kick_category: String,
     #[serde(default)]
     pub tags: String,
     #[serde(default = "default_stream_language")]
@@ -105,11 +209,58 @@ pub struct BroadcastInfo {
     pub mature_content: bool,
 }
 
+impl BroadcastInfo {
+    pub fn title_for(&self, platform: StreamPlatform) -> &str {
+        if self.same_for_all {
+            return self.title.trim();
+        }
+        let custom = match platform {
+            StreamPlatform::Twitch => self.twitch_title.trim(),
+            StreamPlatform::YouTube => self.youtube_title.trim(),
+            StreamPlatform::TikTok => self.tiktok_title.trim(),
+            StreamPlatform::Kick => self.kick_title.trim(),
+            StreamPlatform::Custom => self.title.trim(),
+        };
+        if custom.is_empty() {
+            self.title.trim()
+        } else {
+            custom
+        }
+    }
+
+    pub fn category_for(&self, platform: StreamPlatform) -> &str {
+        if self.same_for_all {
+            return self.category.trim();
+        }
+        let custom = match platform {
+            StreamPlatform::Twitch => self.twitch_category.trim(),
+            StreamPlatform::YouTube => self.youtube_category.trim(),
+            StreamPlatform::TikTok => self.tiktok_category.trim(),
+            StreamPlatform::Kick => self.kick_category.trim(),
+            StreamPlatform::Custom => self.category.trim(),
+        };
+        if custom.is_empty() {
+            self.category.trim()
+        } else {
+            custom
+        }
+    }
+}
+
 impl Default for BroadcastInfo {
     fn default() -> Self {
         Self {
+            same_for_all: true,
             title: "Live Gaming Stream".to_owned(),
             category: "Just Chatting".to_owned(),
+            twitch_title: String::new(),
+            twitch_category: String::new(),
+            youtube_title: String::new(),
+            youtube_category: String::new(),
+            tiktok_title: String::new(),
+            tiktok_category: String::new(),
+            kick_title: String::new(),
+            kick_category: String::new(),
             tags: "English, Gaming".to_owned(),
             language: default_stream_language(),
             mature_content: false,
@@ -140,6 +291,8 @@ pub struct StudioConfig {
     pub twitch_channel: String,
     pub twitch_username: String,
     #[serde(default)]
+    pub twitch_oauth: String,
+    #[serde(default)]
     pub tiktok_ws_relay: String,
     #[serde(default)]
     pub youtube_channel: String,
@@ -148,6 +301,8 @@ pub struct StudioConfig {
     pub auto_connect_chat: bool,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default)]
+    pub chat_hud: ChatHudConfig,
 }
 
 impl StudioConfig {
@@ -188,8 +343,17 @@ mod tests {
             hotkeys_enabled: true,
             stream_bitrate_kbps: 6000,
             broadcast: BroadcastInfo {
+                same_for_all: false,
                 title: "Valorant Ranked to Immortal".to_owned(),
                 category: "Valorant".to_owned(),
+                twitch_title: "Bloodborne First Playthrough! [Twitch]".to_owned(),
+                twitch_category: "Bloodborne".to_owned(),
+                youtube_title: "Bloodborne Live Stream (1080p60)".to_owned(),
+                youtube_category: "Bloodborne".to_owned(),
+                tiktok_title: String::new(),
+                tiktok_category: String::new(),
+                kick_title: String::new(),
+                kick_category: String::new(),
                 tags: "English, Ranked, FPS".to_owned(),
                 language: "English".to_owned(),
                 mature_content: false,
@@ -246,11 +410,13 @@ mod tests {
             }],
             twitch_channel: "shroud".to_owned(),
             twitch_username: String::new(),
+            twitch_oauth: String::new(),
             tiktok_ws_relay: "ws://127.0.0.1:21213/".to_owned(),
             youtube_channel: "@LofiGirl".to_owned(),
             kick_channel: "xqc".to_owned(),
             auto_connect_chat: true,
             reduced_motion: false,
+            chat_hud: ChatHudConfig::default(),
         };
 
         let tmp = std::env::temp_dir().join("rustcast_config_test.json");

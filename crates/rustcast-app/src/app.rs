@@ -5,7 +5,10 @@
 //! - Live Windows WASAPI multi-track audio mixer (multiple outputs + multiple mics)
 //! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
-use crate::config::{BroadcastInfo, SavedAudioTrack, SavedStreamTarget, StudioConfig};
+use crate::chat_overlay::ChatOverlayHud;
+use crate::config::{
+    BroadcastInfo, ChatHudConfig, HudCorner, SavedAudioTrack, SavedStreamTarget, StudioConfig,
+};
 use crate::connect;
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
 use crate::icons::{self, IconKind};
@@ -27,7 +30,8 @@ use rustcast_capture::{
 };
 use rustcast_chat::{
     ActivityKind, ChatBadge, ChatEvent, ChatPlatform, DEFAULT_TIKFINITY_WS_URL,
-    PlatformConnectionState, UnifiedActivityEvent, UnifiedChatManager, UnifiedChatMessage,
+    PlatformConnectionState, TwitchBroadcastUpdate, TwitchSyncResult, UnifiedActivityEvent,
+    UnifiedChatManager, UnifiedChatMessage, sync_twitch_broadcast_info,
 };
 use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
@@ -259,6 +263,15 @@ pub struct RustCastApp {
     show_go_live_modal: bool,
     go_live_spring: Spring1D,
     go_live_just_opened: bool,
+    go_live_mode_spring: Spring1D,
+    twitch_sync_rx: Option<Receiver<Result<TwitchSyncResult, String>>>,
+    twitch_sync_status: Option<String>,
+    chat_hud_cfg: ChatHudConfig,
+    chat_hud: ChatOverlayHud,
+    show_hud_popover: bool,
+    hud_popover_anchor: Pos2,
+    hud_popover_spring: Spring1D,
+    hud_corner_spring: Spring1D,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -590,6 +603,15 @@ impl RustCastApp {
             .as_ref()
             .map(|c| c.twitch_username.clone())
             .unwrap_or_default();
+        let twitch_oauth_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.twitch_oauth.clone())
+            .unwrap_or_default();
+        let chat_hud_cfg = saved_cfg
+            .as_ref()
+            .map(|c| c.chat_hud.clone())
+            .unwrap_or_default();
+        let chat_hud = ChatOverlayHud::start(chat_hud_cfg.clone());
         let tiktok_bridge_draft = saved_cfg
             .as_ref()
             .map(|c| c.tiktok_ws_relay.clone())
@@ -726,6 +748,29 @@ impl RustCastApp {
             show_go_live_modal: false,
             go_live_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             go_live_just_opened: false,
+            go_live_mode_spring: Spring1D::new(
+                if saved_cfg
+                    .as_ref()
+                    .map(|c| c.broadcast.same_for_all)
+                    .unwrap_or(true)
+                {
+                    0.0
+                } else {
+                    1.0
+                },
+                SpringConfig::snappy(),
+            ),
+            twitch_sync_rx: None,
+            twitch_sync_status: None,
+            hud_corner_spring: Spring1D::new(
+                chat_hud_cfg.corner.index() as f32,
+                SpringConfig::snappy(),
+            ),
+            chat_hud_cfg,
+            chat_hud,
+            show_hud_popover: false,
+            hud_popover_anchor: Pos2::new(660.0, 46.0),
+            hud_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -738,7 +783,7 @@ impl RustCastApp {
             chat_filter: None,
             twitch_channel_draft,
             twitch_username_draft,
-            twitch_oauth_draft: String::new(),
+            twitch_oauth_draft,
             tiktok_bridge_draft,
             youtube_channel_draft,
             kick_channel_draft,
@@ -849,11 +894,13 @@ impl RustCastApp {
                 .collect(),
             twitch_channel: self.twitch_channel_draft.clone(),
             twitch_username: self.twitch_username_draft.clone(),
+            twitch_oauth: self.twitch_oauth_draft.clone(),
             tiktok_ws_relay: self.tiktok_bridge_draft.clone(),
             youtube_channel: self.youtube_channel_draft.clone(),
             kick_channel: self.kick_channel_draft.clone(),
             auto_connect_chat: self.auto_connect_chat,
             reduced_motion: self.reduced_motion,
+            chat_hud: self.chat_hud_cfg.clone(),
         };
         cfg.save_to(&StudioConfig::default_path())
     }
@@ -1098,11 +1145,84 @@ impl RustCastApp {
             || self.is_streaming()
     }
 
+    fn trigger_twitch_broadcast_sync(&mut self) {
+        let token = self.twitch_oauth_draft.trim().to_owned();
+        if token.is_empty() {
+            self.twitch_sync_status = Some(
+                "Need Twitch Auth token with 'channel:manage:broadcast' to auto-update Twitch."
+                    .to_owned(),
+            );
+            return;
+        }
+        let tags: Vec<String> = self
+            .broadcast_info
+            .tags
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let update = TwitchBroadcastUpdate {
+            title: self.broadcast_info.title_for(StreamPlatform::Twitch).to_owned(),
+            category: self
+                .broadcast_info
+                .category_for(StreamPlatform::Twitch)
+                .to_owned(),
+            tags,
+            language: self.broadcast_info.language.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.twitch_sync_rx = Some(rx);
+        self.twitch_sync_status = Some("Updating Twitch title & category...".to_owned());
+        thread::Builder::new()
+            .name("vantacast-twitch-sync".to_owned())
+            .spawn(move || {
+                let res = sync_twitch_broadcast_info(&token, &update);
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    fn drain_twitch_sync(&mut self) {
+        let result = if let Some(rx) = &self.twitch_sync_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(res) = result {
+            self.twitch_sync_rx = None;
+            match res {
+                Ok(ok) => {
+                    let game_part = ok
+                        .resolved_game
+                        .as_deref()
+                        .map(|g| format!(" [{g}]"))
+                        .unwrap_or_default();
+                    let msg = format!("Synced Twitch (@{}){game_part}", ok.channel_login);
+                    self.twitch_sync_status = Some(msg.clone());
+                    self.toast(msg.clone());
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: ChatPlatform::Twitch,
+                        kind: ActivityKind::System,
+                        user: "Twitch".to_owned(),
+                        action: msg,
+                        age: "now".to_owned(),
+                    });
+                }
+                Err(err) => {
+                    self.twitch_sync_status = Some(err.clone());
+                    self.toast(err);
+                }
+            }
+        }
+    }
+
     fn open_go_live_modal(&mut self) {
         self.show_output_popover = false;
         self.output_popover_spring.set_target(0.0, self.reduced_motion);
         self.show_framing_popover = false;
         self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+        self.show_hud_popover = false;
+        self.hud_popover_spring.set_target(0.0, self.reduced_motion);
         self.close_fast_connect();
         self.show_settings_modal = false;
 
@@ -1945,6 +2065,9 @@ impl RustCastApp {
             || !self.fast_connect_spring.is_settled()
             || !self.fast_connect_tab_spring.is_settled()
             || !self.go_live_spring.is_settled()
+            || !self.go_live_mode_spring.is_settled()
+            || !self.hud_popover_spring.is_settled()
+            || !self.hud_corner_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -2354,6 +2477,44 @@ impl RustCastApp {
                                 )),
                             );
                         }
+                    }
+
+                    // 1-Monitor Transparent Click-Through In-Game Chat HUD button
+                    ui.add_space(2.0);
+                    let hud_btn = widgets::top_pill_button(
+                        ui,
+                        IconKind::Eye,
+                        if self.chat_hud_cfg.enabled {
+                            "Chat HUD: On"
+                        } else {
+                            "Chat HUD"
+                        },
+                        if self.chat_hud_cfg.enabled {
+                            Some(theme::OK)
+                        } else if self.show_hud_popover {
+                            Some(theme::ACCENT)
+                        } else {
+                            None
+                        },
+                    )
+                    .on_hover_text(
+                        "1-monitor see-through click-through in-game chat overlay (0% game input steal)",
+                    );
+                    if hud_btn.clicked() {
+                        self.hud_popover_anchor =
+                            Pos2::new(hud_btn.rect.left(), hud_btn.rect.bottom() + 6.0);
+                        self.show_hud_popover = !self.show_hud_popover;
+                        if self.show_hud_popover {
+                            self.show_output_popover = false;
+                            self.output_popover_spring.set_target(0.0, self.reduced_motion);
+                            self.show_framing_popover = false;
+                            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+                            self.close_fast_connect();
+                        }
+                        self.hud_popover_spring.set_target(
+                            if self.show_hud_popover { 1.0 } else { 0.0 },
+                            self.reduced_motion,
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6541,108 +6702,288 @@ impl RustCastApp {
                                 let content_w = (inner_w - 10.0).max(240.0);
                                 ui.set_max_width(content_w);
 
-                                // 1. Stream Title (Name)
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("STREAM NAME / TITLE")
-                                            .strong()
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("Copy Title")
-                                                .on_hover_text(
-                                                    "Copy stream title to clipboard for Twitch/TikTok/YouTube/Kick",
-                                                )
-                                                .clicked()
-                                            {
-                                                match connect::write_clipboard_text(
-                                                    self.broadcast_info.title.trim(),
-                                                ) {
-                                                    Ok(()) => {
-                                                        toast_msg = Some(
-                                                            "Copied stream title to clipboard"
-                                                                .to_owned(),
-                                                        );
-                                                    }
-                                                    Err(e) => toast_msg = Some(e),
-                                                }
-                                            }
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}/140",
-                                                    self.broadcast_info.title.chars().count()
-                                                ))
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(theme::MUTED),
-                                            );
-                                        },
-                                    );
-                                });
-                                let title_edit = ui.add_sized(
-                                    egui::vec2(content_w, 30.0),
-                                    egui::TextEdit::singleline(&mut self.broadcast_info.title)
-                                        .char_limit(140)
-                                        .hint_text("e.g. Ranked Grind — Road to Immortal!"),
-                                );
-                                if self.go_live_just_opened {
-                                    title_edit.request_focus();
-                                    self.go_live_just_opened = false;
+                                // 0. Shared vs Separate Per-Platform Title & Genre Mode
+                                if let Some(idx) = widgets::segmented_control(
+                                    ui,
+                                    "go_live_title_mode_seg",
+                                    None,
+                                    &["Same Title for All", "Separate per Platform (TW / YT / TT / KK)"],
+                                    if self.broadcast_info.same_for_all { 0 } else { 1 },
+                                    self.go_live_mode_spring.value,
+                                    28.0,
+                                    (content_w - 10.0) * 0.5,
+                                ) {
+                                    self.broadcast_info.same_for_all = idx == 0;
+                                    self.go_live_mode_spring
+                                        .set_target(idx as f32, self.reduced_motion);
                                 }
-
                                 ui.add_space(8.0);
 
-                                // 2. Game / Category / Genre
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("GAME / GENRE / CATEGORY")
-                                            .strong()
-                                            .size(10.5)
-                                            .color(theme::MUTED),
+                                if self.broadcast_info.same_for_all {
+                                    // 1. Shared Stream Title (Name)
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("STREAM NAME / TITLE (ALL PLATFORMS)")
+                                                .strong()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("Copy Title")
+                                                    .on_hover_text(
+                                                        "Copy stream title to clipboard for Twitch/TikTok/YouTube/Kick",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    match connect::write_clipboard_text(
+                                                        self.broadcast_info.title.trim(),
+                                                    ) {
+                                                        Ok(()) => {
+                                                            toast_msg = Some(
+                                                                "Copied stream title to clipboard"
+                                                                    .to_owned(),
+                                                            );
+                                                        }
+                                                        Err(e) => toast_msg = Some(e),
+                                                    }
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}/140",
+                                                        self.broadcast_info.title.chars().count()
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(theme::MUTED),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let title_edit = ui.add_sized(
+                                        egui::vec2(content_w, 30.0),
+                                        egui::TextEdit::singleline(&mut self.broadcast_info.title)
+                                            .char_limit(140)
+                                            .hint_text("e.g. Ranked Grind — Road to Immortal!"),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("Copy Genre").clicked() {
-                                                match connect::write_clipboard_text(
-                                                    self.broadcast_info.category.trim(),
-                                                ) {
-                                                    Ok(()) => {
+                                    if self.go_live_just_opened {
+                                        title_edit.request_focus();
+                                        self.go_live_just_opened = false;
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    // 2. Shared Game / Category / Genre
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("GAME / GENRE / CATEGORY")
+                                                .strong()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Copy Genre").clicked() {
+                                                    match connect::write_clipboard_text(
+                                                        self.broadcast_info.category.trim(),
+                                                    ) {
+                                                        Ok(()) => {
+                                                            toast_msg = Some(
+                                                                "Copied game/genre to clipboard"
+                                                                    .to_owned(),
+                                                            );
+                                                        }
+                                                        Err(e) => toast_msg = Some(e),
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_sized(
+                                        egui::vec2(content_w, 28.0),
+                                        egui::TextEdit::singleline(&mut self.broadcast_info.category)
+                                            .hint_text("e.g. Valorant, Bloodborne, Just Chatting..."),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                        for &genre in connect::QUICK_GENRES {
+                                            let active = self
+                                                .broadcast_info
+                                                .category
+                                                .eq_ignore_ascii_case(genre);
+                                            if widgets::filter_pill(ui, genre, active, theme::ACCENT)
+                                                .clicked()
+                                            {
+                                                self.broadcast_info.category = genre.to_owned();
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    self.go_live_just_opened = false;
+                                    // Separate per-platform Title & Game/Genre cards for Twitch, YouTube, TikTok & Kick
+                                    for (plat, label, col, title_slot, cat_slot) in [
+                                        (
+                                            ChatPlatform::Twitch,
+                                            "Twitch",
+                                            theme::TWITCH,
+                                            &mut self.broadcast_info.twitch_title,
+                                            &mut self.broadcast_info.twitch_category,
+                                        ),
+                                        (
+                                            ChatPlatform::YouTube,
+                                            "YouTube",
+                                            theme::YOUTUBE,
+                                            &mut self.broadcast_info.youtube_title,
+                                            &mut self.broadcast_info.youtube_category,
+                                        ),
+                                        (
+                                            ChatPlatform::TikTok,
+                                            "TikTok",
+                                            theme::TIKTOK,
+                                            &mut self.broadcast_info.tiktok_title,
+                                            &mut self.broadcast_info.tiktok_category,
+                                        ),
+                                        (
+                                            ChatPlatform::Kick,
+                                            "Kick",
+                                            theme::KICK,
+                                            &mut self.broadcast_info.kick_title,
+                                            &mut self.broadcast_info.kick_category,
+                                        ),
+                                    ] {
+                                        egui::Frame::new()
+                                            .fill(theme::ELEVATED)
+                                            .stroke(Stroke::new(1.0, col))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    icons::draw_chat_platform_logo(ui, plat, 15.0);
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(theme::INK),
+                                                    );
+                                                    ui.add_sized(
+                                                        egui::vec2(
+                                                            (content_w - 235.0).max(140.0),
+                                                            24.0,
+                                                        ),
+                                                        egui::TextEdit::singleline(title_slot)
+                                                            .char_limit(140)
+                                                            .hint_text(format!(
+                                                                "{label} title (blank = default)"
+                                                            )),
+                                                    );
+                                                    ui.add_sized(
+                                                        egui::vec2(120.0, 24.0),
+                                                        egui::TextEdit::singleline(cat_slot)
+                                                            .hint_text("Game / Genre"),
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+
+                                // Twitch Auto-Sync Bar (uses Twitch Helix PATCH /helix/channels!)
+                                ui.add_space(6.0);
+                                let has_tw_auth = !self.twitch_oauth_draft.trim().is_empty();
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(145, 70, 255, 22))
+                                    .stroke(Stroke::new(1.0, theme::TWITCH))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            icons::draw_chat_platform_logo(
+                                                ui,
+                                                ChatPlatform::Twitch,
+                                                16.0,
+                                            );
+                                            ui.label(
+                                                RichText::new("Twitch Title & Game Auto-Update:")
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(theme::INK),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if has_tw_auth
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Push to Twitch")
+                                                                        .strong()
+                                                                        .size(11.0)
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .fill(theme::TWITCH),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        self.trigger_twitch_broadcast_sync();
+                                                    }
+                                                    if ui
+                                                        .small_button("Paste Token")
+                                                        .on_hover_text(
+                                                            "Paste Twitch token from clipboard & push title/game to Twitch",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(tok) =
+                                                            connect::read_clipboard_text()
+                                                                .and_then(|s| {
+                                                                    connect::normalize_twitch_oauth_token(
+                                                                        &s,
+                                                                    )
+                                                                })
+                                                        {
+                                                            self.twitch_oauth_draft = tok;
+                                                            let _ = self.save_studio_config();
+                                                            self.trigger_twitch_broadcast_sync();
+                                                        } else {
+                                                            toast_msg = Some(
+                                                                "Clipboard empty — click Get Twitch Auth -> first"
+                                                                    .to_owned(),
+                                                            );
+                                                        }
+                                                    }
+                                                    if ui
+                                                        .small_button("Get Twitch Auth ->")
+                                                        .on_hover_text(
+                                                            "On twitchtokengenerator.com, choose Custom Scope Token -> check 'channel:manage:broadcast' (+ chat:read/edit) -> copy Access Token -> Paste Token",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let _ = connect::open_url_in_browser(
+                                                            connect::TWITCH_CHAT_OAUTH_URL,
+                                                        );
                                                         toast_msg = Some(
-                                                            "Copied game/genre to clipboard"
+                                                            "Enable 'channel:manage:broadcast' on twitchtokengenerator.com, copy Access Token & click Paste Token"
                                                                 .to_owned(),
                                                         );
                                                     }
-                                                    Err(e) => toast_msg = Some(e),
-                                                }
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add_sized(
-                                    egui::vec2(content_w, 28.0),
-                                    egui::TextEdit::singleline(&mut self.broadcast_info.category)
-                                        .hint_text("e.g. Valorant, Bloodborne, Just Chatting..."),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                    for &genre in connect::QUICK_GENRES {
-                                        let active = self
-                                            .broadcast_info
-                                            .category
-                                            .eq_ignore_ascii_case(genre);
-                                        if widgets::filter_pill(ui, genre, active, theme::ACCENT)
-                                            .clicked()
-                                        {
-                                            self.broadcast_info.category = genre.to_owned();
+                                                },
+                                            );
+                                        });
+                                        if let Some(st) = &self.twitch_sync_status {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(st)
+                                                        .size(10.5)
+                                                        .color(theme::MUTED),
+                                                )
+                                                .wrap(),
+                                            );
                                         }
-                                    }
-                                });
+                                    });
 
                                 ui.add_space(8.0);
 
@@ -6805,7 +7146,8 @@ impl RustCastApp {
                                                                 .clicked()
                                                         {
                                                             let _ = connect::write_clipboard_text(
-                                                                self.broadcast_info.title.trim(),
+                                                                self.broadcast_info
+                                                                    .title_for(target.platform),
                                                             );
                                                             match connect::open_url_in_browser(
                                                                 mgr_url,
@@ -7014,8 +7356,251 @@ impl RustCastApp {
             self.close_go_live_modal();
         } else if do_go_live {
             let _ = self.save_studio_config();
+            let twitch_enabled = self
+                .stream_targets
+                .iter()
+                .any(|t| t.enabled && t.platform == StreamPlatform::Twitch);
+            if twitch_enabled && !self.twitch_oauth_draft.trim().is_empty() {
+                self.trigger_twitch_broadcast_sync();
+            }
             self.close_go_live_modal();
             self.start_stream();
+        }
+    }
+
+    /// Compact anchored popover for configuring the 1-monitor transparent click-through In-Game Chat HUD.
+    fn draw_hud_popover(&mut self, ctx: &egui::Context) {
+        let anim_t = self.hud_popover_spring.value.clamp(0.0, 1.0);
+        if !self.show_hud_popover && anim_t <= 0.01 {
+            return;
+        }
+        let interactive = self.show_hud_popover;
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_hud_popover = false;
+            self.hud_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("chat_hud_popover_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(vp.min)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, (90.0 * anim_t) as u8),
+                );
+                if interactive && resp.clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            self.show_hud_popover = false;
+            self.hud_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let pop_w = 340.0f32.min(vp.width() - 24.0);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * -10.0
+        };
+        let pos_x = self
+            .hud_popover_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pos_y = (self.hud_popover_anchor.y + slide_y).max(vp.top() + 8.0);
+
+        let mut push_test_msg = false;
+        egui::Area::new(egui::Id::unique("chat_hud_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if self.chat_hud_cfg.enabled {
+                            theme::OK
+                        } else {
+                            theme::ACCENT
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        let inner_w = pop_w - 28.0;
+                        ui.set_width(inner_w);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("1-Monitor Transparent Chat HUD")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Done").clicked() {
+                                        self.show_hud_popover = false;
+                                        self.hud_popover_spring
+                                            .set_target(0.0, self.reduced_motion);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "See-through overlay that floats over borderless games with 0% input steal so you can read Twitch, YT, Kick & TikTok chat on 1 monitor.",
+                                )
+                                .size(11.0)
+                                .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+
+                        if widgets::studio_button(
+                            ui,
+                            if self.chat_hud_cfg.enabled {
+                                "Turn Off Chat HUD"
+                            } else {
+                                "Enable Transparent Chat HUD"
+                            },
+                            Some(IconKind::Eye),
+                            if self.chat_hud_cfg.enabled {
+                                StudioButtonStyle::Danger
+                            } else {
+                                StudioButtonStyle::Primary
+                            },
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            self.chat_hud_cfg.enabled = !self.chat_hud_cfg.enabled;
+                            let _ = self.save_studio_config();
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("SCREEN CORNER")
+                                .strong()
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(idx) = widgets::segmented_control(
+                            ui,
+                            "hud_corner_seg",
+                            None,
+                            &["Top-L", "Top-R", "Bot-L", "Bot-R"],
+                            self.chat_hud_cfg.corner.index(),
+                            self.hud_corner_spring.value,
+                            28.0,
+                            70.0,
+                        ) {
+                            self.chat_hud_cfg.corner = HudCorner::from_index(idx);
+                            self.hud_corner_spring
+                                .set_target(idx as f32, self.reduced_motion);
+                        }
+
+                        ui.add_space(8.0);
+                        let op_txt = format!("{:.0}%", self.chat_hud_cfg.opacity * 100.0);
+                        widgets::ruler_slider(
+                            ui,
+                            "See-Through Opacity",
+                            &mut self.chat_hud_cfg.opacity,
+                            0.25..=0.95,
+                            0.72,
+                            &op_txt,
+                            theme::ACCENT,
+                        );
+                        ui.add_space(4.0);
+
+                        let mut w_f = self.chat_hud_cfg.width as f32;
+                        let w_txt = format!("{} px", self.chat_hud_cfg.width);
+                        if widgets::ruler_slider(
+                            ui,
+                            "HUD Width",
+                            &mut w_f,
+                            240.0..=520.0,
+                            350.0,
+                            &w_txt,
+                            theme::ACCENT,
+                        ) {
+                            self.chat_hud_cfg.width = w_f.round() as i32;
+                        }
+                        ui.add_space(4.0);
+
+                        let mut h_f = self.chat_hud_cfg.height as f32;
+                        let h_txt = format!("{} px", self.chat_hud_cfg.height);
+                        if widgets::ruler_slider(
+                            ui,
+                            "HUD Height",
+                            &mut h_f,
+                            160.0..=480.0,
+                            260.0,
+                            &h_txt,
+                            theme::ACCENT,
+                        ) {
+                            self.chat_hud_cfg.height = h_f.round() as i32;
+                        }
+                        ui.add_space(4.0);
+
+                        let mut f_f = self.chat_hud_cfg.font_size as f32;
+                        let f_txt = format!("{} px", self.chat_hud_cfg.font_size);
+                        if widgets::ruler_slider(
+                            ui,
+                            "Text Size",
+                            &mut f_f,
+                            12.0..=22.0,
+                            15.0,
+                            &f_txt,
+                            theme::ACCENT,
+                        ) {
+                            self.chat_hud_cfg.font_size = f_f.round() as i32;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut self.chat_hud_cfg.click_through,
+                            "Click-Through (uncheck briefly to drag HUD anywhere)",
+                        );
+                        ui.checkbox(
+                            &mut self.chat_hud_cfg.hide_from_capture,
+                            "Hide HUD from Stream Capture (only visible to you)",
+                        );
+                        ui.add_space(6.0);
+                        if ui.button("Send Test Message to HUD").clicked() {
+                            push_test_msg = true;
+                        }
+                    });
+            });
+
+        if push_test_msg {
+            self.chat_hud_cfg.enabled = true;
+            self.push_chat_message(UnifiedChatMessage {
+                platform: ChatPlatform::Twitch,
+                author: "ViewerGG".to_owned(),
+                author_rgb: [169, 112, 255],
+                badges: vec![ChatBadge::Subscriber],
+                body: "Testing the transparent 1-monitor chat HUD — zero lag!".to_owned(),
+            });
         }
     }
 
@@ -7433,7 +8018,9 @@ impl eframe::App for RustCastApp {
         self.process_global_hotkeys();
         self.poll_and_composite();
         self.monitor_stream_health();
+        self.drain_twitch_sync();
         self.drain_chat_events();
+        self.chat_hud.sync(&self.chat_hud_cfg, &self.chat_messages);
 
         let now = Instant::now();
         if now.saturating_duration_since(self.last_ram_tick) >= Duration::from_secs(1) {
@@ -7456,6 +8043,9 @@ impl eframe::App for RustCastApp {
         self.fast_connect_spring.step(dt_secs, rm);
         self.fast_connect_tab_spring.step(dt_secs, rm);
         self.go_live_spring.step(dt_secs, rm);
+        self.go_live_mode_spring.step(dt_secs, rm);
+        self.hud_popover_spring.step(dt_secs, rm);
+        self.hud_corner_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
@@ -7476,6 +8066,7 @@ impl eframe::App for RustCastApp {
         self.draw_output_popover(ui.ctx());
         self.draw_framing_popover(ui.ctx());
         self.draw_fast_connect_popover(ui.ctx());
+        self.draw_hud_popover(ui.ctx());
         self.draw_go_live_modal(ui.ctx());
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
