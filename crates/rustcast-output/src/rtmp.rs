@@ -323,6 +323,7 @@ enum FanoutPacket {
     Video {
         timestamp_ms: u32,
         is_keyframe: bool,
+        seq_header: Option<Bytes>,
         flv_data: Bytes,
     },
     Audio {
@@ -507,7 +508,7 @@ impl MultiStreamSession {
                 let mut nv12_buf = Vec::new();
                 let mut pcm_buf = Vec::new();
                 let mut base_pts_us: Option<u64> = None;
-                let mut sent_avc_seq = false;
+                let mut last_avc_seq: Option<Bytes> = None;
 
                 loop {
                     if let Some(rx) = &audio_rx {
@@ -555,16 +556,16 @@ impl MultiStreamSession {
                                 h264.encode_nv12(&nv12_buf, job.pts_us, frame_dur_us)
                             {
                                 for epkt in encoded_pkts {
-                                    if (!sent_avc_seq || epkt.is_keyframe)
+                                    if (last_avc_seq.is_none() || epkt.is_keyframe)
                                         && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
                                     {
                                         let cfg = build_avc_decoder_config(&sps, &pps);
                                         let seq = build_flv_video_seq_header(&cfg);
+                                        last_avc_seq = Some(seq.clone());
                                         broadcast_packet(
                                             &target_senders,
                                             FanoutPacket::VideoSeqHeader(seq),
                                         );
-                                        sent_avc_seq = true;
                                     }
 
                                     let avcc = annex_b_to_avcc(&epkt.annex_b);
@@ -578,6 +579,11 @@ impl MultiStreamSession {
                                         FanoutPacket::Video {
                                             timestamp_ms: ts_ms,
                                             is_keyframe: epkt.is_keyframe,
+                                            seq_header: if epkt.is_keyframe {
+                                                last_avc_seq.clone()
+                                            } else {
+                                                None
+                                            },
                                             flv_data: flv,
                                         },
                                     );
@@ -987,8 +993,12 @@ fn run_single_rtmp_connection(
                 FanoutPacket::Video {
                     timestamp_ms,
                     is_keyframe,
+                    seq_header,
                     flv_data,
                 } => {
+                    if let Some(seq) = seq_header {
+                        *cached_video_seq = Some(seq);
+                    }
                     if waiting_for_keyframe {
                         if !is_keyframe {
                             continue;

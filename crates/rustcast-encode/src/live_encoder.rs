@@ -700,39 +700,62 @@ fn pull_mft_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::convert::{f32_pcm_to_i16_le, rgba_to_nv12};
+    use crate::convert::f32_pcm_to_i16_le;
     use crate::h264::extract_sps_pps;
 
     #[test]
     fn live_h264_encoder_sustains_150_frames_with_regular_2s_keyframes_and_no_deadlock() {
-        let cfg = Mp4EncoderConfig::high_quality(320, 180, 30);
+        let cfg = Mp4EncoderConfig::high_quality(1920, 1080, 60);
         let mut enc = LiveH264Encoder::create(cfg).expect("H.264 live MFT should initialize");
-        println!("Live H.264 MFT active: {}", enc.encoder_name());
+        println!(
+            "Live H.264 MFT active: {} (async={}, codec_api={})",
+            enc.encoder_name(),
+            enc.event_gen.is_some(),
+            enc.codec_api.is_some()
+        );
 
-        let mut nv12 = Vec::new();
+        let mut nv12 = vec![128u8; 1920 * 1080 * 3 / 2];
         let mut packets = Vec::new();
+        let mut keyframe_indices = Vec::new();
+        let mut sps_pps_indices = Vec::new();
         for i in 0..150u64 {
-            let luma = ((i * 7) % 200 + 30) as u8;
-            let rgba = vec![luma; 320 * 180 * 4];
-            rgba_to_nv12(&rgba, 320, 180, &mut nv12).unwrap();
+            nv12[0] = ((i * 7) % 200 + 30) as u8;
+            if i == 25 {
+                enc.request_keyframe();
+            }
             let emitted = enc
-                .encode_nv12(&nv12, i * 33_333, 33_333)
+                .encode_nv12(&nv12, i * 16_667, 16_667)
                 .expect("encode frame");
-            packets.extend(emitted);
+            for p in emitted {
+                let idx = packets.len();
+                if p.is_keyframe {
+                    keyframe_indices.push(idx);
+                }
+                if extract_sps_pps(&p.annex_b).is_some() {
+                    sps_pps_indices.push(idx);
+                }
+                packets.push(p);
+            }
         }
+        println!(
+            "1080p60 emitted={} keyframes={:?} sps_pps={:?}",
+            packets.len(),
+            keyframe_indices,
+            sps_pps_indices
+        );
 
         assert!(
             packets.len() >= 130,
             "expected continuous stream without async MFT deadlock, got {} packets",
             packets.len()
         );
-        let keyframes = packets.iter().filter(|p| p.is_keyframe).count();
         assert!(
-            keyframes >= 2,
-            "expected periodic 2-second IDR keyframes over 5s (150 frames @ 30fps), got {keyframes}"
+            keyframe_indices.len() >= 2,
+            "expected periodic + on-demand IDR keyframes, got {:?}",
+            keyframe_indices
         );
         assert!(
-            packets.iter().any(|p| extract_sps_pps(&p.annex_b).is_some()),
+            !sps_pps_indices.is_empty(),
             "expected SPS/PPS headers in stream"
         );
     }

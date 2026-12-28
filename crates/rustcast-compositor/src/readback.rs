@@ -60,7 +60,6 @@ pub struct CanvasReadback {
     size: [u32; 2],
     padded_bytes_per_row: u32,
     slots: [ReadbackSlot; 2],
-    write_idx: usize,
 }
 
 impl CanvasReadback {
@@ -89,7 +88,6 @@ impl CanvasReadback {
             size,
             padded_bytes_per_row: padded,
             slots: [make_slot(0), make_slot(1)],
-            write_idx: 0,
         }
     }
 
@@ -97,9 +95,9 @@ impl CanvasReadback {
         self.size
     }
 
-    /// Submits an async DMA copy of `output_texture` into the next free staging slot,
-    /// and returns the previously completed slot's tightly packed RGBA bytes + `pts_us` if ready.
-    /// Never blocks the GPU queue.
+    /// Submits an async DMA copy of `output_texture` into any free staging slot,
+    /// and harvests the oldest completed mapped slot without ever blocking or deadlocking
+    /// when GPU frames complete out-of-phase under heavy game load.
     pub fn step(
         &mut self,
         device: &wgpu::Device,
@@ -111,11 +109,18 @@ impl CanvasReadback {
         // Non-blocking poll so completed map callbacks fire without stalling.
         let _ = device.poll(wgpu::PollType::Poll);
 
-        // 1. Harvest the oldest ready slot first
-        let read_idx = 1 - self.write_idx;
+        // 1. Harvest the oldest ready slot across ALL slots (never deadlocks if a GPU frame takes >16ms!)
+        let ready_idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.in_flight && s.mapped.load(Ordering::Acquire))
+            .min_by_key(|(_, s)| s.pts_us)
+            .map(|(i, _)| i);
+
         let mut harvested = None;
-        if self.slots[read_idx].in_flight && self.slots[read_idx].mapped.load(Ordering::Acquire) {
-            let slot = &mut self.slots[read_idx];
+        if let Some(idx) = ready_idx {
+            let slot = &mut self.slots[idx];
             if let Ok(view) = slot.buffer.slice(..).get_mapped_range()
                 && strip_row_padding(
                     &view,
@@ -132,9 +137,8 @@ impl CanvasReadback {
             slot.in_flight = false;
         }
 
-        // 2. Enqueue a fresh async GPU->staging copy if the write slot is free
-        let slot = &mut self.slots[self.write_idx];
-        if !slot.in_flight {
+        // 2. Enqueue a fresh async GPU->staging copy into ANY free slot
+        if let Some(slot) = self.slots.iter_mut().find(|s| !s.in_flight) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rustcast_readback_copy"),
             });
@@ -172,8 +176,6 @@ impl CanvasReadback {
                         mapped_flag.store(true, Ordering::Release);
                     }
                 });
-
-            self.write_idx = 1 - self.write_idx;
         }
 
         harvested
