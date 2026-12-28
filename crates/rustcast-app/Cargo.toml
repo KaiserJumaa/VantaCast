@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "VantaCast"
+path = "src/main.rs"
+
 [dependencies]
 eframe.workspace = true
 rustcast-audio = { path = "../rustcast-audio" }

@@ -16,14 +16,14 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RustCast")
+            .with_title("VantaCast")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "RustCast",
+        "VantaCast",
         options,
         Box::new(|cc| Ok(Box::new(RustCastApp::new(cc)))),
     )

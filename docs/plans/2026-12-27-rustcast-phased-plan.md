@@ -194,8 +194,8 @@ D:\Projects\rustcast\
 
 **Goal:** Make it a daily-driver streaming studio without Electron bloat.
 
-- [ ] **Step 6.1:** Global hotkeys (switch scenes, mute mic, toggle stream/record, save replay clip).
-- [ ] **Step 6.2:** Lightweight native alert/overlay engine (WebSocket listener for Twitch EventSub / StreamElements alerts rendered directly by `wgpu`—no Chromium process).
-- [ ] **Step 6.3:** Profiles, settings persistence, and one-click export/backup of scenes.
-- [ ] **Step 6.4:** Original branding & naming pass — brainstorm unique, unused app names (verified via web/GitHub/crate search), let user pick the final name, and rebrand binary/UI/metadata.
-- [ ] **Step 6.5:** Release packaging (`cargo build --release` with LTO) and performance benchmark vs OBS Studio (RAM, CPU %, GPU %, in-game 1% low FPS, and input delay).
+- [x] **Step 6.1:** Global hotkeys (switch scenes `Ctrl+Shift+F1..F4`, mute mic `Ctrl+Shift+M`, toggle recording `Ctrl+Shift+R`, save last 30s clip `Ctrl+Shift+S`, Gaming Mode `Ctrl+Shift+G`).
+- [x] **Step 6.2:** External extension / OBS Browser Source URL importer (`rustcast-extensions` using Windows' built-in Edge headless transparent renderer + 60 FPS Live Window mode, zero bundled Chromium bloat) and authentic Twitch/TikTok platform logos & role/event badges.
+- [x] **Step 6.3:** Automatic JSON profile & settings persistence (`D:\Projects\rustcast\config\studio.json`) + 1-click TikFinity auto-connect with explicit performance notice.
+- [x] **Step 6.4:** Original branding & naming pass — verified unused streaming names and rebranded binary, window title, UI, and recordings to **VantaCast** (`VantaCast.exe`).
+- [x] **Step 6.5:** Release packaging (`cargo build --release --bin VantaCast` with thin LTO) and live RAM/CPU/binary benchmark vs OBS Studio.

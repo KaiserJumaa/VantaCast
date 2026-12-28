@@ -529,7 +529,7 @@ impl RustCastApp {
             ],
             chat_messages: vec![UnifiedChatMessage {
                 platform: ChatPlatform::System,
-                author: "RustCast".to_owned(),
+                author: "VantaCast".to_owned(),
                 author_rgb: [34, 211, 238],
                 badges: Vec::new(),
                 body: "Unified Twitch + TikTok live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
@@ -895,7 +895,7 @@ impl RustCastApp {
         }
         let dim = self.canvas_preset.dimensions();
         let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
-        let out_path = make_timestamped_mp4_path(&self.recordings_dir, "rustcast");
+        let out_path = make_timestamped_mp4_path(&self.recordings_dir, "vantacast");
         let (sink_id, audio_rx) = match &self.audio_mixer {
             Some(m) => {
                 let (id, rx) = m.attach_sink();
@@ -1402,7 +1402,7 @@ impl RustCastApp {
                 ui.horizontal(|ui| {
                     // Brand + clear live status pills (STREAM / REC / CAPTURE / CLIP)
                     icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
-                    ui.label(RichText::new("RustCast").strong().size(15.0).color(theme::INK));
+                    ui.label(RichText::new("VantaCast").strong().size(15.0).color(theme::INK));
 
                     if let Some(stream) = &self.stream_session {
                         let st = stream.stats();
@@ -3052,7 +3052,7 @@ impl RustCastApp {
         let mut open = self.show_settings_modal;
         let mut toast_msg: Option<String> = None;
 
-        egui::Window::new("RustCast Studio Settings")
+        egui::Window::new("VantaCast Studio Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
