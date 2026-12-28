@@ -11,10 +11,6 @@ fn default_output_fps() -> u32 {
     60
 }
 
-fn default_true() -> bool {
-    true
-}
-
 pub const DEFAULT_CONFIG_PATH: &str = r"D:\Projects\rustcast\config\studio.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -99,7 +95,7 @@ pub struct StudioConfig {
     pub vertical_res: VerticalResolution,
     #[serde(default = "default_output_fps")]
     pub output_fps: u32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub dual_canvas_view: bool,
     pub show_creator_rail: bool,
     pub hotkeys_enabled: bool,

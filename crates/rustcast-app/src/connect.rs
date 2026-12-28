@@ -4,16 +4,31 @@
 use rustcast_output::StreamPlatform;
 use std::process::Command;
 
-/// Instant Twitch IRC OAuth token generator page (opens directly so users never hunt for an auth code).
-pub const TWITCH_CHAT_OAUTH_URL: &str = "https://twitchapps.com/tmi/";
+/// Active Twitch chat OAuth token generator (select "Bot Chat Token", then copy Access Token).
+pub const TWITCH_CHAT_OAUTH_URL: &str = "https://twitchtokengenerator.com/";
 
 /// Direct URL to each streaming platform's Stream Key / Broadcast Settings dashboard.
 pub fn platform_stream_key_url(platform: StreamPlatform) -> Option<&'static str> {
     match platform {
         StreamPlatform::Twitch => Some("https://dashboard.twitch.tv/settings/stream"),
-        StreamPlatform::TikTok => Some("https://www.tiktok.com/studio/go-live"),
+        StreamPlatform::TikTok => Some("https://livecenter.tiktok.com/"),
         StreamPlatform::YouTube => Some("https://studio.youtube.com/channel/UC/livestreaming"),
         StreamPlatform::Kick => Some("https://dashboard.kick.com/settings/stream"),
+        StreamPlatform::Custom => None,
+    }
+}
+
+/// Short 1-line helper showing exactly where to click Copy after opening each platform's page.
+pub fn platform_key_hint(platform: StreamPlatform) -> Option<&'static str> {
+    match platform {
+        StreamPlatform::Twitch => Some("Copy Primary Stream Key on Twitch -> click Paste Key."),
+        StreamPlatform::TikTok => Some(
+            "In TikTok LIVE Center, click Go LIVE to reveal Server URL & Stream Key (needs LIVE key access).",
+        ),
+        StreamPlatform::YouTube => Some(
+            "In YouTube Studio, click the Copy icon next to 'Key: ...' at top-right of the preview box -> click Paste Key.",
+        ),
+        StreamPlatform::Kick => Some("Copy Stream Key from Kick Stream Settings -> click Paste Key."),
         StreamPlatform::Custom => None,
     }
 }
@@ -38,6 +53,16 @@ pub fn sanitize_pasted_secret(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_owned())
+    }
+}
+
+/// Normalizes a pasted Twitch Access Token (e.g. from twitchtokengenerator.com) to `oauth:<token>`.
+pub fn normalize_twitch_oauth_token(raw: &str) -> Option<String> {
+    let cleaned = sanitize_pasted_secret(raw)?;
+    if cleaned.starts_with("oauth:") {
+        Some(cleaned)
+    } else {
+        Some(format!("oauth:{cleaned}"))
     }
 }
 
@@ -104,6 +129,14 @@ mod tests {
         assert_eq!(
             sanitize_pasted_secret("  live_12345_abc\r\n"),
             Some("live_12345_abc".to_owned())
+        );
+        assert_eq!(
+            normalize_twitch_oauth_token("abc123token"),
+            Some("oauth:abc123token".to_owned())
+        );
+        assert_eq!(
+            normalize_twitch_oauth_token("oauth:already"),
+            Some("oauth:already".to_owned())
         );
     }
 

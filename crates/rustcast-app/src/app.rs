@@ -133,24 +133,6 @@ enum ViewportMode {
     VerticalOnly,
 }
 
-impl ViewportMode {
-    const fn index(self) -> usize {
-        match self {
-            Self::Dual => 0,
-            Self::LandscapeOnly => 1,
-            Self::VerticalOnly => 2,
-        }
-    }
-
-    const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::LandscapeOnly,
-            2 => Self::VerticalOnly,
-            _ => Self::Dual,
-        }
-    }
-}
-
 fn canvas_preset_aspect(preset: CanvasPreset) -> f32 {
     let dim = preset.dimensions();
     dim[0] as f32 / dim[1] as f32
@@ -393,7 +375,7 @@ impl RustCastApp {
         let dual_canvas_view = saved_cfg
             .as_ref()
             .map(|c| c.dual_canvas_view)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let saved_preset = saved_cfg
             .as_ref()
             .map(|c| c.canvas_preset)
@@ -693,7 +675,11 @@ impl RustCastApp {
                 .map(|c| c.reduced_motion)
                 .unwrap_or_else(os_prefers_reduced_motion),
             viewport_mode_spring: Spring1D::new(
-                viewport_mode.index() as f32,
+                if viewport_mode == ViewportMode::VerticalOnly {
+                    1.0
+                } else {
+                    0.0
+                },
                 SpringConfig::snappy(),
             ),
             canvas_aspect_spring: Spring1D::new(
@@ -969,10 +955,29 @@ impl RustCastApp {
         }
     }
 
+    /// Effective viewport mode: shows Dual (`16:9` + `9:16`) automatically whenever streaming
+    /// live to a vertical TikTok target alongside 16:9, or when the user enables Dual Preview.
+    fn effective_viewport_mode(&self) -> ViewportMode {
+        if self.viewport_mode == ViewportMode::Dual
+            || (self.stream_session_landscape.is_some() && self.stream_session_vertical.is_some())
+        {
+            ViewportMode::Dual
+        } else if self.stream_session_vertical.is_some() {
+            ViewportMode::VerticalOnly
+        } else {
+            self.viewport_mode
+        }
+    }
+
     fn set_viewport_mode(&mut self, mode: ViewportMode) {
         self.viewport_mode = mode;
+        let single_idx = if mode == ViewportMode::VerticalOnly {
+            1.0
+        } else {
+            0.0
+        };
         self.viewport_mode_spring
-            .set_target(mode.index() as f32, self.reduced_motion);
+            .set_target(single_idx, self.reduced_motion);
         match mode {
             ViewportMode::LandscapeOnly => {
                 self.active_canvas = CanvasTarget::Landscape;
@@ -1624,6 +1629,7 @@ impl RustCastApp {
                 }
             }
         }
+        let eff_mode = self.effective_viewport_mode();
         let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) else {
             return;
         };
@@ -1674,11 +1680,11 @@ impl RustCastApp {
             any_frame_updated = true;
         }
 
-        let need_landscape = self.viewport_mode != ViewportMode::VerticalOnly
+        let need_landscape = eff_mode != ViewportMode::VerticalOnly
             || self.recording_session.is_some()
             || self.replay_session.is_some()
             || self.stream_session_landscape.is_some();
-        let need_vertical = self.viewport_mode != ViewportMode::LandscapeOnly
+        let need_vertical = eff_mode != ViewportMode::LandscapeOnly
             || self.stream_session_vertical.is_some();
 
         // Composite onto active GPU canvas(es) ONLY when a frame arrived, a layer/scene changed, or output is active
@@ -2074,23 +2080,56 @@ impl RustCastApp {
                         self.toast("Refreshed displays, windows, and audio devices");
                     }
 
-                    // Dual / 16:9 / 9:16 Viewport Switcher + Live Output Resolution Badge (Edits 1125356806)
+                    // Clean single-screen 16:9 / 9:16 switcher + optional Dual Preview toggle
+                    // (Dual view also activates automatically when live-streaming to both 16:9 & TikTok 9:16)
                     ui.add_space(4.0);
+                    let eff_mode = self.effective_viewport_mode();
+                    let is_dual_active = eff_mode == ViewportMode::Dual;
+                    let single_idx = if eff_mode == ViewportMode::VerticalOnly {
+                        1
+                    } else {
+                        0
+                    };
                     if let Some(chosen_idx) = widgets::segmented_control(
                         ui,
                         "viewport_mode_seg",
                         Some(IconKind::Monitor),
-                        &["Dual", "16:9", "9:16"],
-                        self.viewport_mode.index(),
+                        &["16:9", "9:16"],
+                        single_idx,
                         self.viewport_mode_spring.value,
                         28.0,
                         42.0,
                     ) {
-                        self.set_viewport_mode(ViewportMode::from_index(chosen_idx));
+                        let next = if chosen_idx == 1 {
+                            ViewportMode::VerticalOnly
+                        } else {
+                            ViewportMode::LandscapeOnly
+                        };
+                        self.set_viewport_mode(next);
                     }
 
                     ui.add_space(2.0);
-                    let badge_label = match self.viewport_mode {
+                    let dual_preview_on = self.viewport_mode == ViewportMode::Dual;
+                    if widgets::top_pill_button(
+                        ui,
+                        IconKind::Sidebar,
+                        "Dual Preview",
+                        is_dual_active.then_some(theme::TIKTOK),
+                    )
+                    .on_hover_text(
+                        "Preview both Twitch (16:9) & TikTok (9:16) screens side-by-side (also auto-shows when live on TikTok)",
+                    )
+                    .clicked()
+                    {
+                        if dual_preview_on {
+                            self.set_viewport_mode(ViewportMode::LandscapeOnly);
+                        } else {
+                            self.set_viewport_mode(ViewportMode::Dual);
+                        }
+                    }
+
+                    ui.add_space(2.0);
+                    let badge_label = match eff_mode {
                         ViewportMode::Dual => format!(
                             "{}/{} · {}p",
                             self.landscape_res.short_label(),
@@ -2341,7 +2380,7 @@ impl RustCastApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ldim = self.landscape_res.dimensions();
                         let vdim = self.vertical_res.dimensions();
-                        let res_text = match self.viewport_mode {
+                        let res_text = match self.effective_viewport_mode() {
                             ViewportMode::Dual => format!(
                                 "RAM {:.0} MB · 16:9 {}x{} + 9:16 {}x{} @ {}fps · Native Rust wgpu",
                                 self.ram_mb, ldim[0], ldim[1], vdim[0], vdim[1], self.output_fps
@@ -4480,10 +4519,12 @@ impl RustCastApp {
                                     );
                                     if ui
                                         .small_button("Paste")
-                                        .on_hover_text("Paste Twitch oauth token from clipboard")
+                                        .on_hover_text("Paste Twitch Access Token from clipboard")
                                         .clicked()
                                     {
-                                        if let Some(tok) = connect::read_clipboard_text() {
+                                        if let Some(tok) = connect::read_clipboard_text()
+                                            .and_then(|s| connect::normalize_twitch_oauth_token(&s))
+                                        {
                                             self.twitch_oauth_draft = tok;
                                             toast_msg =
                                                 Some("Pasted Twitch chat auth token".to_owned());
@@ -4495,7 +4536,7 @@ impl RustCastApp {
                                     if ui
                                         .small_button("Get Auth ->")
                                         .on_hover_text(
-                                            "Open Twitch chat OAuth page in browser (only needed if you want to send messages from VantaCast)",
+                                            "Opens twitchtokengenerator.com — pick 'Bot Chat Token', copy Access Token, then click Paste",
                                         )
                                         .clicked()
                                     {
@@ -4504,7 +4545,7 @@ impl RustCastApp {
                                         ) {
                                             Ok(()) => {
                                                 toast_msg = Some(
-                                                    "Opened Twitch OAuth page — copy token & click Paste"
+                                                    "Opened Twitch Token Generator — pick Bot Chat Token, copy Access Token & click Paste"
                                                         .to_owned(),
                                                 );
                                             }
@@ -5807,7 +5848,7 @@ impl RustCastApp {
                                             if ui
                                                 .small_button("Get Twitch Auth ->")
                                                 .on_hover_text(
-                                                    "Opens Twitch chat OAuth page in browser (only needed to send replies from VantaCast)",
+                                                    "Opens twitchtokengenerator.com — select 'Bot Chat Token', copy Access Token, then click Paste Token",
                                                 )
                                                 .clicked()
                                             {
@@ -5816,7 +5857,7 @@ impl RustCastApp {
                                                 ) {
                                                     Ok(()) => {
                                                         toast_msg = Some(
-                                                            "Opened Twitch OAuth — copy token & click Paste Token"
+                                                            "Opened Twitch Token Generator — select Bot Chat Token, copy Access Token & click Paste Token"
                                                                 .to_owned(),
                                                         );
                                                     }
@@ -5826,11 +5867,15 @@ impl RustCastApp {
                                             if ui
                                                 .small_button("Paste Token")
                                                 .on_hover_text(
-                                                    "Paste oauth:token from clipboard & reconnect Twitch",
+                                                    "Paste Access Token from clipboard & reconnect Twitch (auto-adds oauth: prefix)",
                                                 )
                                                 .clicked()
                                             {
-                                                if let Some(tok) = connect::read_clipboard_text() {
+                                                if let Some(tok) = connect::read_clipboard_text()
+                                                    .and_then(|s| {
+                                                        connect::normalize_twitch_oauth_token(&s)
+                                                    })
+                                                {
                                                     self.twitch_oauth_draft = tok;
                                                     if self.twitch_username_draft.trim().is_empty() {
                                                         self.twitch_username_draft =
@@ -6196,6 +6241,18 @@ impl RustCastApp {
                                                     },
                                                 );
                                             });
+                                            if let Some(hint) =
+                                                connect::platform_key_hint(target.platform)
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(hint)
+                                                            .size(10.0)
+                                                            .color(theme::MUTED),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         });
                                     ui.add_space(5.0);
                                 }
@@ -6461,7 +6518,7 @@ impl RustCastApp {
                     return;
                 }
 
-                match self.viewport_mode {
+                match self.effective_viewport_mode() {
                     ViewportMode::Dual => {
                         if let (Some(tex_l), Some(tex_v)) =
                             (self.compositor_tex_landscape, self.compositor_tex_vertical)
