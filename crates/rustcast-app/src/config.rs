@@ -97,6 +97,8 @@ pub struct StudioConfig {
     #[serde(default)]
     pub kick_channel: String,
     pub auto_connect_chat: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 impl StudioConfig {
@@ -190,6 +192,7 @@ mod tests {
             youtube_channel: "@LofiGirl".to_owned(),
             kick_channel: "xqc".to_owned(),
             auto_connect_chat: true,
+            reduced_motion: false,
         };
 
         let tmp = std::env::temp_dir().join("rustcast_config_test.json");

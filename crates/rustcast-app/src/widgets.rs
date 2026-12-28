@@ -197,32 +197,43 @@ pub fn source_row(
     resp
 }
 
-/// Visual thumbnail preview card for the Add Source picker (Discord-style screen/window grid).
+/// Visual thumbnail preview card for the Add Source picker with pointer, touch, and keyboard focus states.
 pub fn source_preview_card(
     ui: &mut egui::Ui,
     tex_id: Option<egui::TextureId>,
     title: &str,
     subtitle: &str,
     card_width: f32,
+    focused: bool,
 ) -> Response {
     let thumb_h = (card_width * 9.0 / 16.0).round();
     let card_h = thumb_h + 44.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_width, card_h), Sense::click());
 
+    let pressed = resp.is_pointer_button_down_on();
     let p = ui.painter();
-    let fill = if resp.hovered() {
+    let fill = if pressed {
+        theme::ACCENT_SOFT
+    } else if resp.hovered() || focused {
         theme::HOVER
     } else {
         theme::ELEVATED
     };
-    let border = if resp.hovered() {
-        theme::ACCENT
+    let (border_w, border) = if focused || pressed {
+        (1.6, theme::ACCENT)
+    } else if resp.hovered() {
+        (1.2, Color32::from_rgba_unmultiplied(34, 211, 238, 195))
     } else {
-        theme::LINE
+        (1.0, theme::LINE)
     };
 
     p.rect_filled(rect, CornerRadius::same(7), fill);
-    p.rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0, border), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(border_w, border),
+        StrokeKind::Inside,
+    );
 
     let thumb_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
@@ -257,7 +268,7 @@ pub fn source_preview_card(
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(12.0),
-        theme::INK,
+        if focused { theme::ACCENT } else { theme::INK },
     );
     cp.text(
         Pos2::new(rect.left() + 8.0, thumb_rect.bottom() + 29.0),
@@ -673,4 +684,168 @@ pub fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, active_color: C
         fg,
     );
     resp
+}
+
+/// Anchored segmented control with a spring-animated sliding selection pill
+/// (adapted from 21ar/open-ui Edits `1125356806`). Supports pointer/touch click
+/// and keyboard navigation (Tab focus + Left/Right arrows + Enter/Space).
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_control(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    leading_icon: Option<IconKind>,
+    options: &[&str],
+    selected: usize,
+    animated_pos: f32,
+    height: f32,
+    min_seg_width: f32,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let count = options.len();
+    let pad = 3.0;
+    let icon_gutter = if leading_icon.is_some() { 24.0 } else { 0.0 };
+
+    let mut seg_w = min_seg_width;
+    for &opt in options {
+        let g = ui.painter().layout_no_wrap(
+            opt.to_owned(),
+            FontId::proportional(11.5),
+            theme::INK,
+        );
+        seg_w = seg_w.max(g.size().x + 18.0);
+    }
+
+    let total_w = icon_gutter + seg_w * count as f32 + pad * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+
+    let mut chosen: Option<usize> = None;
+
+    // Pointer / touch activation: map release point inside the anchored track to segment index.
+    let seg_origin_x = rect.left() + pad + icon_gutter;
+    let seg_area_w = seg_w * count as f32;
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        if pos.x < seg_origin_x && count == 2 {
+            chosen = Some(1 - selected.min(1));
+        } else {
+            let rel = ((pos.x - seg_origin_x) / seg_w).floor() as isize;
+            let idx = rel.clamp(0, (count - 1) as isize) as usize;
+            chosen = Some(idx);
+        }
+    }
+
+    // Keyboard activation when focused via Tab
+    let focused = resp.has_focus();
+    if focused {
+        let mut next_idx: Option<usize> = None;
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowRight) {
+                next_idx = Some((selected + 1) % count);
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                next_idx = Some((selected + count - 1) % count);
+            } else if i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space) {
+                next_idx = Some((selected + 1) % count);
+            }
+        });
+        if let Some(idx) = next_idx {
+            chosen = Some(idx);
+        }
+    }
+
+    let p = ui.painter();
+    let track_border = if focused {
+        Stroke::new(1.5, theme::ACCENT)
+    } else if resp.hovered() {
+        Stroke::new(1.0, Color32::from_rgb(56, 66, 86))
+    } else {
+        Stroke::new(1.0, theme::LINE)
+    };
+    p.rect_filled(rect, CornerRadius::same(6), theme::BG_DEEP);
+    p.rect_stroke(rect, CornerRadius::same(6), track_border, StrokeKind::Inside);
+
+    if let Some(icon) = leading_icon {
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        icons::paint(
+            p,
+            ic_rect,
+            icon,
+            if selected > 0 { theme::ACCENT } else { theme::MUTED },
+        );
+    }
+
+    // Spring-animated sliding active pill clamped safely inside the anchored track
+    let clamped_pos = animated_pos.clamp(0.0, (count - 1) as f32);
+    let pill_x = seg_origin_x + clamped_pos * seg_w;
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(pill_x, rect.top() + pad),
+        Vec2::new(seg_w.min(seg_area_w), height - pad * 2.0),
+    );
+    let pill_fill = if resp.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(34, 211, 238, 52)
+    } else {
+        theme::ACCENT_SOFT
+    };
+    p.rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
+    p.rect_stroke(
+        pill_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, theme::ACCENT),
+        StrokeKind::Inside,
+    );
+
+    // Subtle hover highlight on hovered inactive segment
+    let hover_seg = if resp.hovered() {
+        resp.hover_pos().and_then(|pos| {
+            if pos.x >= seg_origin_x {
+                let idx = ((pos.x - seg_origin_x) / seg_w).floor() as isize;
+                if idx >= 0 && (idx as usize) < count {
+                    Some(idx as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    for (idx, &opt) in options.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(seg_origin_x + idx as f32 * seg_w, rect.top() + pad),
+            Vec2::new(seg_w, height - pad * 2.0),
+        );
+        if hover_seg == Some(idx) && idx != selected {
+            p.rect_filled(
+                seg_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(237, 241, 247, 14),
+            );
+        }
+        let dist = (clamped_pos - idx as f32).abs().clamp(0.0, 1.0);
+        let text_col = if dist < 0.45 {
+            theme::ACCENT
+        } else if hover_seg == Some(idx) {
+            theme::INK
+        } else {
+            theme::MUTED
+        };
+        p.text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            opt,
+            FontId::proportional(11.5),
+            text_col,
+        );
+    }
+
+    let _ = id_salt;
+    chosen
 }

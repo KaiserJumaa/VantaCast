@@ -8,6 +8,7 @@
 use crate::config::{SavedAudioTrack, SavedStreamTarget, StudioConfig};
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
 use crate::icons::{self, IconKind};
+use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
 use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
 use eframe::egui::{
@@ -73,6 +74,43 @@ enum SettingsTab {
     MultiStream,
     LiveChat,
     HotkeysStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddSourceTab {
+    Capture,
+    WebOverlay,
+    Image,
+}
+
+impl AddSourceTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::Capture => 0,
+            Self::WebOverlay => 1,
+            Self::Image => 2,
+        }
+    }
+
+    const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::WebOverlay,
+            2 => Self::Image,
+            _ => Self::Capture,
+        }
+    }
+}
+
+fn canvas_preset_aspect(preset: CanvasPreset) -> f32 {
+    let dim = preset.dimensions();
+    dim[0] as f32 / dim[1] as f32
+}
+
+fn canvas_preset_index(preset: CanvasPreset) -> usize {
+    match preset {
+        CanvasPreset::Landscape16x9 => 0,
+        CanvasPreset::Vertical9x16 => 1,
+    }
 }
 
 fn stream_platform_color(platform: StreamPlatform) -> Color32 {
@@ -142,6 +180,12 @@ pub struct RustCastApp {
 
     // Add Source modal/popup state + async visual preview thumbnails + Web Extension URL importer
     show_add_source_modal: bool,
+    add_source_tab: AddSourceTab,
+    add_source_search: String,
+    add_source_focus_idx: usize,
+    add_source_just_opened: bool,
+    add_source_return_focus: bool,
+    add_source_submitted: bool,
     image_path_draft: String,
     ext_name_draft: String,
     ext_url_draft: String,
@@ -153,6 +197,13 @@ pub struct RustCastApp {
     web_overlay_workers: HashMap<u64, WebOverlayWorker>,
     web_overlay_tx: Sender<WebOverlayFrame>,
     web_overlay_rx: Receiver<WebOverlayFrame>,
+
+    // Motion & Reduced Motion accessibility state (21ar/open-ui Edits 1125356806 + Linear 1379141033)
+    reduced_motion: bool,
+    canvas_pill_spring: Spring1D,
+    canvas_aspect_spring: Spring1D,
+    add_source_open_spring: Spring1D,
+    add_source_tab_spring: Spring1D,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -494,6 +545,12 @@ impl RustCastApp {
             dragging_layer: false,
             next_id,
             show_add_source_modal: false,
+            add_source_tab: AddSourceTab::Capture,
+            add_source_search: String::new(),
+            add_source_focus_idx: 0,
+            add_source_just_opened: false,
+            add_source_return_focus: false,
+            add_source_submitted: false,
             image_path_draft: String::new(),
             ext_name_draft: "Valorant Rank Overlay".to_owned(),
             ext_url_draft: String::new(),
@@ -505,6 +562,20 @@ impl RustCastApp {
             web_overlay_workers: HashMap::new(),
             web_overlay_tx,
             web_overlay_rx,
+            reduced_motion: saved_cfg
+                .as_ref()
+                .map(|c| c.reduced_motion)
+                .unwrap_or_else(os_prefers_reduced_motion),
+            canvas_pill_spring: Spring1D::new(
+                canvas_preset_index(canvas_preset) as f32,
+                SpringConfig::snappy(),
+            ),
+            canvas_aspect_spring: Spring1D::new(
+                canvas_preset_aspect(canvas_preset),
+                SpringConfig::snappy(),
+            ),
+            add_source_open_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            add_source_tab_spring: Spring1D::new(0.0, SpringConfig::snappy()),
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -622,6 +693,7 @@ impl RustCastApp {
             youtube_channel: self.youtube_channel_draft.clone(),
             kick_channel: self.kick_channel_draft.clone(),
             auto_connect_chat: self.auto_connect_chat,
+            reduced_motion: self.reduced_motion,
         };
         cfg.save_to(&StudioConfig::default_path())
     }
@@ -739,6 +811,11 @@ impl RustCastApp {
             return;
         }
         self.canvas_preset = preset;
+        self.canvas_pill_spring
+            .set_target(canvas_preset_index(preset) as f32, self.reduced_motion);
+        self.canvas_aspect_spring
+            .set_target(canvas_preset_aspect(preset), self.reduced_motion);
+        self.canvas_dirty = true;
         if let (Some(state), Some(comp), Some(tex_id)) = (
             &self.wgpu_state,
             &mut self.compositor,
@@ -1345,7 +1422,30 @@ impl RustCastApp {
         self.monitors = list_monitors().unwrap_or_default();
         self.windows = list_windows().unwrap_or_default();
         self.show_add_source_modal = true;
+        self.add_source_just_opened = true;
+        self.add_source_submitted = false;
+        self.add_source_focus_idx = 0;
+        self.add_source_open_spring
+            .set_target(1.0, self.reduced_motion);
         self.spawn_thumbnail_capture();
+    }
+
+    fn close_add_source_modal(&mut self, restore_focus: bool) {
+        self.show_add_source_modal = false;
+        self.add_source_just_opened = false;
+        self.add_source_open_spring
+            .set_target(0.0, self.reduced_motion);
+        self.thumb_rx = None;
+        if restore_focus {
+            self.add_source_return_focus = true;
+        }
+    }
+
+    fn has_active_animations(&self) -> bool {
+        !self.canvas_pill_spring.is_settled()
+            || !self.canvas_aspect_spring.is_settled()
+            || !self.add_source_open_spring.is_settled()
+            || !self.add_source_tab_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -1575,22 +1675,24 @@ impl RustCastApp {
                         self.toast("Refreshed displays, windows, and audio devices");
                     }
 
-                    // 16:9 / 9:16 Vertical Canvas toggle (TikTok / Twitch)
+                    // 16:9 / 9:16 Vertical Canvas segmented control (adapted from Edits 1125356806)
                     ui.add_space(4.0);
-                    let next_preset = match self.canvas_preset {
-                        CanvasPreset::Landscape16x9 => CanvasPreset::Vertical9x16,
-                        CanvasPreset::Vertical9x16 => CanvasPreset::Landscape16x9,
-                    };
-                    if widgets::top_pill_button(
+                    let selected_canvas_idx = canvas_preset_index(self.canvas_preset);
+                    if let Some(chosen_idx) = widgets::segmented_control(
                         ui,
-                        IconKind::Monitor,
-                        &format!("Canvas {}", self.canvas_preset.label()),
-                        (self.canvas_preset == CanvasPreset::Vertical9x16)
-                            .then_some(theme::ACCENT),
-                    )
-                    .on_hover_text("Toggle between 16:9 Landscape (1920x1080) and 9:16 Vertical (1080x1920 for TikTok)")
-                    .clicked()
-                    {
+                        "canvas_aspect_seg",
+                        Some(IconKind::Monitor),
+                        &["16:9", "9:16"],
+                        selected_canvas_idx,
+                        self.canvas_pill_spring.value,
+                        28.0,
+                        46.0,
+                    ) {
+                        let next_preset = if chosen_idx == 1 {
+                            CanvasPreset::Vertical9x16
+                        } else {
+                            CanvasPreset::Landscape16x9
+                        };
                         self.set_canvas_preset(next_preset);
                     }
 
@@ -2191,13 +2293,16 @@ impl RustCastApp {
                                             {
                                                 remove_selected = true;
                                             }
-                                            if widgets::icon_button(
+                                            let add_btn = widgets::icon_button(
                                                 ui,
                                                 IconKind::Plus,
-                                                "Add Source (Display, Game Window, Image, Color)",
-                                            )
-                                            .clicked()
-                                            {
+                                                "Add Source (Display, Game Window, Web Overlay, Image)",
+                                            );
+                                            if self.add_source_return_focus {
+                                                add_btn.request_focus();
+                                                self.add_source_return_focus = false;
+                                            }
+                                            if add_btn.clicked() {
                                                 self.open_add_source_modal();
                                             }
                                         },
@@ -2718,12 +2823,55 @@ impl RustCastApp {
     }
 
     fn draw_add_source_modal(&mut self, ctx: &egui::Context) {
-        if !self.show_add_source_modal {
+        let anim_t = self.add_source_open_spring.value.clamp(0.0, 1.0);
+        if !self.show_add_source_modal && anim_t <= 0.01 {
             return;
         }
-        self.drain_thumbnails(ctx);
+        if self.show_add_source_modal {
+            self.drain_thumbnails(ctx);
+        }
 
-        let mut open = self.show_add_source_modal;
+        let interactive = self.show_add_source_modal && !self.add_source_submitted;
+
+        // Global Esc dismissal while modal is open (restores focus to '+' opener)
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_add_source_modal(true);
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let [modal_w, modal_h] = layout::compute_add_source_modal_size([vp.width(), vp.height()]);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * 18.0
+        };
+
+        // 1. Dimmed anchored backdrop scrim: clicking outside dismisses cleanly (separate from activation)
+        let mut backdrop_dismissed = false;
+        let scrim_alpha = (165.0 * anim_t).round() as u8;
+        egui::Area::new(egui::Id::unique("add_source_backdrop_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(vp.min)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, scrim_alpha),
+                );
+                if interactive && resp.clicked() {
+                    backdrop_dismissed = true;
+                }
+            });
+
+        if backdrop_dismissed {
+            self.close_add_source_modal(true);
+            return;
+        }
+
+        let mut close_clicked = false;
         let mut added_layer: Option<Layer> = None;
         let mut load_img_request: Option<(u64, String)> = None;
         let mut refresh_previews = false;
@@ -2734,118 +2882,262 @@ impl RustCastApp {
             id
         };
 
-        egui::Window::new("Add Source to Active Scene")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(540.0)
-            .default_height(520.0)
+        let sheet_center = Pos2::new(vp.center().x, vp.center().y + slide_y);
+        let sheet_pos = Pos2::new(
+            (sheet_center.x - modal_w * 0.5).max(vp.left() + 12.0),
+            (sheet_center.y - modal_h * 0.5).max(vp.top() + 12.0),
+        );
+
+        let surface_alpha = (255.0 * anim_t).round().clamp(0.0, 255.0) as u8;
+        let sheet_fill = Color32::from_rgba_unmultiplied(
+            theme::SURFACE.r(),
+            theme::SURFACE.g(),
+            theme::SURFACE.b(),
+            surface_alpha,
+        );
+        let sheet_border = Color32::from_rgba_unmultiplied(
+            theme::LINE.r(),
+            theme::LINE.g(),
+            theme::LINE.b(),
+            surface_alpha,
+        );
+
+        // 2. Strictly bounded, centered anchored modal sheet (adapted from Linear 1379141033)
+        egui::Area::new(egui::Id::unique("add_source_sheet_v2"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(sheet_pos)
+            .interactable(interactive)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Select a screen, open game/window, or overlay:")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Refresh Previews").clicked() {
-                            refresh_previews = true;
-                        }
-                    });
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("add_source_scroll")
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(sheet_fill)
+                    .stroke(Stroke::new(1.0, sheet_border))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 30,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
-                        let gap = 10.0;
-                        let card_w = ((ui.available_width() - gap - 6.0) / 2.0).max(180.0);
+                        let inner_w = (modal_w - 28.0).max(260.0);
+                        let inner_h = (modal_h - 28.0).max(260.0);
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
 
-                        // Displays thumbnail grid
-                        ui.label(
-                            RichText::new("SCREENS / DISPLAYS")
-                                .strong()
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(4.0);
-                        for row in self.monitors.chunks(2).enumerate() {
-                            let (row_idx, pair) = row;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (col_idx, mon) in pair.iter().enumerate() {
-                                    let idx = row_idx * 2 + col_idx;
-                                    let tex = self
-                                        .source_thumbs
-                                        .get(&ThumbKey::Monitor(idx))
-                                        .map(TextureHandle::id);
-                                    let sub = format!(
-                                        "{}x{} · {} Hz",
-                                        mon.width, mon.height, mon.refresh_rate_hz
-                                    );
-                                    if widgets::source_preview_card(
-                                        ui,
-                                        tex,
-                                        &mon.name,
-                                        &sub,
-                                        card_w,
-                                    )
-                                    .clicked()
-                                    {
-                                        let id = alloc();
-                                        added_layer = Some(Layer {
-                                            id,
-                                            name: mon.name.clone(),
-                                            kind: LayerKind::DisplayCapture { monitor_index: idx },
-                                            transform: LayerTransform::fullscreen(),
-                                            visible: true,
-                                            locked: false,
-                                        });
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
-
-                        // Open Windows / Games thumbnail grid
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("GAMES & OPEN WINDOWS")
-                                .strong()
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(4.0);
-
-                        if self.windows.is_empty() {
+                        // Fixed non-scrolling header (Linear 1379141033: Title left, Close right)
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("No capturable open windows detected")
-                                    .size(12.0)
-                                    .color(theme::MUTED),
+                                RichText::new("Add Source to Active Scene")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(theme::INK),
                             );
-                        } else {
-                            for pair in self.windows.chunks(2) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for win in pair {
-                                        let tex = self
-                                            .source_thumbs
-                                            .get(&ThumbKey::Window(win.hwnd))
-                                            .map(TextureHandle::id);
-                                        let sub = if win.process_name.is_empty() {
-                                            "Window".to_owned()
-                                        } else {
-                                            win.process_name.clone()
-                                        };
-                                        if widgets::source_preview_card(
-                                            ui,
-                                            tex,
-                                            &win.title,
-                                            &sub,
-                                            card_w,
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_sized(
+                                            egui::vec2(64.0, 28.0),
+                                            egui::Button::new(
+                                                RichText::new("Close")
+                                                    .size(12.0)
+                                                    .color(theme::MUTED),
+                                            ),
                                         )
+                                        .on_hover_text("Close (Esc)")
                                         .clicked()
+                                    {
+                                        close_clicked = true;
+                                    }
+                                    if self.add_source_tab == AddSourceTab::Capture
+                                        && ui
+                                            .add_sized(
+                                                egui::vec2(76.0, 28.0),
+                                                egui::Button::new(
+                                                    RichText::new("Refresh")
+                                                        .size(12.0)
+                                                        .color(theme::INK),
+                                                ),
+                                            )
+                                            .clicked()
+                                    {
+                                        refresh_previews = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        // Category segmented control (Edits 1125356806 sliding spring pill)
+                        ui.horizontal(|ui| {
+                            if let Some(tab_idx) = widgets::segmented_control(
+                                ui,
+                                "add_source_tabs",
+                                None,
+                                &["Capture", "Web Overlay", "Image"],
+                                self.add_source_tab.index(),
+                                self.add_source_tab_spring.value,
+                                30.0,
+                                92.0,
+                            ) {
+                                self.add_source_tab = AddSourceTab::from_index(tab_idx);
+                                self.add_source_tab_spring
+                                    .set_target(tab_idx as f32, self.reduced_motion);
+                                self.add_source_focus_idx = 0;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Arrows · Enter · Esc")
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        match self.add_source_tab {
+                            AddSourceTab::Capture => {
+                                // Inline search input (Linear 1379141033: preserves caret & query across layout)
+                                let mut search_focused = false;
+                                ui.horizontal(|ui| {
+                                    let clear_w = if self.add_source_search.is_empty() {
+                                        0.0
+                                    } else {
+                                        56.0
+                                    };
+                                    let edit_w = (inner_w - clear_w - 8.0).max(160.0);
+                                    let search_resp = ui.add_sized(
+                                        egui::vec2(edit_w, 30.0),
+                                        egui::TextEdit::singleline(&mut self.add_source_search)
+                                            .hint_text("Filter displays, games, or open windows..."),
+                                    );
+                                    if self.add_source_just_opened {
+                                        search_resp.request_focus();
+                                        self.add_source_just_opened = false;
+                                    }
+                                    search_focused = search_resp.has_focus();
+                                    if !self.add_source_search.is_empty()
+                                        && ui
+                                            .add_sized(
+                                                egui::vec2(48.0, 30.0),
+                                                egui::Button::new("Clear"),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.add_source_search.clear();
+                                        self.add_source_focus_idx = 0;
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                let query = self.add_source_search.trim().to_lowercase();
+                                let filtered_monitors: Vec<usize> = self
+                                    .monitors
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, m)| {
+                                        query.is_empty()
+                                            || m.name.to_lowercase().contains(&query)
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                let filtered_windows: Vec<usize> = self
+                                    .windows
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, w)| {
+                                        query.is_empty()
+                                            || w.title.to_lowercase().contains(&query)
+                                            || w.process_name.to_lowercase().contains(&query)
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect();
+
+                                let total_items =
+                                    filtered_monitors.len() + filtered_windows.len();
+                                if total_items == 0 {
+                                    self.add_source_focus_idx = 0;
+                                } else if self.add_source_focus_idx >= total_items {
+                                    self.add_source_focus_idx = total_items - 1;
+                                }
+
+                                let gap = 10.0;
+                                let scroll_w = (inner_w - 10.0).max(200.0);
+                                let (cols, card_w) =
+                                    layout::compute_source_grid_layout(scroll_w, gap);
+
+                                // Keyboard navigation inside the picker grid (Arrows + Enter)
+                                let mut enter_activate = false;
+                                if interactive && total_items > 0 {
+                                    ctx.input(|i| {
+                                        if i.key_pressed(egui::Key::ArrowDown) {
+                                            self.add_source_focus_idx = layout::step_grid_focus(
+                                                self.add_source_focus_idx,
+                                                total_items,
+                                                cols,
+                                                layout::GridNavDir::Down,
+                                            );
+                                        } else if i.key_pressed(egui::Key::ArrowUp) {
+                                            self.add_source_focus_idx = layout::step_grid_focus(
+                                                self.add_source_focus_idx,
+                                                total_items,
+                                                cols,
+                                                layout::GridNavDir::Up,
+                                            );
+                                        } else if !search_focused
+                                            && i.key_pressed(egui::Key::ArrowRight)
                                         {
+                                            self.add_source_focus_idx = layout::step_grid_focus(
+                                                self.add_source_focus_idx,
+                                                total_items,
+                                                cols,
+                                                layout::GridNavDir::Right,
+                                            );
+                                        } else if !search_focused
+                                            && i.key_pressed(egui::Key::ArrowLeft)
+                                        {
+                                            self.add_source_focus_idx = layout::step_grid_focus(
+                                                self.add_source_focus_idx,
+                                                total_items,
+                                                cols,
+                                                layout::GridNavDir::Left,
+                                            );
+                                        } else if i.key_pressed(egui::Key::Enter) {
+                                            enter_activate = true;
+                                        }
+                                    });
+                                }
+
+                                if enter_activate && total_items > 0 {
+                                    if self.add_source_focus_idx < filtered_monitors.len() {
+                                        let mon_idx =
+                                            filtered_monitors[self.add_source_focus_idx];
+                                        if let Some(mon) = self.monitors.get(mon_idx) {
+                                            let id = alloc();
+                                            added_layer = Some(Layer {
+                                                id,
+                                                name: mon.name.clone(),
+                                                kind: LayerKind::DisplayCapture {
+                                                    monitor_index: mon_idx,
+                                                },
+                                                transform: LayerTransform::fullscreen(),
+                                                visible: true,
+                                                locked: false,
+                                            });
+                                        }
+                                    } else {
+                                        let w_pos =
+                                            self.add_source_focus_idx - filtered_monitors.len();
+                                        let win_idx = filtered_windows[w_pos];
+                                        if let Some(win) = self.windows.get(win_idx) {
                                             let id = alloc();
                                             added_layer = Some(Layer {
                                                 id,
@@ -2867,182 +3159,405 @@ impl RustCastApp {
                                             });
                                         }
                                     }
+                                }
+
+                                let scroll_h = (ui.available_height() - 4.0).max(120.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("add_source_capture_scroll_v2")
+                                    .auto_shrink([false, false])
+                                    .max_height(scroll_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(scroll_w);
+
+                                        if total_items == 0 {
+                                            ui.add_space(24.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "No matching displays or open windows.",
+                                                    )
+                                                    .size(12.5)
+                                                    .color(theme::MUTED),
+                                                );
+                                            });
+                                        }
+
+                                        if !filtered_monitors.is_empty() {
+                                            ui.label(
+                                                RichText::new("SCREENS / DISPLAYS")
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                            ui.add_space(4.0);
+                                            for (row_idx, chunk) in
+                                                filtered_monitors.chunks(cols).enumerate()
+                                            {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap;
+                                                    for (col_idx, &mon_idx) in
+                                                        chunk.iter().enumerate()
+                                                    {
+                                                        let flat_idx = row_idx * cols + col_idx;
+                                                        let mon = &self.monitors[mon_idx];
+                                                        let tex = self
+                                                            .source_thumbs
+                                                            .get(&ThumbKey::Monitor(mon_idx))
+                                                            .map(TextureHandle::id);
+                                                        let sub = format!(
+                                                            "{}x{} · {} Hz",
+                                                            mon.width,
+                                                            mon.height,
+                                                            mon.refresh_rate_hz
+                                                        );
+                                                        let is_focused =
+                                                            flat_idx == self.add_source_focus_idx;
+                                                        let resp = widgets::source_preview_card(
+                                                            ui,
+                                                            tex,
+                                                            &mon.name,
+                                                            &sub,
+                                                            card_w,
+                                                            is_focused,
+                                                        );
+                                                        if resp.hovered() {
+                                                            self.add_source_focus_idx = flat_idx;
+                                                        }
+                                                        if resp.clicked() && added_layer.is_none() {
+                                                            let id = alloc();
+                                                            added_layer = Some(Layer {
+                                                                id,
+                                                                name: mon.name.clone(),
+                                                                kind: LayerKind::DisplayCapture {
+                                                                    monitor_index: mon_idx,
+                                                                },
+                                                                transform:
+                                                                    LayerTransform::fullscreen(),
+                                                                visible: true,
+                                                                locked: false,
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                        }
+
+                                        if !filtered_windows.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("GAMES & OPEN WINDOWS")
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                            ui.add_space(4.0);
+                                            for (row_idx, chunk) in
+                                                filtered_windows.chunks(cols).enumerate()
+                                            {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap;
+                                                    for (col_idx, &win_idx) in
+                                                        chunk.iter().enumerate()
+                                                    {
+                                                        let flat_idx = filtered_monitors.len()
+                                                            + row_idx * cols
+                                                            + col_idx;
+                                                        let win = &self.windows[win_idx];
+                                                        let tex = self
+                                                            .source_thumbs
+                                                            .get(&ThumbKey::Window(win.hwnd))
+                                                            .map(TextureHandle::id);
+                                                        let sub = if win.process_name.is_empty() {
+                                                            "Window".to_owned()
+                                                        } else {
+                                                            win.process_name.clone()
+                                                        };
+                                                        let is_focused =
+                                                            flat_idx == self.add_source_focus_idx;
+                                                        let resp = widgets::source_preview_card(
+                                                            ui,
+                                                            tex,
+                                                            &win.title,
+                                                            &sub,
+                                                            card_w,
+                                                            is_focused,
+                                                        );
+                                                        if resp.hovered() {
+                                                            self.add_source_focus_idx = flat_idx;
+                                                        }
+                                                        if resp.clicked() && added_layer.is_none() {
+                                                            let id = alloc();
+                                                            added_layer = Some(Layer {
+                                                                id,
+                                                                name: win.title.clone(),
+                                                                kind: LayerKind::WindowCapture {
+                                                                    hwnd: win.hwnd,
+                                                                    title: win.title.clone(),
+                                                                },
+                                                                transform: LayerTransform {
+                                                                    x: 0.15,
+                                                                    y: 0.15,
+                                                                    width: 0.65,
+                                                                    height: 0.65,
+                                                                    opacity: 1.0,
+                                                                    corner_radius: 0.02,
+                                                                },
+                                                                visible: true,
+                                                                locked: false,
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                        }
+                                    });
+                            }
+                            AddSourceTab::WebOverlay => {
+                                self.add_source_just_opened = false;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "IMPORT EXTENSION / BROWSER OVERLAY",
+                                        )
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::ACCENT),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Paste any OBS, StreamElements, or Valorant Rank Overlay URL — renders directly onto the GPU canvas with transparent alpha.",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(10.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Name").size(12.0).color(theme::MUTED),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(210.0, 28.0),
+                                        egui::TextEdit::singleline(&mut self.ext_name_draft)
+                                            .hint_text("Valorant Rank Overlay"),
+                                    );
                                 });
                                 ui.add_space(6.0);
-                            }
-                        }
-
-                        // Browser Source / External Extension URL (Valorant Rank Overlay, StreamElements, Tracker.gg)
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new(
-                                "IMPORT EXTENSION / BROWSER OVERLAY (VALORANT TRACKER, STREAMELEMENTS, URL)",
-                            )
-                            .strong()
-                            .size(11.0)
-                            .color(theme::ACCENT),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Paste any OBS / StreamElements / Valorant Rank Overlay URL — renders with transparent background.",
-                            )
-                            .size(11.0)
-                            .color(theme::MUTED),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Name").size(11.5).color(theme::MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.ext_name_draft)
-                                    .hint_text("Valorant Rank Overlay")
-                                    .desired_width(180.0),
-                            );
-                            ui.label(RichText::new("Refresh").size(11.5).color(theme::MUTED));
-                            for &(secs, lbl) in &[(10u32, "10s"), (15, "15s"), (30, "30s")] {
-                                if widgets::filter_pill(
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Refresh").size(12.0).color(theme::MUTED),
+                                    );
+                                    for &(secs, lbl) in &[(10u32, "10s"), (15, "15s"), (30, "30s")]
+                                    {
+                                        if widgets::filter_pill(
+                                            ui,
+                                            lbl,
+                                            self.ext_refresh_draft == secs,
+                                            theme::ACCENT,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.ext_refresh_draft = secs;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Size").size(12.0).color(theme::MUTED),
+                                    );
+                                    for &(w, h, lbl) in &[
+                                        (520u32, 160u32, "Rank Pill (520x160)"),
+                                        (640, 360, "Widget (640x360)"),
+                                        (1280, 720, "Full (1280x720)"),
+                                    ] {
+                                        let active = self.ext_width_draft == w
+                                            && self.ext_height_draft == h;
+                                        if widgets::filter_pill(ui, lbl, active, theme::ACCENT)
+                                            .clicked()
+                                        {
+                                            self.ext_width_draft = w;
+                                            self.ext_height_draft = h;
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Browser Source URL")
+                                        .size(12.0)
+                                        .color(theme::MUTED),
+                                );
+                                let url_resp = ui.add_sized(
+                                    egui::vec2(inner_w - 4.0, 30.0),
+                                    egui::TextEdit::singleline(&mut self.ext_url_draft)
+                                        .hint_text(
+                                            "https://... (OBS Browser Source / StreamElements URL)",
+                                        ),
+                                );
+                                let submit_url = url_resp.lost_focus()
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.add_space(10.0);
+                                if (widgets::studio_button(
                                     ui,
-                                    lbl,
-                                    self.ext_refresh_draft == secs,
-                                    theme::ACCENT,
+                                    "Import & Connect Overlay",
+                                    Some(IconKind::Globe),
+                                    StudioButtonStyle::Primary,
+                                    32.0,
                                 )
                                 .clicked()
+                                    || submit_url)
+                                    && added_layer.is_none()
                                 {
-                                    self.ext_refresh_draft = secs;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Size").size(11.5).color(theme::MUTED));
-                            for &(w, h, lbl) in &[
-                                (520u32, 160u32, "Rank Pill (520x160)"),
-                                (640, 360, "Widget (640x360)"),
-                                (1280, 720, "Full (1280x720)"),
-                            ] {
-                                let active =
-                                    self.ext_width_draft == w && self.ext_height_draft == h;
-                                if widgets::filter_pill(ui, lbl, active, theme::ACCENT).clicked() {
-                                    self.ext_width_draft = w;
-                                    self.ext_height_draft = h;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.ext_url_draft)
-                                    .hint_text("https://... (paste OBS Browser Source / StreamElements URL)")
-                                    .desired_width((ui.available_width() - 126.0).max(200.0)),
-                            );
-                            if ui.button("Import & Connect").clicked() {
-                                match validate_overlay_url(&self.ext_url_draft) {
-                                    Ok(valid_url) => {
-                                        let id = alloc();
-                                        let name = if self.ext_name_draft.trim().is_empty() {
-                                            "Web Extension".to_owned()
-                                        } else {
-                                            self.ext_name_draft.trim().to_owned()
-                                        };
-                                        let canvas = self.canvas_preset.dimensions();
-                                        let nw = (self.ext_width_draft as f32 / canvas[0] as f32)
-                                            .clamp(0.15, 1.0);
-                                        let nh = (self.ext_height_draft as f32 / canvas[1] as f32)
-                                            .clamp(0.08, 1.0);
-                                        added_layer = Some(Layer {
-                                            id,
-                                            name,
-                                            kind: LayerKind::WebOverlay {
-                                                url: valid_url,
-                                                width: self.ext_width_draft,
-                                                height: self.ext_height_draft,
-                                                refresh_secs: self.ext_refresh_draft,
-                                            },
-                                            transform: LayerTransform {
-                                                x: 0.03,
-                                                y: 0.04,
-                                                width: nw,
-                                                height: nh,
-                                                opacity: 1.0,
-                                                corner_radius: 0.0,
-                                            },
-                                            visible: true,
-                                            locked: false,
-                                        });
-                                        self.ext_url_draft.clear();
-                                    }
-                                    Err(err) => {
-                                        self.capture_error = Some(err.to_string());
+                                    match validate_overlay_url(&self.ext_url_draft) {
+                                        Ok(valid_url) => {
+                                            let id = alloc();
+                                            let name = if self.ext_name_draft.trim().is_empty() {
+                                                "Web Extension".to_owned()
+                                            } else {
+                                                self.ext_name_draft.trim().to_owned()
+                                            };
+                                            let canvas = self.canvas_preset.dimensions();
+                                            let nw = (self.ext_width_draft as f32
+                                                / canvas[0] as f32)
+                                                .clamp(0.15, 1.0);
+                                            let nh = (self.ext_height_draft as f32
+                                                / canvas[1] as f32)
+                                                .clamp(0.08, 1.0);
+                                            added_layer = Some(Layer {
+                                                id,
+                                                name,
+                                                kind: LayerKind::WebOverlay {
+                                                    url: valid_url,
+                                                    width: self.ext_width_draft,
+                                                    height: self.ext_height_draft,
+                                                    refresh_secs: self.ext_refresh_draft,
+                                                },
+                                                transform: LayerTransform {
+                                                    x: 0.03,
+                                                    y: 0.04,
+                                                    width: nw,
+                                                    height: nh,
+                                                    opacity: 1.0,
+                                                    corner_radius: 0.0,
+                                                },
+                                                visible: true,
+                                                locked: false,
+                                            });
+                                            self.ext_url_draft.clear();
+                                        }
+                                        Err(err) => {
+                                            self.capture_error = Some(err.to_string());
+                                        }
                                     }
                                 }
                             }
-                        });
+                            AddSourceTab::Image => {
+                                self.add_source_just_opened = false;
+                                ui.label(
+                                    RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add_space(6.0);
+                                let img_resp = ui.add_sized(
+                                    egui::vec2(inner_w - 4.0, 30.0),
+                                    egui::TextEdit::singleline(&mut self.image_path_draft)
+                                        .hint_text(r"D:\path\to\logo.png"),
+                                );
+                                let submit_img = img_resp.lost_focus()
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.add_space(8.0);
+                                if (widgets::studio_button(
+                                    ui,
+                                    "Add Image Overlay",
+                                    Some(IconKind::Image),
+                                    StudioButtonStyle::Primary,
+                                    32.0,
+                                )
+                                .clicked()
+                                    || submit_img)
+                                    && !self.image_path_draft.trim().is_empty()
+                                    && added_layer.is_none()
+                                {
+                                    let path_str = self
+                                        .image_path_draft
+                                        .trim()
+                                        .trim_matches('"')
+                                        .to_owned();
+                                    let id = alloc();
+                                    let fname = Path::new(&path_str)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("Image Overlay")
+                                        .to_owned();
+                                    added_layer = Some(Layer {
+                                        id,
+                                        name: fname,
+                                        kind: LayerKind::ImageOverlay {
+                                            path: path_str.clone(),
+                                        },
+                                        transform: LayerTransform {
+                                            x: 0.72,
+                                            y: 0.05,
+                                            width: 0.24,
+                                            height: 0.24,
+                                            opacity: 1.0,
+                                            corner_radius: 0.03,
+                                        },
+                                        visible: true,
+                                        locked: false,
+                                    });
+                                    load_img_request = Some((id, path_str));
+                                }
 
-                        // Image Overlay + Backdrop
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
-                                .strong()
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.image_path_draft)
-                                    .hint_text(r"D:\path\to\logo.png")
-                                    .desired_width((ui.available_width() - 96.0).max(200.0)),
-                            );
-                            if ui.button("Add Image").clicked()
-                                && !self.image_path_draft.trim().is_empty()
-                            {
-                                let path_str =
-                                    self.image_path_draft.trim().trim_matches('"').to_owned();
-                                let id = alloc();
-                                let fname = Path::new(&path_str)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("Image Overlay")
-                                    .to_owned();
-                                added_layer = Some(Layer {
-                                    id,
-                                    name: fname,
-                                    kind: LayerKind::ImageOverlay {
-                                        path: path_str.clone(),
-                                    },
-                                    transform: LayerTransform {
-                                        x: 0.72,
-                                        y: 0.05,
-                                        width: 0.24,
-                                        height: 0.24,
-                                        opacity: 1.0,
-                                        corner_radius: 0.03,
-                                    },
-                                    visible: true,
-                                    locked: false,
-                                });
-                                load_img_request = Some((id, path_str));
+                                ui.add_space(16.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("SOLID CARD BACKDROP")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add_space(6.0);
+                                if widgets::studio_button(
+                                    ui,
+                                    "+ Add Accent Card Backdrop",
+                                    None,
+                                    StudioButtonStyle::Subtle,
+                                    32.0,
+                                )
+                                .clicked()
+                                    && added_layer.is_none()
+                                {
+                                    let id = alloc();
+                                    added_layer = Some(Layer {
+                                        id,
+                                        name: "Accent Card".to_owned(),
+                                        kind: LayerKind::SolidColor {
+                                            rgba: [0.09, 0.13, 0.19, 0.92],
+                                        },
+                                        transform: LayerTransform {
+                                            x: 0.68,
+                                            y: 0.68,
+                                            width: 0.28,
+                                            height: 0.26,
+                                            opacity: 1.0,
+                                            corner_radius: 0.04,
+                                        },
+                                        visible: true,
+                                        locked: false,
+                                    });
+                                }
                             }
-                        });
-
-                        ui.add_space(6.0);
-                        if ui.button("+ Add Accent Card Backdrop").clicked() {
-                            let id = alloc();
-                            added_layer = Some(Layer {
-                                id,
-                                name: "Accent Card".to_owned(),
-                                kind: LayerKind::SolidColor {
-                                    rgba: [0.09, 0.13, 0.19, 0.92],
-                                },
-                                transform: LayerTransform {
-                                    x: 0.68,
-                                    y: 0.68,
-                                    width: 0.28,
-                                    height: 0.26,
-                                    opacity: 1.0,
-                                    corner_radius: 0.04,
-                                },
-                                visible: true,
-                                locked: false,
-                            });
                         }
                     });
             });
@@ -3056,6 +3571,7 @@ impl RustCastApp {
         }
 
         if let Some(layer) = added_layer {
+            self.add_source_submitted = true;
             let new_id = layer.id;
             if let Some((img_id, path_str)) = load_img_request
                 && let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor)
@@ -3063,7 +3579,7 @@ impl RustCastApp {
                     comp.load_image_layer(&state.device, &state.queue, img_id, Path::new(&path_str))
             {
                 self.capture_error = Some(err.to_string());
-                self.show_add_source_modal = false;
+                self.close_add_source_modal(true);
                 return;
             }
             if let Some(scene) = self.scenes.get_mut(self.active_scene) {
@@ -3071,12 +3587,11 @@ impl RustCastApp {
             }
             self.selected_layer_id = Some(new_id);
             self.image_path_draft.clear();
+            self.canvas_dirty = true;
             self.sync_scene_captures();
-            open = false;
-        }
-        self.show_add_source_modal = open;
-        if !open {
-            self.thumb_rx = None;
+            self.close_add_source_modal(true);
+        } else if close_clicked {
+            self.close_add_source_modal(true);
         }
     }
 
@@ -3086,6 +3601,12 @@ impl RustCastApp {
         }
 
         let mut open = self.show_settings_modal;
+        if !self.show_tikfinity_confirm_modal
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.show_settings_modal = false;
+            return;
+        }
         let mut toast_msg: Option<String> = None;
 
         egui::Window::new("VantaCast Studio Settings")
@@ -3572,6 +4093,19 @@ impl RustCastApp {
                                 "Global in-game hotkeys paused".to_owned()
                             });
                         }
+                        if ui
+                            .checkbox(
+                                &mut self.reduced_motion,
+                                "Reduced Motion (snap UI transitions immediately; auto-detects Windows Animation settings)",
+                            )
+                            .changed()
+                        {
+                            toast_msg = Some(if self.reduced_motion {
+                                "Reduced Motion enabled (instant snaps)".to_owned()
+                            } else {
+                                "Smooth spring transitions enabled".to_owned()
+                            });
+                        }
                         ui.add_space(6.0);
                         egui::Frame::new()
                             .fill(theme::ELEVATED)
@@ -3646,7 +4180,7 @@ impl RustCastApp {
         }
 
         let mut confirm = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
         egui::Window::new("TikTok Live — Performance Notice")
             .collapsible(false)
@@ -3922,9 +4456,10 @@ impl RustCastApp {
                 }
 
                 if let Some(tex_id) = self.compositor_tex_id {
-                    let canvas_dim = self.canvas_preset.dimensions();
-                    let fitted =
-                        layout::fit_rect_preserving_aspect([avail.x, avail.y], canvas_dim);
+                    let fitted = layout::fit_rect_preserving_aspect_ratio(
+                        [avail.x, avail.y],
+                        self.canvas_aspect_spring.value,
+                    );
 
                     let canvas_rect = Rect::from_center_size(
                         avail_rect.center(),
@@ -4028,15 +4563,45 @@ impl RustCastApp {
                         }
                     }
 
-                    // Hint overlay when idle
-                    if !self.capturing_enabled {
-                        ui.painter().text(
-                            canvas_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Preview Idle — Click Start Capture or drag layers on canvas",
-                            egui::FontId::proportional(13.0),
-                            theme::MUTED,
+                    // Hint overlay when idle — strictly clipped and center-wrapped inside canvas_rect
+                    // so narrow 9:16 vertical canvases never overflow text outside the border.
+                    if !self.capturing_enabled && canvas_rect.width() > 64.0 {
+                        let wrap_w = layout::compute_canvas_idle_wrap_width(canvas_rect.width());
+                        let clipped = ui.painter().with_clip_rect(canvas_rect.shrink(4.0));
+
+                        let mut title_job = egui::text::LayoutJob::simple(
+                            "Preview Idle".to_owned(),
+                            egui::FontId::proportional(13.5),
+                            Color32::from_rgba_unmultiplied(
+                                theme::INK.r(),
+                                theme::INK.g(),
+                                theme::INK.b(),
+                                215,
+                            ),
+                            wrap_w,
                         );
+                        title_job.halign = egui::Align::Center;
+                        let title_galley = ui.painter().layout_job(title_job);
+
+                        let mut sub_job = egui::text::LayoutJob::simple(
+                            "Click Start Capture or drag layers on canvas".to_owned(),
+                            egui::FontId::proportional(11.5),
+                            theme::MUTED,
+                            wrap_w,
+                        );
+                        sub_job.halign = egui::Align::Center;
+                        let sub_galley = ui.painter().layout_job(sub_job);
+
+                        let gap_y = 4.0;
+                        let total_h = title_galley.size().y + gap_y + sub_galley.size().y;
+                        let top_y = canvas_rect.center().y - total_h * 0.5;
+                        let title_pos = Pos2::new(canvas_rect.center().x, top_y);
+                        let sub_pos = Pos2::new(
+                            canvas_rect.center().x,
+                            top_y + title_galley.size().y + gap_y,
+                        );
+                        clipped.galley(title_pos, title_galley, theme::INK);
+                        clipped.galley(sub_pos, sub_galley, theme::MUTED);
                     }
                 }
 
@@ -4120,6 +4685,11 @@ impl eframe::App for RustCastApp {
         }
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
         self.last_meter_tick = now;
+        let rm = self.reduced_motion;
+        self.canvas_pill_spring.step(dt_secs, rm);
+        self.canvas_aspect_spring.step(dt_secs, rm);
+        self.add_source_open_spring.step(dt_secs, rm);
+        self.add_source_tab_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
@@ -4147,13 +4717,17 @@ impl eframe::App for RustCastApp {
                 || self.is_output_active()
                 || self.dragging_layer
                 || self.thumb_rx.is_some()
+                || self.has_active_animations()
             {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {
                 // Gentle 20 Hz UI tick when idle (smooth VU audio meters + <1% CPU)
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
-        } else if self.is_output_active() || self.thumb_rx.is_some() {
+        } else if self.is_output_active()
+            || self.thumb_rx.is_some()
+            || self.has_active_animations()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         } else {
             // Gaming Mode idle: wake every 250ms only to catch hotkeys/chat (~0.0% CPU/GPU)

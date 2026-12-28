@@ -5,6 +5,7 @@ mod config;
 mod hotkeys;
 mod icons;
 mod layout;
+mod motion;
 mod theme;
 mod widgets;
 
