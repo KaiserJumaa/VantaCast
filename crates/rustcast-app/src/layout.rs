@@ -58,6 +58,28 @@ pub fn compute_canvas_idle_wrap_width(canvas_width: f32) -> f32 {
     (canvas_width - 28.0).max(40.0)
 }
 
+/// Computes matched-height side-by-side sizes `([land_w, land_h], [vert_w, vert_h])`
+/// for the Dual-Canvas viewport (Twitch 16:9 on left + TikTok 9:16 on right) so both
+/// preserve exact pixel aspect ratios, fit cleanly inside `available`, and align vertically.
+pub fn compute_dual_canvas_sizes(
+    available: [f32; 2],
+    gap: f32,
+    header_h: f32,
+    landscape_aspect: f32,
+    vertical_aspect: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let avail_w = (available[0] - gap).max(0.0);
+    let avail_h = (available[1] - header_h).max(0.0);
+    let sum_aspect = (landscape_aspect + vertical_aspect).max(0.1);
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return ([0.0, 0.0], [0.0, 0.0]);
+    }
+    let h = (avail_w / sum_aspect).min(avail_h).max(40.0);
+    let lw = h * landscape_aspect;
+    let vw = h * vertical_aspect;
+    ([lw, h], [vw, h])
+}
+
 /// Direction for keyboard focus navigation inside the Add Source picker grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridNavDir {
@@ -168,5 +190,18 @@ mod tests {
         // 1-column narrow layout
         assert_eq!(step_grid_focus(1, 4, 1, GridNavDir::Down), 2);
         assert_eq!(step_grid_focus(2, 4, 1, GridNavDir::Up), 1);
+    }
+
+    #[test]
+    fn dual_canvas_sizes_fit_side_by_side_with_matched_height_and_exact_aspect() {
+        let gap = 16.0;
+        let header_h = 26.0;
+        let ([lw, lh], [vw, vh]) =
+            compute_dual_canvas_sizes([1000.0, 460.0], gap, header_h, 16.0 / 9.0, 9.0 / 16.0);
+        assert!((lh - vh).abs() < 0.01, "heights must match: {lh} vs {vh}");
+        assert!(lw + gap + vw <= 1000.5, "total width exceeded available");
+        assert!(lh + header_h <= 460.5, "total height exceeded available");
+        assert!(((lw / lh) - (16.0 / 9.0)).abs() < 0.01);
+        assert!(((vw / vh) - (9.0 / 16.0)).abs() < 0.01);
     }
 }

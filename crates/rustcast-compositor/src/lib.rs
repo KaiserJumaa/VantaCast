@@ -1,13 +1,16 @@
-//! Dedicated `wgpu` WGSL GPU scene compositor for RustCast.
-//! Composites multiple display/window capture layers, image overlays, and solid backdrops
-//! directly on the GPU in a single render pass with rounded corners and alpha blending.
+//! Dedicated `wgpu` WGSL GPU dual-canvas scene compositor for VantaCast.
+//! Uploads each capture/overlay texture to VRAM ONCE and composites independently onto:
+//! - Landscape 16:9 canvas (Twitch / YouTube / Kick)
+//! - Vertical 9:16 canvas (TikTok Live)
+//!
+//! Supports aspect-preserving Cover/Contain framing, GPU crop, zoom, pan, rounded corners, and alpha blending.
 
 pub mod readback;
 
 pub use readback::{CanvasReadback, aligned_bytes_per_row, strip_row_padding};
 
 use bytemuck::{Pod, Zeroable};
-use rustcast_core::{Layer, LayerKind, Scene};
+use rustcast_core::{CanvasTarget, Layer, LayerKind, Scene};
 use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
@@ -20,18 +23,32 @@ pub enum CompositorError {
     ImageLoad { path: String, reason: String },
 }
 
-/// GPU uniform matching `LayerUniform` in `compositor.wgsl` (48 bytes, 16-byte aligned).
+fn target_slot_index(target: CanvasTarget) -> usize {
+    match target {
+        CanvasTarget::Landscape => 0,
+        CanvasTarget::Vertical => 1,
+    }
+}
+
+/// GPU uniform matching `LayerUniform` in `compositor.wgsl` (80 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LayerUniform {
     pub rect: [f32; 4],
+    pub uv_rect: [f32; 4],
+    pub uv_clip: [f32; 4],
     pub color: [f32; 4],
     pub params: [f32; 4],
 }
 
 impl LayerUniform {
-    pub fn from_layer(layer: &Layer, canvas_size: [u32; 2], has_texture: bool) -> Self {
-        let t = layer.transform;
+    pub fn from_layer(
+        layer: &Layer,
+        target: CanvasTarget,
+        canvas_size: [u32; 2],
+        tex_size: Option<[u32; 2]>,
+    ) -> Self {
+        let t = layer.transform_for(target);
         let cw = (canvas_size[0].max(1) as f32) * t.width.max(0.001);
         let ch = (canvas_size[1].max(1) as f32) * t.height.max(0.001);
         let aspect = (cw / ch).max(0.01);
@@ -42,7 +59,7 @@ impl LayerUniform {
             | LayerKind::WindowCapture { .. }
             | LayerKind::ImageOverlay { .. }
             | LayerKind::WebOverlay { .. } => {
-                if has_texture {
+                if tex_size.is_some() {
                     ([1.0, 1.0, 1.0, 1.0], 1.0)
                 } else {
                     // Subtle obsidian placeholder card before first frame arrives
@@ -51,8 +68,16 @@ impl LayerUniform {
             }
         };
 
+        let (uv_rect, uv_clip) = if let Some(ts) = tex_size {
+            t.compute_uv_rect(ts, [cw, ch])
+        } else {
+            ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0])
+        };
+
         Self {
             rect: [t.x, t.y, t.width, t.height],
+            uv_rect,
+            uv_clip,
             color,
             params: [use_tex, t.corner_radius, aspect, t.opacity],
         }
@@ -62,26 +87,48 @@ impl LayerUniform {
 struct LayerGpuSlot {
     texture: wgpu::Texture,
     size: [u32; 2],
-    uniform_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    // Separate uniform + bind group per canvas target (Landscape=0, Vertical=1)
+    // so both canvases can composite in a single GPU submission without races.
+    uniform_bufs: [wgpu::Buffer; 2],
+    bind_groups: [wgpu::BindGroup; 2],
 }
 
-/// Pure GPU multi-layer scene compositor targeting an offscreen `Rgba8Unorm` canvas texture.
+struct SolidGpuSlot {
+    uniform_bufs: [wgpu::Buffer; 2],
+    bind_groups: [wgpu::BindGroup; 2],
+}
+
+struct CanvasSurface {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: [u32; 2],
+}
+
+/// Pure GPU multi-layer dual-canvas scene compositor targeting independent offscreen
+/// `Rgba8Unorm` textures for Landscape (16:9) and Vertical (9:16) output.
 pub struct GpuCompositor {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     fallback_view: wgpu::TextureView,
-    output_texture: wgpu::Texture,
-    output_view: wgpu::TextureView,
-    canvas_size: [u32; 2],
+    surfaces: [CanvasSurface; 2],
     layer_slots: HashMap<u64, LayerGpuSlot>,
-    solid_slots: HashMap<u64, (wgpu::Buffer, wgpu::BindGroup)>,
+    solid_slots: HashMap<u64, SolidGpuSlot>,
 }
 
 impl GpuCompositor {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, canvas_size: [u32; 2]) -> Self {
-        let canvas_size = [canvas_size[0].max(16), canvas_size[1].max(16)];
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, landscape_size: [u32; 2]) -> Self {
+        Self::new_dual(device, queue, landscape_size, [1080, 1920])
+    }
+
+    pub fn new_dual(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        landscape_size: [u32; 2],
+        vertical_size: [u32; 2],
+    ) -> Self {
+        let l_size = [landscape_size[0].max(16), landscape_size[1].max(16)];
+        let v_size = [vertical_size[0].max(16), vertical_size[1].max(16)];
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustcast_compositor_wgsl"),
@@ -185,49 +232,72 @@ impl GpuCompositor {
         );
         let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let output_texture = create_rgba_texture(device, "rustcast_canvas_output", canvas_size, true);
-        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let l_tex = create_rgba_texture(device, "rustcast_canvas_landscape", l_size, true);
+        let l_view = l_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_tex = create_rgba_texture(device, "rustcast_canvas_vertical", v_size, true);
+        let v_view = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         Self {
             pipeline,
             bind_group_layout,
             sampler,
             fallback_view,
-            output_texture,
-            output_view,
-            canvas_size,
+            surfaces: [
+                CanvasSurface {
+                    texture: l_tex,
+                    view: l_view,
+                    size: l_size,
+                },
+                CanvasSurface {
+                    texture: v_tex,
+                    view: v_view,
+                    size: v_size,
+                },
+            ],
             layer_slots: HashMap::new(),
             solid_slots: HashMap::new(),
         }
     }
 
-    pub fn canvas_size(&self) -> [u32; 2] {
-        self.canvas_size
+    pub fn canvas_size_for(&self, target: CanvasTarget) -> [u32; 2] {
+        self.surfaces[target_slot_index(target)].size
     }
 
-    pub fn output_view(&self) -> &wgpu::TextureView {
-        &self.output_view
+    pub fn output_view_for(&self, target: CanvasTarget) -> &wgpu::TextureView {
+        &self.surfaces[target_slot_index(target)].view
     }
 
-    pub fn output_texture(&self) -> &wgpu::Texture {
-        &self.output_texture
+    pub fn output_texture_for(&self, target: CanvasTarget) -> &wgpu::Texture {
+        &self.surfaces[target_slot_index(target)].texture
     }
 
-    /// Resizes the offscreen canvas (e.g., switching 16:9 <-> 9:16). Returns true if reallocated.
-    pub fn resize_canvas(&mut self, device: &wgpu::Device, new_size: [u32; 2]) -> bool {
+    /// Resizes a specific offscreen canvas (`Landscape` or `Vertical`). Returns true if reallocated.
+    pub fn resize_canvas_for(
+        &mut self,
+        device: &wgpu::Device,
+        target: CanvasTarget,
+        new_size: [u32; 2],
+    ) -> bool {
+        let idx = target_slot_index(target);
         let clamped = [new_size[0].max(16), new_size[1].max(16)];
-        if clamped == self.canvas_size {
+        if clamped == self.surfaces[idx].size {
             return false;
         }
-        self.canvas_size = clamped;
-        self.output_texture = create_rgba_texture(device, "rustcast_canvas_output", clamped, true);
-        self.output_view = self
-            .output_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let label = match target {
+            CanvasTarget::Landscape => "rustcast_canvas_landscape",
+            CanvasTarget::Vertical => "rustcast_canvas_vertical",
+        };
+        let texture = create_rgba_texture(device, label, clamped, true);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.surfaces[idx] = CanvasSurface {
+            texture,
+            view,
+            size: clamped,
+        };
         true
     }
 
-    /// Uploads raw RGBA8 pixels for a specific layer directly to its GPU texture.
+    /// Uploads raw RGBA8 pixels for a specific layer directly to its shared GPU texture (once for both canvases!).
     pub fn upload_layer_rgba(
         &mut self,
         device: &wgpu::Device,
@@ -250,16 +320,17 @@ impl GpuCompositor {
         if needs_alloc {
             let texture = create_rgba_texture(device, "rustcast_layer_tex", [width, height], false);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let uniform_buf = create_uniform_buffer(device);
-            let bind_group =
-                create_bind_group(device, &self.bind_group_layout, &uniform_buf, &view, &self.sampler);
+            let ub0 = create_uniform_buffer(device);
+            let ub1 = create_uniform_buffer(device);
+            let bg0 = create_bind_group(device, &self.bind_group_layout, &ub0, &view, &self.sampler);
+            let bg1 = create_bind_group(device, &self.bind_group_layout, &ub1, &view, &self.sampler);
             self.layer_slots.insert(
                 layer_id,
                 LayerGpuSlot {
                     texture,
                     size: [width, height],
-                    uniform_buf,
-                    bind_group,
+                    uniform_bufs: [ub0, ub1],
+                    bind_groups: [bg0, bg1],
                 },
             );
         }
@@ -310,49 +381,90 @@ impl GpuCompositor {
         self.solid_slots.remove(&layer_id);
     }
 
-    /// Composites all visible layers in `scene` onto `output_texture` in a single GPU render pass.
-    pub fn render_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
-        // Prepare uniform buffers for every visible layer before opening the render pass.
-        let mut draw_order: Vec<(u64, bool)> = Vec::with_capacity(scene.layers.len());
-        for layer in &scene.layers {
-            if !layer.visible || layer.transform.opacity <= 0.001 {
-                continue;
-            }
-            let has_tex = self.layer_slots.contains_key(&layer.id);
-            let uniform = LayerUniform::from_layer(layer, self.canvas_size, has_tex);
-            let bytes = bytemuck::bytes_of(&uniform);
+    /// Composites `scene` onto the selected canvas targets (`render_landscape`, `render_vertical`)
+    /// in a single GPU command submission using the shared uploaded layer textures.
+    pub fn render_canvases(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        render_landscape: bool,
+        render_vertical: bool,
+    ) {
+        if !render_landscape && !render_vertical {
+            return;
+        }
 
-            if has_tex {
-                if let Some(slot) = self.layer_slots.get(&layer.id) {
-                    queue.write_buffer(&slot.uniform_buf, 0, bytes);
-                    draw_order.push((layer.id, true));
+        let mut targets = Vec::with_capacity(2);
+        if render_landscape {
+            targets.push(CanvasTarget::Landscape);
+        }
+        if render_vertical {
+            targets.push(CanvasTarget::Vertical);
+        }
+
+        let mut per_target_draws: [Vec<(u64, bool)>; 2] = [Vec::new(), Vec::new()];
+
+        for &target in &targets {
+            let slot_idx = target_slot_index(target);
+            let canvas_size = self.surfaces[slot_idx].size;
+            let draw_order = &mut per_target_draws[slot_idx];
+            draw_order.reserve(scene.layers.len());
+
+            for layer in &scene.layers {
+                let t = layer.transform_for(target);
+                if !layer.visible_for(target) || t.opacity <= 0.001 {
+                    continue;
                 }
-            } else {
-                let entry = self.solid_slots.entry(layer.id).or_insert_with(|| {
-                    let buf = create_uniform_buffer(device);
-                    let bg = create_bind_group(
-                        device,
-                        &self.bind_group_layout,
-                        &buf,
-                        &self.fallback_view,
-                        &self.sampler,
-                    );
-                    (buf, bg)
-                });
-                queue.write_buffer(&entry.0, 0, bytes);
-                draw_order.push((layer.id, false));
+                let tex_size = self.layer_slots.get(&layer.id).map(|s| s.size);
+                let uniform = LayerUniform::from_layer(layer, target, canvas_size, tex_size);
+                let bytes = bytemuck::bytes_of(&uniform);
+
+                if tex_size.is_some() {
+                    if let Some(slot) = self.layer_slots.get(&layer.id) {
+                        queue.write_buffer(&slot.uniform_bufs[slot_idx], 0, bytes);
+                        draw_order.push((layer.id, true));
+                    }
+                } else {
+                    let entry = self.solid_slots.entry(layer.id).or_insert_with(|| {
+                        let ub0 = create_uniform_buffer(device);
+                        let ub1 = create_uniform_buffer(device);
+                        let bg0 = create_bind_group(
+                            device,
+                            &self.bind_group_layout,
+                            &ub0,
+                            &self.fallback_view,
+                            &self.sampler,
+                        );
+                        let bg1 = create_bind_group(
+                            device,
+                            &self.bind_group_layout,
+                            &ub1,
+                            &self.fallback_view,
+                            &self.sampler,
+                        );
+                        SolidGpuSlot {
+                            uniform_bufs: [ub0, ub1],
+                            bind_groups: [bg0, bg1],
+                        }
+                    });
+                    queue.write_buffer(&entry.uniform_bufs[slot_idx], 0, bytes);
+                    draw_order.push((layer.id, false));
+                }
             }
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rustcast_compositor_encoder"),
+            label: Some("rustcast_dual_compositor_encoder"),
         });
 
-        {
+        for &target in &targets {
+            let slot_idx = target_slot_index(target);
+            let draw_order = &per_target_draws[slot_idx];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rustcast_compositor_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.output_view,
+                    view: &self.surfaces[slot_idx].view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -372,11 +484,15 @@ impl GpuCompositor {
             });
 
             pass.set_pipeline(&self.pipeline);
-            for (layer_id, is_textured) in &draw_order {
-                let bg = if *is_textured {
-                    self.layer_slots.get(layer_id).map(|s| &s.bind_group)
+            for &(layer_id, is_textured) in draw_order {
+                let bg = if is_textured {
+                    self.layer_slots
+                        .get(&layer_id)
+                        .map(|s| &s.bind_groups[slot_idx])
                 } else {
-                    self.solid_slots.get(layer_id).map(|(_, bg)| bg)
+                    self.solid_slots
+                        .get(&layer_id)
+                        .map(|s| &s.bind_groups[slot_idx])
                 };
                 if let Some(bind_group) = bg {
                     pass.set_bind_group(0, bind_group, &[]);
@@ -457,36 +573,42 @@ mod tests {
     use rustcast_core::LayerTransform;
 
     #[test]
-    fn layer_uniform_matches_wgsl_48_byte_alignment() {
-        assert_eq!(std::mem::size_of::<LayerUniform>(), 48);
+    fn layer_uniform_matches_wgsl_80_byte_alignment() {
+        assert_eq!(std::mem::size_of::<LayerUniform>(), 80);
     }
 
     #[test]
-    fn layer_uniform_sets_texture_and_solid_flags_accurately() {
-        let solid = Layer {
-            id: 1,
-            name: "BG".to_owned(),
-            kind: LayerKind::SolidColor {
-                rgba: [0.2, 0.3, 0.4, 1.0],
-            },
-            transform: LayerTransform::fullscreen(),
-            visible: true,
-            locked: false,
-        };
-        let u_solid = LayerUniform::from_layer(&solid, [1920, 1080], false);
-        assert_eq!(u_solid.params[0], 0.0);
-        assert_eq!(u_solid.color, [0.2, 0.3, 0.4, 1.0]);
-
+    fn layer_uniform_computes_aspect_safe_uvs_for_16_by_9_on_9_by_16_vertical() {
         let display = Layer {
             id: 2,
             name: "Monitor".to_owned(),
             kind: LayerKind::DisplayCapture { monitor_index: 0 },
             transform: LayerTransform::fullscreen(),
+            vertical_transform: None,
             visible: true,
+            visible_vertical: true,
             locked: false,
         };
-        let u_tex = LayerUniform::from_layer(&display, [1920, 1080], true);
-        assert_eq!(u_tex.params[0], 1.0);
-        assert!((u_tex.params[2] - (1920.0 / 1080.0)).abs() < 0.01);
+        let u_land = LayerUniform::from_layer(
+            &display,
+            CanvasTarget::Landscape,
+            [1920, 1080],
+            Some([1920, 1080]),
+        );
+        assert_eq!(u_land.params[0], 1.0);
+        assert!((u_land.uv_rect[2] - 1.0).abs() < 0.001);
+        assert!((u_land.uv_rect[3] - 1.0).abs() < 0.001);
+
+        // On 9:16 vertical, 1920x1080 source uses centered ~0.3164 horizontal UV span (zero squishing!)
+        let u_vert = LayerUniform::from_layer(
+            &display,
+            CanvasTarget::Vertical,
+            [1080, 1920],
+            Some([1920, 1080]),
+        );
+        assert_eq!(u_vert.params[0], 1.0);
+        let expected_u_span = (1080.0 / 1920.0) / (1920.0 / 1080.0);
+        assert!((u_vert.uv_rect[2] - expected_u_span).abs() < 0.002);
+        assert!((u_vert.uv_rect[3] - 1.0).abs() < 0.001);
     }
 }

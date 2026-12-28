@@ -30,8 +30,9 @@ use rustcast_chat::{
 };
 use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
-    CanvasPreset, CaptureSource, FrameConsumer, LatestFrameMailbox, Layer, LayerKind,
-    LayerTransform, MasterClock, PipelineMetrics, Scene,
+    CanvasPreset, CanvasTarget, CaptureSource, FrameConsumer, LandscapeResolution,
+    LatestFrameMailbox, Layer, LayerFitMode, LayerKind, LayerTransform, MasterClock,
+    PipelineMetrics, Scene, VerticalResolution,
 };
 use rustcast_encode::{Mp4EncoderConfig, detect_hardware_h264_encoder};
 use rustcast_extensions::{
@@ -101,16 +102,34 @@ impl AddSourceTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewportMode {
+    Dual,
+    LandscapeOnly,
+    VerticalOnly,
+}
+
+impl ViewportMode {
+    const fn index(self) -> usize {
+        match self {
+            Self::Dual => 0,
+            Self::LandscapeOnly => 1,
+            Self::VerticalOnly => 2,
+        }
+    }
+
+    const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::LandscapeOnly,
+            2 => Self::VerticalOnly,
+            _ => Self::Dual,
+        }
+    }
+}
+
 fn canvas_preset_aspect(preset: CanvasPreset) -> f32 {
     let dim = preset.dimensions();
     dim[0] as f32 / dim[1] as f32
-}
-
-fn canvas_preset_index(preset: CanvasPreset) -> usize {
-    match preset {
-        CanvasPreset::Landscape16x9 => 0,
-        CanvasPreset::Vertical9x16 => 1,
-    }
 }
 
 fn stream_platform_color(platform: StreamPlatform) -> Color32 {
@@ -128,16 +147,23 @@ pub struct RustCastApp {
     windows: Vec<WindowTarget>,
     selected_monitor: usize,
 
-    // GPU Scene Compositor + registered egui native texture + non-blocking readback
+    // Dual-Canvas GPU Scene Compositor (16:9 Twitch + 9:16 TikTok sharing 1 VRAM upload)
     wgpu_state: Option<RenderState>,
     compositor: Option<GpuCompositor>,
-    compositor_tex_id: Option<TextureId>,
-    canvas_readback: Option<CanvasReadback>,
-    readback_scratch: Vec<u8>,
-    canvas_preset: CanvasPreset,
+    compositor_tex_landscape: Option<TextureId>,
+    compositor_tex_vertical: Option<TextureId>,
+    landscape_readback: Option<CanvasReadback>,
+    vertical_readback: Option<CanvasReadback>,
+    readback_scratch_landscape: Vec<u8>,
+    readback_scratch_vertical: Vec<u8>,
+    landscape_res: LandscapeResolution,
+    vertical_res: VerticalResolution,
+    output_fps: u32,
+    viewport_mode: ViewportMode,
+    active_canvas: CanvasTarget,
     canvas_dirty: bool,
 
-    // Hardware Recording, Save Last 30s Clip & Multi-Stream RTMP/RTMPS
+    // Hardware Recording, Save Last 30s Clip & Dual-Canvas Multi-Stream RTMP/RTMPS
     master_clock: MasterClock,
     hw_encoder_name: String,
     recordings_dir: PathBuf,
@@ -148,8 +174,10 @@ pub struct RustCastApp {
     replay_temp_path: Option<PathBuf>,
     stream_targets: Vec<StreamTarget>,
     stream_bitrate_kbps: u32,
-    stream_session: Option<MultiStreamSession>,
-    stream_audio_sink_id: Option<u64>,
+    stream_session_landscape: Option<MultiStreamSession>,
+    stream_audio_sink_landscape: Option<u64>,
+    stream_session_vertical: Option<MultiStreamSession>,
+    stream_audio_sink_vertical: Option<u64>,
     show_stream_keys: bool,
     next_target_id: u64,
 
@@ -198,12 +226,22 @@ pub struct RustCastApp {
     web_overlay_tx: Sender<WebOverlayFrame>,
     web_overlay_rx: Receiver<WebOverlayFrame>,
 
-    // Motion & Reduced Motion accessibility state (21ar/open-ui Edits 1125356806 + Linear 1379141033)
+    // Motion & Reduced Motion accessibility state (21ar/open-ui Edits 1125356806 + 1902100962 + Linear 1379141033)
     reduced_motion: bool,
-    canvas_pill_spring: Spring1D,
+    viewport_mode_spring: Spring1D,
     canvas_aspect_spring: Spring1D,
     add_source_open_spring: Spring1D,
     add_source_tab_spring: Spring1D,
+    show_output_popover: bool,
+    output_popover_anchor: Pos2,
+    output_popover_spring: Spring1D,
+    output_lres_spring: Spring1D,
+    output_vres_spring: Spring1D,
+    output_fps_spring: Spring1D,
+    show_framing_popover: bool,
+    framing_popover_anchor: Pos2,
+    framing_popover_spring: Spring1D,
+    framing_fit_spring: Spring1D,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -310,23 +348,65 @@ impl RustCastApp {
             }
         }
 
-        let canvas_preset = saved_cfg
+        let landscape_res = saved_cfg
+            .as_ref()
+            .map(|c| c.landscape_res)
+            .unwrap_or(LandscapeResolution::P1080);
+        let vertical_res = saved_cfg
+            .as_ref()
+            .map(|c| c.vertical_res)
+            .unwrap_or(VerticalResolution::P1080);
+        let output_fps = saved_cfg
+            .as_ref()
+            .map(|c| if c.output_fps == 30 { 30 } else { 60 })
+            .unwrap_or(60);
+        let dual_canvas_view = saved_cfg
+            .as_ref()
+            .map(|c| c.dual_canvas_view)
+            .unwrap_or(true);
+        let saved_preset = saved_cfg
             .as_ref()
             .map(|c| c.canvas_preset)
             .unwrap_or(CanvasPreset::Landscape16x9);
+        let viewport_mode = if dual_canvas_view {
+            ViewportMode::Dual
+        } else if saved_preset == CanvasPreset::Vertical9x16 {
+            ViewportMode::VerticalOnly
+        } else {
+            ViewportMode::LandscapeOnly
+        };
+        let active_canvas = if viewport_mode == ViewportMode::VerticalOnly {
+            CanvasTarget::Vertical
+        } else {
+            CanvasTarget::Landscape
+        };
+
         let wgpu_state = cc.wgpu_render_state.clone();
-        let (compositor, compositor_tex_id, canvas_readback) = if let Some(state) = &wgpu_state {
-            let dim = canvas_preset.dimensions();
-            let comp = GpuCompositor::new(&state.device, &state.queue, dim);
-            let tex_id = state.renderer.write().register_native_texture(
+        let (
+            compositor,
+            compositor_tex_landscape,
+            compositor_tex_vertical,
+            landscape_readback,
+            vertical_readback,
+        ) = if let Some(state) = &wgpu_state {
+            let l_dim = landscape_res.dimensions();
+            let v_dim = vertical_res.dimensions();
+            let comp = GpuCompositor::new_dual(&state.device, &state.queue, l_dim, v_dim);
+            let tex_l = state.renderer.write().register_native_texture(
                 &state.device,
-                comp.output_view(),
+                comp.output_view_for(CanvasTarget::Landscape),
                 wgpu::FilterMode::Linear,
             );
-            let rb = CanvasReadback::new(&state.device, dim);
-            (Some(comp), Some(tex_id), Some(rb))
+            let tex_v = state.renderer.write().register_native_texture(
+                &state.device,
+                comp.output_view_for(CanvasTarget::Vertical),
+                wgpu::FilterMode::Linear,
+            );
+            let rb_l = CanvasReadback::new(&state.device, l_dim);
+            let rb_v = CanvasReadback::new(&state.device, v_dim);
+            (Some(comp), Some(tex_l), Some(tex_v), Some(rb_l), Some(rb_v))
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         };
 
         let default_scenes = vec![
@@ -338,7 +418,9 @@ impl RustCastApp {
                     name: "Primary Display".to_owned(),
                     kind: LayerKind::DisplayCapture { monitor_index: 0 },
                     transform: LayerTransform::fullscreen(),
+                    vertical_transform: None,
                     visible: true,
+                    visible_vertical: true,
                     locked: false,
                 }],
             },
@@ -353,22 +435,19 @@ impl RustCastApp {
                             rgba: [0.06, 0.08, 0.12, 1.0],
                         },
                         transform: LayerTransform::fullscreen(),
+                        vertical_transform: None,
                         visible: true,
+                        visible_vertical: true,
                         locked: true,
                     },
                     Layer {
                         id: 21,
                         name: "Display PiP".to_owned(),
                         kind: LayerKind::DisplayCapture { monitor_index: 0 },
-                        transform: LayerTransform {
-                            x: 0.06,
-                            y: 0.10,
-                            width: 0.62,
-                            height: 0.62,
-                            opacity: 1.0,
-                            corner_radius: 0.03,
-                        },
+                        transform: LayerTransform::from_box(0.06, 0.10, 0.62, 0.62, 1.0, 0.03),
+                        vertical_transform: None,
                         visible: true,
+                        visible_vertical: true,
                         locked: false,
                     },
                 ],
@@ -383,7 +462,9 @@ impl RustCastApp {
                         rgba: [0.05, 0.07, 0.11, 1.0],
                     },
                     transform: LayerTransform::fullscreen(),
+                    vertical_transform: None,
                     visible: true,
+                    visible_vertical: true,
                     locked: true,
                 }],
             },
@@ -397,7 +478,9 @@ impl RustCastApp {
                         rgba: [0.08, 0.07, 0.09, 1.0],
                     },
                     transform: LayerTransform::fullscreen(),
+                    vertical_transform: None,
                     visible: true,
+                    visible_vertical: true,
                     locked: true,
                 }],
             },
@@ -429,6 +512,7 @@ impl RustCastApp {
                 ingest_url: StreamPlatform::Twitch.default_ingest_url().to_owned(),
                 stream_key: String::new(),
                 enabled: true,
+                canvas: CanvasTarget::Landscape,
             },
             StreamTarget {
                 id: 2,
@@ -437,6 +521,7 @@ impl RustCastApp {
                 ingest_url: StreamPlatform::TikTok.default_ingest_url().to_owned(),
                 stream_key: String::new(),
                 enabled: false,
+                canvas: CanvasTarget::Vertical,
             },
             StreamTarget {
                 id: 3,
@@ -445,6 +530,7 @@ impl RustCastApp {
                 ingest_url: StreamPlatform::YouTube.default_ingest_url().to_owned(),
                 stream_key: String::new(),
                 enabled: false,
+                canvas: CanvasTarget::Landscape,
             },
             StreamTarget {
                 id: 4,
@@ -453,6 +539,7 @@ impl RustCastApp {
                 ingest_url: StreamPlatform::Kick.default_ingest_url().to_owned(),
                 stream_key: String::new(),
                 enabled: false,
+                canvas: CanvasTarget::Landscape,
             },
         ];
         let stream_targets: Vec<StreamTarget> = match &saved_cfg {
@@ -508,10 +595,17 @@ impl RustCastApp {
             selected_monitor: 0,
             wgpu_state,
             compositor,
-            compositor_tex_id,
-            canvas_readback,
-            readback_scratch: Vec::new(),
-            canvas_preset,
+            compositor_tex_landscape,
+            compositor_tex_vertical,
+            landscape_readback,
+            vertical_readback,
+            readback_scratch_landscape: Vec::new(),
+            readback_scratch_vertical: Vec::new(),
+            landscape_res,
+            vertical_res,
+            output_fps,
+            viewport_mode,
+            active_canvas,
             canvas_dirty: true,
             master_clock,
             hw_encoder_name,
@@ -523,8 +617,10 @@ impl RustCastApp {
             replay_temp_path: None,
             stream_targets,
             stream_bitrate_kbps,
-            stream_session: None,
-            stream_audio_sink_id: None,
+            stream_session_landscape: None,
+            stream_audio_sink_landscape: None,
+            stream_session_vertical: None,
+            stream_audio_sink_vertical: None,
             show_stream_keys: false,
             next_target_id,
             show_settings_modal: false,
@@ -566,16 +662,35 @@ impl RustCastApp {
                 .as_ref()
                 .map(|c| c.reduced_motion)
                 .unwrap_or_else(os_prefers_reduced_motion),
-            canvas_pill_spring: Spring1D::new(
-                canvas_preset_index(canvas_preset) as f32,
+            viewport_mode_spring: Spring1D::new(
+                viewport_mode.index() as f32,
                 SpringConfig::snappy(),
             ),
             canvas_aspect_spring: Spring1D::new(
-                canvas_preset_aspect(canvas_preset),
+                canvas_preset_aspect(saved_preset),
                 SpringConfig::snappy(),
             ),
             add_source_open_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             add_source_tab_spring: Spring1D::new(0.0, SpringConfig::snappy()),
+            show_output_popover: false,
+            output_popover_anchor: Pos2::new(420.0, 46.0),
+            output_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            output_lres_spring: Spring1D::new(
+                landscape_res.index() as f32,
+                SpringConfig::snappy(),
+            ),
+            output_vres_spring: Spring1D::new(
+                vertical_res.index() as f32,
+                SpringConfig::snappy(),
+            ),
+            output_fps_spring: Spring1D::new(
+                if output_fps == 60 { 1.0 } else { 0.0 },
+                SpringConfig::snappy(),
+            ),
+            show_framing_popover: false,
+            framing_popover_anchor: Pos2::new(260.0, 90.0),
+            framing_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            framing_fit_spring: Spring1D::new(0.0, SpringConfig::snappy()),
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -662,8 +777,17 @@ impl RustCastApp {
     }
 
     fn save_studio_config(&self) -> Result<(), String> {
+        let legacy_preset = if self.viewport_mode == ViewportMode::VerticalOnly {
+            CanvasPreset::Vertical9x16
+        } else {
+            CanvasPreset::Landscape16x9
+        };
         let cfg = StudioConfig {
-            canvas_preset: self.canvas_preset,
+            canvas_preset: legacy_preset,
+            landscape_res: self.landscape_res,
+            vertical_res: self.vertical_res,
+            output_fps: self.output_fps,
+            dual_canvas_view: self.viewport_mode == ViewportMode::Dual,
             show_creator_rail: self.show_creator_rail,
             hotkeys_enabled: self.hotkeys.is_enabled(),
             stream_bitrate_kbps: self.stream_bitrate_kbps,
@@ -802,47 +926,125 @@ impl RustCastApp {
         self.input_devices = list_devices(AudioDeviceKind::InputMic).unwrap_or_default();
     }
 
-    fn set_canvas_preset(&mut self, preset: CanvasPreset) {
-        if self.canvas_preset == preset {
+    fn canvas_dimensions(&self, target: CanvasTarget) -> [u32; 2] {
+        match target {
+            CanvasTarget::Landscape => self.landscape_res.dimensions(),
+            CanvasTarget::Vertical => self.vertical_res.dimensions(),
+        }
+    }
+
+    fn set_viewport_mode(&mut self, mode: ViewportMode) {
+        self.viewport_mode = mode;
+        self.viewport_mode_spring
+            .set_target(mode.index() as f32, self.reduced_motion);
+        match mode {
+            ViewportMode::LandscapeOnly => {
+                self.active_canvas = CanvasTarget::Landscape;
+                self.canvas_aspect_spring
+                    .set_target(16.0 / 9.0, self.reduced_motion);
+            }
+            ViewportMode::VerticalOnly => {
+                self.active_canvas = CanvasTarget::Vertical;
+                self.canvas_aspect_spring
+                    .set_target(9.0 / 16.0, self.reduced_motion);
+            }
+            ViewportMode::Dual => {}
+        }
+        self.canvas_dirty = true;
+    }
+
+    fn set_landscape_resolution(&mut self, res: LandscapeResolution) {
+        if self.landscape_res == res {
             return;
         }
         if self.is_output_active() {
-            self.toast("Stop Streaming / Recording / Save Last 30s before switching canvas size");
+            self.toast("Stop Streaming / Recording / Save Last 30s before changing resolution");
             return;
         }
-        self.canvas_preset = preset;
-        self.canvas_pill_spring
-            .set_target(canvas_preset_index(preset) as f32, self.reduced_motion);
-        self.canvas_aspect_spring
-            .set_target(canvas_preset_aspect(preset), self.reduced_motion);
+        self.landscape_res = res;
+        self.output_lres_spring
+            .set_target(res.index() as f32, self.reduced_motion);
         self.canvas_dirty = true;
+        let dim = res.dimensions();
         if let (Some(state), Some(comp), Some(tex_id)) = (
             &self.wgpu_state,
             &mut self.compositor,
-            self.compositor_tex_id,
-        ) && comp.resize_canvas(&state.device, preset.dimensions())
+            self.compositor_tex_landscape,
+        ) && comp.resize_canvas_for(&state.device, CanvasTarget::Landscape, dim)
         {
             state
                 .renderer
                 .write()
                 .update_egui_texture_from_wgpu_texture(
                     &state.device,
-                    comp.output_view(),
+                    comp.output_view_for(CanvasTarget::Landscape),
                     wgpu::FilterMode::Linear,
                     tex_id,
                 );
-            self.canvas_readback = Some(CanvasReadback::new(&state.device, preset.dimensions()));
+            self.landscape_readback = Some(CanvasReadback::new(&state.device, dim));
         }
+    }
+
+    fn set_vertical_resolution(&mut self, res: VerticalResolution) {
+        if self.vertical_res == res {
+            return;
+        }
+        if self.is_output_active() {
+            self.toast("Stop Streaming / Recording / Save Last 30s before changing resolution");
+            return;
+        }
+        self.vertical_res = res;
+        self.output_vres_spring
+            .set_target(res.index() as f32, self.reduced_motion);
+        self.canvas_dirty = true;
+        let dim = res.dimensions();
+        if let (Some(state), Some(comp), Some(tex_id)) = (
+            &self.wgpu_state,
+            &mut self.compositor,
+            self.compositor_tex_vertical,
+        ) && comp.resize_canvas_for(&state.device, CanvasTarget::Vertical, dim)
+        {
+            state
+                .renderer
+                .write()
+                .update_egui_texture_from_wgpu_texture(
+                    &state.device,
+                    comp.output_view_for(CanvasTarget::Vertical),
+                    wgpu::FilterMode::Linear,
+                    tex_id,
+                );
+            self.vertical_readback = Some(CanvasReadback::new(&state.device, dim));
+        }
+    }
+
+    fn set_output_fps(&mut self, fps: u32) {
+        let fps = if fps == 30 { 30 } else { 60 };
+        if self.output_fps == fps {
+            return;
+        }
+        if self.is_output_active() {
+            self.toast("Stop Streaming / Recording / Save Last 30s before changing FPS");
+            return;
+        }
+        self.output_fps = fps;
+        self.output_fps_spring.set_target(
+            if fps == 60 { 1.0 } else { 0.0 },
+            self.reduced_motion,
+        );
+    }
+
+    fn is_streaming(&self) -> bool {
+        self.stream_session_landscape.is_some() || self.stream_session_vertical.is_some()
     }
 
     fn is_output_active(&self) -> bool {
         self.recording_session.is_some()
             || self.replay_session.is_some()
-            || self.stream_session.is_some()
+            || self.is_streaming()
     }
 
     fn start_stream(&mut self) {
-        if self.stream_session.is_some() {
+        if self.is_streaming() {
             return;
         }
 
@@ -864,57 +1066,124 @@ impl RustCastApp {
             self.start_capture();
         }
 
-        let dim = self.canvas_preset.dimensions();
-        let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
-        cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
+        let landscape_targets: Vec<StreamTarget> = enabled_ready
+            .iter()
+            .filter(|t| t.canvas == CanvasTarget::Landscape)
+            .cloned()
+            .collect();
+        let vertical_targets: Vec<StreamTarget> = enabled_ready
+            .iter()
+            .filter(|t| t.canvas == CanvasTarget::Vertical)
+            .cloned()
+            .collect();
 
-        let (sink_id, audio_rx) = match &self.audio_mixer {
-            Some(m) => {
-                let (id, rx) = m.attach_sink();
-                (Some(id), Some(rx))
-            }
-            None => (None, None),
-        };
+        let mut started_platforms = 0usize;
+        let mut encoders_started = 0usize;
 
-        let target_count = enabled_ready.len();
-        match MultiStreamSession::start(enabled_ready, cfg, audio_rx) {
-            Ok(session) => {
-                self.stream_audio_sink_id = sink_id;
-                self.stream_session = Some(session);
-                self.toast(format!(
-                    "Multi-stream started ({} platform{})",
-                    target_count,
-                    if target_count == 1 { "" } else { "s" }
-                ));
-                self.push_activity(UnifiedActivityEvent {
-                    platform: ChatPlatform::System,
-                    kind: ActivityKind::System,
-                    user: "Stream".to_owned(),
-                    action: format!(
-                        "Went live to {} platform{} (single hardware encode)",
-                        target_count,
-                        if target_count == 1 { "" } else { "s" }
-                    ),
-                    age: "now".to_owned(),
-                });
-            }
-            Err(err) => {
-                if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
-                    m.detach_sink(id);
+        if !landscape_targets.is_empty() {
+            let dim = self.landscape_res.dimensions();
+            let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
+            cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
+            let (sink_id, audio_rx) = match &self.audio_mixer {
+                Some(m) => {
+                    let (id, rx) = m.attach_sink();
+                    (Some(id), Some(rx))
                 }
-                self.capture_error = Some(format!("Stream start failed: {err}"));
+                None => (None, None),
+            };
+            let n = landscape_targets.len();
+            match MultiStreamSession::start(landscape_targets, cfg, audio_rx) {
+                Ok(session) => {
+                    self.stream_audio_sink_landscape = sink_id;
+                    self.stream_session_landscape = Some(session);
+                    started_platforms += n;
+                    encoders_started += 1;
+                }
+                Err(err) => {
+                    if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                        m.detach_sink(id);
+                    }
+                    self.capture_error = Some(format!("16:9 stream start failed: {err}"));
+                }
             }
+        }
+
+        if !vertical_targets.is_empty() {
+            let dim = self.vertical_res.dimensions();
+            let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
+            cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
+            let (sink_id, audio_rx) = match &self.audio_mixer {
+                Some(m) => {
+                    let (id, rx) = m.attach_sink();
+                    (Some(id), Some(rx))
+                }
+                None => (None, None),
+            };
+            let n = vertical_targets.len();
+            match MultiStreamSession::start(vertical_targets, cfg, audio_rx) {
+                Ok(session) => {
+                    self.stream_audio_sink_vertical = sink_id;
+                    self.stream_session_vertical = Some(session);
+                    started_platforms += n;
+                    encoders_started += 1;
+                }
+                Err(err) => {
+                    if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                        m.detach_sink(id);
+                    }
+                    self.capture_error = Some(format!("9:16 vertical stream start failed: {err}"));
+                }
+            }
+        }
+
+        if started_platforms > 0 {
+            let mode_note = if encoders_started == 2 {
+                "Dual Output: separate 16:9 + 9:16 hardware encodes"
+            } else {
+                "single hardware encode"
+            };
+            self.toast(format!(
+                "Multi-stream live ({} platform{}, {})",
+                started_platforms,
+                if started_platforms == 1 { "" } else { "s" },
+                if encoders_started == 2 { "Dual 16:9 + 9:16" } else { "Single Canvas" }
+            ));
+            self.push_activity(UnifiedActivityEvent {
+                platform: ChatPlatform::System,
+                kind: ActivityKind::System,
+                user: "Stream".to_owned(),
+                action: format!(
+                    "Went live to {} platform{} ({})",
+                    started_platforms,
+                    if started_platforms == 1 { "" } else { "s" },
+                    mode_note
+                ),
+                age: "now".to_owned(),
+            });
         }
     }
 
     fn stop_stream(&mut self) {
-        if let Some(id) = self.stream_audio_sink_id.take()
+        if let Some(id) = self.stream_audio_sink_landscape.take()
             && let Some(mixer) = &self.audio_mixer
         {
             mixer.detach_sink(id);
         }
-        if let Some(session) = self.stream_session.take() {
+        if let Some(id) = self.stream_audio_sink_vertical.take()
+            && let Some(mixer) = &self.audio_mixer
+        {
+            mixer.detach_sink(id);
+        }
+        let mut stopped = false;
+        if let Some(session) = self.stream_session_landscape.take() {
             session.stop();
+            stopped = true;
+        }
+        if let Some(session) = self.stream_session_vertical.take() {
+            session.stop();
+            stopped = true;
+        }
+        if stopped {
             self.toast("Stream ended");
             self.push_activity(UnifiedActivityEvent {
                 platform: ChatPlatform::System,
@@ -976,8 +1245,8 @@ impl RustCastApp {
         if !self.capturing_enabled {
             self.start_capture();
         }
-        let dim = self.canvas_preset.dimensions();
-        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
+        let dim = self.landscape_res.dimensions();
+        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
         let out_path = make_timestamped_mp4_path(&self.recordings_dir, "vantacast");
         let (sink_id, audio_rx) = match &self.audio_mixer {
             Some(m) => {
@@ -1042,8 +1311,8 @@ impl RustCastApp {
         if !self.capturing_enabled {
             self.start_capture();
         }
-        let dim = self.canvas_preset.dimensions();
-        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], 60);
+        let dim = self.landscape_res.dimensions();
+        let cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
         let temp_path = make_timestamped_mp4_path(&self.recordings_dir, ".clip_buf");
         let (sink_id, audio_rx) = match &self.audio_mixer {
             Some(m) => {
@@ -1370,37 +1639,86 @@ impl RustCastApp {
             any_frame_updated = true;
         }
 
-        // Composite onto GPU canvas ONLY when a frame arrived, a layer/scene changed, or output is active
+        let need_landscape = self.viewport_mode != ViewportMode::VerticalOnly
+            || self.recording_session.is_some()
+            || self.replay_session.is_some()
+            || self.stream_session_landscape.is_some();
+        let need_vertical = self.viewport_mode != ViewportMode::LandscapeOnly
+            || self.stream_session_vertical.is_some();
+
+        // Composite onto active GPU canvas(es) ONLY when a frame arrived, a layer/scene changed, or output is active
         if any_frame_updated || self.canvas_dirty || self.dragging_layer || output_active {
             if let Some(scene) = self.scenes.get(self.active_scene) {
-                comp.render_scene(&state.device, &state.queue, scene);
+                comp.render_canvases(
+                    &state.device,
+                    &state.queue,
+                    scene,
+                    need_landscape,
+                    need_vertical,
+                );
             }
             self.canvas_dirty = false;
         }
 
-        // Non-blocking double-buffered GPU readback when recording or replay buffer is active
-        if output_active
-            && let Some(rb) = &mut self.canvas_readback
+        // Non-blocking double-buffered GPU readback for Landscape (Recording, Save Last 30s, Twitch/YT/Kick RTMP)
+        let need_landscape_readback = self.recording_session.is_some()
+            || self.replay_session.is_some()
+            || self.stream_session_landscape.is_some();
+        if need_landscape_readback
+            && let Some(rb) = &mut self.landscape_readback
         {
             let pts_us = self.master_clock.now_pts_us();
             if let Some(([w, h], frame_pts)) = rb.step(
                 &state.device,
                 &state.queue,
-                comp.output_texture(),
+                comp.output_texture_for(CanvasTarget::Landscape),
                 pts_us,
-                &mut self.readback_scratch,
+                &mut self.readback_scratch_landscape,
             ) {
                 if let Some(rec) = &self.recording_session {
-                    rec.push_video_frame(w, h, frame_pts, self.readback_scratch.clone());
+                    rec.push_video_frame(
+                        w,
+                        h,
+                        frame_pts,
+                        self.readback_scratch_landscape.clone(),
+                    );
                 }
                 if let Some(rep) = &self.replay_session {
-                    rep.push_video_frame(w, h, frame_pts, self.readback_scratch.clone());
+                    rep.push_video_frame(
+                        w,
+                        h,
+                        frame_pts,
+                        self.readback_scratch_landscape.clone(),
+                    );
                 }
-                if let Some(stream) = &self.stream_session {
-                    stream.try_submit_video_frame(w, h, frame_pts, &self.readback_scratch);
+                if let Some(stream) = &self.stream_session_landscape {
+                    stream.try_submit_video_frame(
+                        w,
+                        h,
+                        frame_pts,
+                        &self.readback_scratch_landscape,
+                    );
                 }
             }
+        }
 
+        // Non-blocking double-buffered GPU readback for Vertical 9:16 (TikTok Live RTMP)
+        if let Some(stream_v) = &self.stream_session_vertical
+            && let Some(rb) = &mut self.vertical_readback
+        {
+            let pts_us = self.master_clock.now_pts_us();
+            if let Some(([w, h], frame_pts)) = rb.step(
+                &state.device,
+                &state.queue,
+                comp.output_texture_for(CanvasTarget::Vertical),
+                pts_us,
+                &mut self.readback_scratch_vertical,
+            ) {
+                stream_v.try_submit_video_frame(w, h, frame_pts, &self.readback_scratch_vertical);
+            }
+        }
+
+        if output_active {
             // Auto-roll replay buffer every 60s so temp disk usage stays tiny (~60 MB max)
             let should_roll = self
                 .replay_session
@@ -1442,10 +1760,16 @@ impl RustCastApp {
     }
 
     fn has_active_animations(&self) -> bool {
-        !self.canvas_pill_spring.is_settled()
+        !self.viewport_mode_spring.is_settled()
             || !self.canvas_aspect_spring.is_settled()
             || !self.add_source_open_spring.is_settled()
             || !self.add_source_tab_spring.is_settled()
+            || !self.output_popover_spring.is_settled()
+            || !self.output_lres_spring.is_settled()
+            || !self.output_vres_spring.is_settled()
+            || !self.output_fps_spring.is_settled()
+            || !self.framing_popover_spring.is_settled()
+            || !self.framing_fit_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -1519,18 +1843,37 @@ impl RustCastApp {
                     icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
                     ui.label(RichText::new("VantaCast").strong().size(15.0).color(theme::INK));
 
-                    if let Some(stream) = &self.stream_session {
-                        let st = stream.stats();
-                        let secs_total = st.elapsed_secs as u32;
-                        let live_n = st
-                            .targets
-                            .iter()
-                            .filter(|t| t.state == TargetState::Live)
-                            .count();
-                        let total_n = st.targets.len();
+                    if self.is_streaming() {
+                        let mut live_n = 0usize;
+                        let mut total_n = 0usize;
+                        let mut secs_total = 0u32;
+                        for sess in [
+                            self.stream_session_landscape.as_ref(),
+                            self.stream_session_vertical.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            let st = sess.stats();
+                            secs_total = secs_total.max(st.elapsed_secs as u32);
+                            total_n += st.targets.len();
+                            live_n += st
+                                .targets
+                                .iter()
+                                .filter(|t| t.state == TargetState::Live)
+                                .count();
+                        }
+                        let dual_tag = if self.stream_session_landscape.is_some()
+                            && self.stream_session_vertical.is_some()
+                        {
+                            "DUAL "
+                        } else {
+                            ""
+                        };
                         let pill_text = if live_n > 0 {
                             format!(
-                                "LIVE {}/{} · {:02}:{:02}",
+                                "{}LIVE {}/{} · {:02}:{:02}",
+                                dual_tag,
                                 live_n,
                                 total_n,
                                 secs_total / 60,
@@ -1538,7 +1881,8 @@ impl RustCastApp {
                             )
                         } else {
                             format!(
-                                "CONNECTING ({}) · {:02}:{:02}",
+                                "{}CONNECTING ({}) · {:02}:{:02}",
+                                dual_tag,
                                 total_n,
                                 secs_total / 60,
                                 secs_total % 60
@@ -1675,25 +2019,55 @@ impl RustCastApp {
                         self.toast("Refreshed displays, windows, and audio devices");
                     }
 
-                    // 16:9 / 9:16 Vertical Canvas segmented control (adapted from Edits 1125356806)
+                    // Dual / 16:9 / 9:16 Viewport Switcher + Live Output Resolution Badge (Edits 1125356806)
                     ui.add_space(4.0);
-                    let selected_canvas_idx = canvas_preset_index(self.canvas_preset);
                     if let Some(chosen_idx) = widgets::segmented_control(
                         ui,
-                        "canvas_aspect_seg",
+                        "viewport_mode_seg",
                         Some(IconKind::Monitor),
-                        &["16:9", "9:16"],
-                        selected_canvas_idx,
-                        self.canvas_pill_spring.value,
+                        &["Dual", "16:9", "9:16"],
+                        self.viewport_mode.index(),
+                        self.viewport_mode_spring.value,
                         28.0,
-                        46.0,
+                        42.0,
                     ) {
-                        let next_preset = if chosen_idx == 1 {
-                            CanvasPreset::Vertical9x16
-                        } else {
-                            CanvasPreset::Landscape16x9
-                        };
-                        self.set_canvas_preset(next_preset);
+                        self.set_viewport_mode(ViewportMode::from_index(chosen_idx));
+                    }
+
+                    ui.add_space(2.0);
+                    let badge_label = match self.viewport_mode {
+                        ViewportMode::Dual => format!(
+                            "{}/{} · {}p",
+                            self.landscape_res.short_label(),
+                            self.vertical_res.short_label(),
+                            self.output_fps
+                        ),
+                        ViewportMode::LandscapeOnly => format!(
+                            "{} {} FPS",
+                            self.landscape_res.short_label(),
+                            self.output_fps
+                        ),
+                        ViewportMode::VerticalOnly => format!(
+                            "{} {} FPS",
+                            self.vertical_res.short_label(),
+                            self.output_fps
+                        ),
+                    };
+                    let out_btn = widgets::top_pill_button(
+                        ui,
+                        IconKind::Gear,
+                        &badge_label,
+                        self.show_output_popover.then_some(theme::ACCENT),
+                    )
+                    .on_hover_text("Customize 16:9 & 9:16 output resolution and frame rate");
+                    if out_btn.clicked() {
+                        self.output_popover_anchor =
+                            Pos2::new(out_btn.rect.left(), out_btn.rect.bottom() + 6.0);
+                        self.show_output_popover = !self.show_output_popover;
+                        self.output_popover_spring.set_target(
+                            if self.show_output_popover { 1.0 } else { 0.0 },
+                            self.reduced_motion,
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1791,7 +2165,7 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let dot_color = if self.stream_session.is_some() || self.recording_session.is_some()
+                    let dot_color = if self.is_streaming() || self.recording_session.is_some()
                     {
                         theme::LIVE
                     } else if self.is_capturing() {
@@ -1800,35 +2174,51 @@ impl RustCastApp {
                         theme::MUTED
                     };
                     icons::status_dot(ui, 3.5, dot_color);
-                    let status = if let Some(stream) = &self.stream_session {
-                        let st = stream.stats();
-                        let mins = (st.elapsed_secs as u32) / 60;
-                        let secs = (st.elapsed_secs as u32) % 60;
-                        let summary: Vec<String> = st
-                            .targets
-                            .iter()
-                            .map(|t| match &t.state {
-                                TargetState::Live => format!(
-                                    "{} Live {:.0}k",
-                                    t.platform.short_code(),
-                                    t.bitrate_kbps
-                                ),
-                                TargetState::Connecting => {
-                                    format!("{} Connecting", t.platform.short_code())
+                    let status = if self.is_streaming() {
+                        let mut secs_total = 0u32;
+                        let mut summary: Vec<String> = Vec::new();
+                        let mut enc_name = self.hw_encoder_name.clone();
+                        for (tag, sess) in [
+                            ("16:9", self.stream_session_landscape.as_ref()),
+                            ("9:16", self.stream_session_vertical.as_ref()),
+                        ] {
+                            if let Some(s) = sess {
+                                let st = s.stats();
+                                secs_total = secs_total.max(st.elapsed_secs as u32);
+                                enc_name = st.encoder_name;
+                                for t in st.targets {
+                                    let entry = match &t.state {
+                                        TargetState::Live => format!(
+                                            "{}({}) Live {:.0}k",
+                                            t.platform.short_code(),
+                                            tag,
+                                            t.bitrate_kbps
+                                        ),
+                                        TargetState::Connecting => {
+                                            format!("{}({}) Connecting", t.platform.short_code(), tag)
+                                        }
+                                        TargetState::Reconnecting(_) => {
+                                            format!("{}({}) Retrying", t.platform.short_code(), tag)
+                                        }
+                                        TargetState::Error(_) => {
+                                            format!("{}({}) Error", t.platform.short_code(), tag)
+                                        }
+                                        TargetState::Idle => {
+                                            format!("{}({}) Idle", t.platform.short_code(), tag)
+                                        }
+                                    };
+                                    summary.push(entry);
                                 }
-                                TargetState::Reconnecting(_) => {
-                                    format!("{} Retrying", t.platform.short_code())
-                                }
-                                TargetState::Error(_) => format!("{} Error", t.platform.short_code()),
-                                TargetState::Idle => format!("{} Idle", t.platform.short_code()),
-                            })
-                            .collect();
+                            }
+                        }
+                        let mins = secs_total / 60;
+                        let secs = secs_total % 60;
                         format!(
                             "LIVE {:02}:{:02} · {} · {}",
                             mins,
                             secs,
                             summary.join(" | "),
-                            st.encoder_name
+                            enc_name
                         )
                     } else if let Some(rec) = &self.recording_session {
                         let st = rec.stats();
@@ -1850,18 +2240,27 @@ impl RustCastApp {
                     ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dim = self.canvas_preset.dimensions();
+                        let ldim = self.landscape_res.dimensions();
+                        let vdim = self.vertical_res.dimensions();
+                        let res_text = match self.viewport_mode {
+                            ViewportMode::Dual => format!(
+                                "RAM {:.0} MB · 16:9 {}x{} + 9:16 {}x{} @ {}fps · Native Rust wgpu",
+                                self.ram_mb, ldim[0], ldim[1], vdim[0], vdim[1], self.output_fps
+                            ),
+                            ViewportMode::LandscapeOnly => format!(
+                                "RAM {:.0} MB · 16:9 {}x{} @ {}fps · Native Rust wgpu",
+                                self.ram_mb, ldim[0], ldim[1], self.output_fps
+                            ),
+                            ViewportMode::VerticalOnly => format!(
+                                "RAM {:.0} MB · 9:16 {}x{} @ {}fps · Native Rust wgpu",
+                                self.ram_mb, vdim[0], vdim[1], self.output_fps
+                            ),
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "RAM {:.0} MB · Canvas {}x{} ({}) · Native Rust wgpu",
-                                self.ram_mb,
-                                dim[0],
-                                dim[1],
-                                self.canvas_preset.label()
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(theme::MUTED),
+                            RichText::new(res_text)
+                                .monospace()
+                                .size(11.5)
+                                .color(theme::MUTED),
                         );
                     });
                 });
@@ -2281,6 +2680,19 @@ impl RustCastApp {
                                             .size(11.0)
                                             .color(theme::MUTED),
                                     );
+                                    let active_tag_col = if self.active_canvas == CanvasTarget::Vertical
+                                    {
+                                        theme::TIKTOK
+                                    } else {
+                                        theme::TWITCH
+                                    };
+                                    ui.label(
+                                        RichText::new(self.active_canvas.short_label())
+                                            .monospace()
+                                            .strong()
+                                            .size(10.0)
+                                            .color(active_tag_col),
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -2348,7 +2760,9 @@ impl RustCastApp {
                                                     }
                                                     LayerKind::SolidColor { .. } => IconKind::Bolt,
                                                 };
-                                                let was_visible = layer.visible;
+                                                let active_canvas = self.active_canvas;
+                                                let was_visible = layer.visible_for(active_canvas);
+                                                let mut vis = was_visible;
                                                 let is_selected =
                                                     self.selected_layer_id == Some(layer.id);
                                                 let resp = widgets::source_row(
@@ -2356,13 +2770,15 @@ impl RustCastApp {
                                                     icon,
                                                     &layer.name,
                                                     is_selected,
-                                                    &mut layer.visible,
+                                                    &mut vis,
                                                     &mut layer.locked,
                                                 );
                                                 if resp.clicked() {
                                                     self.selected_layer_id = Some(layer.id);
                                                 }
-                                                if layer.visible != was_visible {
+                                                if vis != was_visible {
+                                                    *layer.visible_mut_for(active_canvas) = vis;
+                                                    self.canvas_dirty = true;
                                                     needs_sync = true;
                                                 }
                                             }
@@ -2664,9 +3080,19 @@ impl RustCastApp {
                                 ui.spacing_mut().item_spacing.y = 4.0;
 
                                 // 1. Multi-Stream RTMP/RTMPS (Start Stream / End Stream)
-                                let is_streaming = self.stream_session.is_some();
-                                let stream_label = if let Some(s) = &self.stream_session {
-                                    let secs_total = s.stats().elapsed_secs as u32;
+                                let is_streaming = self.is_streaming();
+                                let stream_label = if is_streaming {
+                                    let mut secs_total = 0u32;
+                                    for sess in [
+                                        self.stream_session_landscape.as_ref(),
+                                        self.stream_session_vertical.as_ref(),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    {
+                                        secs_total =
+                                            secs_total.max(sess.stats().elapsed_secs as u32);
+                                    }
                                     format!(
                                         "End Stream · {:02}:{:02}",
                                         secs_total / 60,
@@ -3129,7 +3555,9 @@ impl RustCastApp {
                                                     monitor_index: mon_idx,
                                                 },
                                                 transform: LayerTransform::fullscreen(),
+                                                vertical_transform: None,
                                                 visible: true,
+                                                visible_vertical: true,
                                                 locked: false,
                                             });
                                         }
@@ -3146,15 +3574,12 @@ impl RustCastApp {
                                                     hwnd: win.hwnd,
                                                     title: win.title.clone(),
                                                 },
-                                                transform: LayerTransform {
-                                                    x: 0.15,
-                                                    y: 0.15,
-                                                    width: 0.65,
-                                                    height: 0.65,
-                                                    opacity: 1.0,
-                                                    corner_radius: 0.02,
-                                                },
+                                                transform: LayerTransform::from_box(
+                                                    0.15, 0.15, 0.65, 0.65, 1.0, 0.02,
+                                                ),
+                                                vertical_transform: None,
                                                 visible: true,
+                                                visible_vertical: true,
                                                 locked: false,
                                             });
                                         }
@@ -3233,7 +3658,9 @@ impl RustCastApp {
                                                                 },
                                                                 transform:
                                                                     LayerTransform::fullscreen(),
+                                                                vertical_transform: None,
                                                                 visible: true,
+                                                                visible_vertical: true,
                                                                 locked: false,
                                                             });
                                                         }
@@ -3295,15 +3722,13 @@ impl RustCastApp {
                                                                     hwnd: win.hwnd,
                                                                     title: win.title.clone(),
                                                                 },
-                                                                transform: LayerTransform {
-                                                                    x: 0.15,
-                                                                    y: 0.15,
-                                                                    width: 0.65,
-                                                                    height: 0.65,
-                                                                    opacity: 1.0,
-                                                                    corner_radius: 0.02,
-                                                                },
+                                                                transform: LayerTransform::from_box(
+                                                                    0.15, 0.15, 0.65, 0.65, 1.0,
+                                                                    0.02,
+                                                                ),
+                                                                vertical_transform: None,
                                                                 visible: true,
+                                                                visible_vertical: true,
                                                                 locked: false,
                                                             });
                                                         }
@@ -3423,7 +3848,7 @@ impl RustCastApp {
                                             } else {
                                                 self.ext_name_draft.trim().to_owned()
                                             };
-                                            let canvas = self.canvas_preset.dimensions();
+                                            let canvas = self.canvas_dimensions(self.active_canvas);
                                             let nw = (self.ext_width_draft as f32
                                                 / canvas[0] as f32)
                                                 .clamp(0.15, 1.0);
@@ -3439,15 +3864,12 @@ impl RustCastApp {
                                                     height: self.ext_height_draft,
                                                     refresh_secs: self.ext_refresh_draft,
                                                 },
-                                                transform: LayerTransform {
-                                                    x: 0.03,
-                                                    y: 0.04,
-                                                    width: nw,
-                                                    height: nh,
-                                                    opacity: 1.0,
-                                                    corner_radius: 0.0,
-                                                },
+                                                transform: LayerTransform::from_box(
+                                                    0.03, 0.04, nw, nh, 1.0, 0.0,
+                                                ),
+                                                vertical_transform: None,
                                                 visible: true,
+                                                visible_vertical: true,
                                                 locked: false,
                                             });
                                             self.ext_url_draft.clear();
@@ -3504,15 +3926,12 @@ impl RustCastApp {
                                         kind: LayerKind::ImageOverlay {
                                             path: path_str.clone(),
                                         },
-                                        transform: LayerTransform {
-                                            x: 0.72,
-                                            y: 0.05,
-                                            width: 0.24,
-                                            height: 0.24,
-                                            opacity: 1.0,
-                                            corner_radius: 0.03,
-                                        },
+                                        transform: LayerTransform::from_box(
+                                            0.72, 0.05, 0.24, 0.24, 1.0, 0.03,
+                                        ),
+                                        vertical_transform: None,
                                         visible: true,
+                                        visible_vertical: true,
                                         locked: false,
                                     });
                                     load_img_request = Some((id, path_str));
@@ -3545,15 +3964,12 @@ impl RustCastApp {
                                         kind: LayerKind::SolidColor {
                                             rgba: [0.09, 0.13, 0.19, 0.92],
                                         },
-                                        transform: LayerTransform {
-                                            x: 0.68,
-                                            y: 0.68,
-                                            width: 0.28,
-                                            height: 0.26,
-                                            opacity: 1.0,
-                                            corner_radius: 0.04,
-                                        },
+                                        transform: LayerTransform::from_box(
+                                            0.68, 0.68, 0.28, 0.26, 1.0, 0.04,
+                                        ),
+                                        vertical_transform: None,
                                         visible: true,
+                                        visible_vertical: true,
                                         locked: false,
                                     });
                                 }
@@ -3654,7 +4070,7 @@ impl RustCastApp {
                     SettingsTab::MultiStream => {
                         ui.label(
                             RichText::new(format!(
-                                "Encode ONCE on {} and fan out to every enabled platform (0% extra GPU load).",
+                                "Dual-Canvas Multi-Stream on {}: platforms on the same canvas share 1 hardware encode (e.g. Twitch/YT/Kick on 16:9 + TikTok on separate 9:16).",
                                 self.hw_encoder_name
                             ))
                             .size(12.0)
@@ -3686,7 +4102,7 @@ impl RustCastApp {
                         });
                         ui.add_space(6.0);
 
-                        let is_live = self.stream_session.is_some();
+                        let is_live = self.is_streaming();
                         let mut remove_idx: Option<usize> = None;
 
                         egui::ScrollArea::vertical()
@@ -3723,18 +4139,51 @@ impl RustCastApp {
                                                         .size(12.5)
                                                         .color(theme::INK),
                                                 );
-                                                if idx >= 4 && !is_live {
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if ui.small_button("Remove").clicked() {
-                                                                remove_idx = Some(idx);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if idx >= 4
+                                                            && !is_live
+                                                            && ui.small_button("Remove").clicked()
+                                                        {
+                                                            remove_idx = Some(idx);
+                                                        }
+                                                        ui.add_enabled_ui(!is_live, |ui| {
+                                                            if widgets::filter_pill(
+                                                                ui,
+                                                                "9:16",
+                                                                target.canvas
+                                                                    == CanvasTarget::Vertical,
+                                                                theme::TIKTOK,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Send the Vertical 9:16 TikTok screen to this platform",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                target.canvas =
+                                                                    CanvasTarget::Vertical;
                                                             }
-                                                        },
-                                                    );
-                                                }
+                                                            if widgets::filter_pill(
+                                                                ui,
+                                                                "16:9",
+                                                                target.canvas
+                                                                    == CanvasTarget::Landscape,
+                                                                theme::TWITCH,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Send the Landscape 16:9 Twitch screen to this platform",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                target.canvas =
+                                                                    CanvasTarget::Landscape;
+                                                            }
+                                                        });
+                                                    },
+                                                );
                                             });
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
@@ -3791,11 +4240,12 @@ impl RustCastApp {
                                         .to_owned(),
                                     stream_key: String::new(),
                                     enabled: true,
+                                    canvas: CanvasTarget::Landscape,
                                 });
                             }
                             ui.label(
                                 RichText::new(
-                                    "Tip: Use top-bar Canvas 9:16 for vertical TikTok streams.",
+                                    "Pick 16:9 or 9:16 per platform to send separate Twitch & TikTok screens.",
                                 )
                                 .size(11.0)
                                 .color(theme::MUTED),
@@ -4250,6 +4700,699 @@ impl RustCastApp {
         }
     }
 
+    /// Renders one interactive studio canvas (`16:9` Twitch/Main or `9:16` TikTok) inside `canvas_rect`
+    /// with crisp platform header, click-to-select active screen, drag-to-move, selection border,
+    /// and center-wrapped idle hint clipped safely inside the box.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_canvas_surface(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: CanvasTarget,
+        tex_id: TextureId,
+        header_rect: Rect,
+        canvas_rect: Rect,
+        show_header: bool,
+    ) {
+        let is_active = self.active_canvas == target;
+        let accent = match target {
+            CanvasTarget::Landscape => theme::TWITCH,
+            CanvasTarget::Vertical => theme::TIKTOK,
+        };
+        let dim = self.canvas_dimensions(target);
+
+        if show_header {
+            let hdr_resp = ui.interact(
+                header_rect,
+                ui.scope_id().with(("canvas_hdr", target)),
+                egui::Sense::click(),
+            );
+            if hdr_resp.clicked() {
+                self.active_canvas = target;
+            }
+            let p = ui.painter();
+            let hdr_fill = if is_active {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
+            } else {
+                theme::SURFACE
+            };
+            let hdr_border = if is_active { accent } else { theme::LINE };
+            p.rect_filled(header_rect, CornerRadius::same(5), hdr_fill);
+            p.rect_stroke(
+                header_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, hdr_border),
+                StrokeKind::Inside,
+            );
+
+            let title = match target {
+                CanvasTarget::Landscape => "TWITCH / MAIN · 16:9",
+                CanvasTarget::Vertical => "TIKTOK · 9:16",
+            };
+            let clipped_hdr = p.with_clip_rect(header_rect.shrink2(egui::vec2(8.0, 0.0)));
+            clipped_hdr.text(
+                Pos2::new(header_rect.left() + 8.0, header_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                title,
+                egui::FontId::monospace(10.5),
+                if is_active { accent } else { theme::INK },
+            );
+            if header_rect.width() >= 210.0 {
+                clipped_hdr.text(
+                    Pos2::new(header_rect.right() - 8.0, header_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{}x{} · {}fps", dim[0], dim[1], self.output_fps),
+                    egui::FontId::monospace(10.0),
+                    theme::MUTED,
+                );
+            }
+        }
+
+        // Draw GPU-composited output texture
+        ui.painter().image(
+            tex_id,
+            canvas_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ui.painter().rect_stroke(
+            canvas_rect,
+            2.0,
+            Stroke::new(
+                if is_active && show_header { 1.5 } else { 1.0 },
+                if is_active && show_header {
+                    accent
+                } else {
+                    theme::LINE
+                },
+            ),
+            StrokeKind::Outside,
+        );
+
+        // Interactive click-to-select & drag-to-move (independent per canvas!)
+        let canvas_resp = ui.interact(
+            canvas_rect,
+            ui.scope_id().with(("gpu_canvas", target)),
+            egui::Sense::click_and_drag(),
+        );
+
+        if canvas_resp.clicked()
+            && let Some(pos) = canvas_resp.interact_pointer_pos()
+        {
+            self.active_canvas = target;
+            let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
+            let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
+            if let Some(scene) = self.scenes.get(self.active_scene)
+                && let Some(hit_idx) = scene.topmost_layer_at_for(nx, ny, target)
+            {
+                self.selected_layer_id = Some(scene.layers[hit_idx].id);
+            }
+        }
+
+        if canvas_resp.drag_started()
+            && let Some(pos) = canvas_resp.interact_pointer_pos()
+        {
+            self.active_canvas = target;
+            let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
+            let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
+            if let Some(scene) = self.scenes.get(self.active_scene)
+                && let Some(hit_idx) = scene.topmost_draggable_layer_at_for(nx, ny, target)
+            {
+                self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                self.dragging_layer = true;
+            }
+        }
+
+        if canvas_resp.dragged()
+            && self.dragging_layer
+            && self.active_canvas == target
+            && let Some(sel_id) = self.selected_layer_id
+            && let Some(scene) = self.scenes.get_mut(self.active_scene)
+            && let Some(layer) = scene
+                .layers
+                .iter_mut()
+                .find(|l| l.id == sel_id && !l.locked)
+        {
+            let delta = canvas_resp.drag_delta();
+            let dx = delta.x / canvas_rect.width().max(1.0);
+            let dy = delta.y / canvas_rect.height().max(1.0);
+            layer.transform_mut_for(target).translate(dx, dy);
+            self.canvas_dirty = true;
+        }
+
+        if canvas_resp.drag_stopped() {
+            self.dragging_layer = false;
+        }
+
+        // Draw crisp selection border on the active canvas (amber if locked, cyan if unlocked)
+        if is_active
+            && let Some(sel_id) = self.selected_layer_id
+            && let Some(scene) = self.scenes.get(self.active_scene)
+            && let Some(layer) = scene
+                .layers
+                .iter()
+                .find(|l| l.id == sel_id && l.visible_for(target))
+        {
+            let t = layer.transform_for(target);
+            let r = Rect::from_min_size(
+                Pos2::new(
+                    canvas_rect.left() + t.x * canvas_rect.width(),
+                    canvas_rect.top() + t.y * canvas_rect.height(),
+                ),
+                egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
+            )
+            .intersect(canvas_rect);
+            if r.width() > 2.0 && r.height() > 2.0 {
+                ui.painter().rect_stroke(
+                    r,
+                    2.0,
+                    Stroke::new(
+                        1.5,
+                        if layer.locked {
+                            theme::WARN
+                        } else {
+                            theme::ACCENT
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        // Hint overlay when idle — strictly clipped and center-wrapped inside canvas_rect
+        if !self.capturing_enabled && canvas_rect.width() > 64.0 {
+            let wrap_w = layout::compute_canvas_idle_wrap_width(canvas_rect.width());
+            let clipped = ui.painter().with_clip_rect(canvas_rect.shrink(4.0));
+
+            let mut title_job = egui::text::LayoutJob::simple(
+                match target {
+                    CanvasTarget::Landscape => "16:9 Screen Idle".to_owned(),
+                    CanvasTarget::Vertical => "9:16 TikTok Idle".to_owned(),
+                },
+                egui::FontId::proportional(13.0),
+                Color32::from_rgba_unmultiplied(theme::INK.r(), theme::INK.g(), theme::INK.b(), 215),
+                wrap_w,
+            );
+            title_job.halign = egui::Align::Center;
+            let title_galley = ui.painter().layout_job(title_job);
+
+            let mut sub_job = egui::text::LayoutJob::simple(
+                "Start Capture or click Frame & Crop".to_owned(),
+                egui::FontId::proportional(11.0),
+                theme::MUTED,
+                wrap_w,
+            );
+            sub_job.halign = egui::Align::Center;
+            let sub_galley = ui.painter().layout_job(sub_job);
+
+            let gap_y = 4.0;
+            let title_h = title_galley.size().y;
+            let total_h = title_h + gap_y + sub_galley.size().y;
+            let top_y = canvas_rect.center().y - total_h * 0.5;
+            clipped.galley(Pos2::new(canvas_rect.center().x, top_y), title_galley, theme::INK);
+            clipped.galley(
+                Pos2::new(canvas_rect.center().x, top_y + title_h + gap_y),
+                sub_galley,
+                theme::MUTED,
+            );
+        }
+    }
+
+    /// Output Resolution & FPS popover adapted from 21ar/open-ui Edits `1125356806`.
+    fn draw_output_popover(&mut self, ctx: &egui::Context) {
+        let anim_t = self.output_popover_spring.value.clamp(0.0, 1.0);
+        if !self.show_output_popover && anim_t <= 0.01 {
+            return;
+        }
+        let interactive = self.show_output_popover;
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_output_popover = false;
+            self.output_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("output_popover_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(vp.min)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, (90.0 * anim_t) as u8),
+                );
+                if interactive && resp.clicked() {
+                    dismiss = true;
+                }
+            });
+
+        if dismiss {
+            self.show_output_popover = false;
+            self.output_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let pop_w = 340.0f32.min(vp.width() - 24.0);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * -10.0
+        };
+        let pos_x = self
+            .output_popover_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pos_y = (self.output_popover_anchor.y + slide_y).max(vp.top() + 8.0);
+
+        egui::Area::new(egui::Id::unique("output_resolution_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 24,
+                        spread: 1,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (140.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Output Resolution & FPS")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Done").clicked() {
+                                        self.show_output_popover = false;
+                                        self.output_popover_spring
+                                            .set_target(0.0, self.reduced_motion);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+
+                        let locked_out = self.is_output_active();
+                        if locked_out {
+                            ui.label(
+                                RichText::new("Stop active stream/recording to change resolution.")
+                                    .size(11.0)
+                                    .color(theme::WARN),
+                            );
+                            ui.add_space(4.0);
+                        }
+
+                        ui.add_enabled_ui(!locked_out, |ui| {
+                            let ldim = self.landscape_res.dimensions();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("16:9 TWITCH / MAIN")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme::TWITCH),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}x{}", ldim[0], ldim[1]))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            if let Some(idx) = widgets::segmented_control(
+                                ui,
+                                "out_lres_seg",
+                                None,
+                                &["1080p", "936p", "720p"],
+                                self.landscape_res.index(),
+                                self.output_lres_spring.value,
+                                30.0,
+                                96.0,
+                            ) {
+                                self.set_landscape_resolution(LandscapeResolution::from_index(idx));
+                            }
+
+                            ui.add_space(10.0);
+                            let vdim = self.vertical_res.dimensions();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("9:16 TIKTOK VERTICAL")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme::TIKTOK),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}x{}", vdim[0], vdim[1]))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            if let Some(idx) = widgets::segmented_control(
+                                ui,
+                                "out_vres_seg",
+                                None,
+                                &["1080p", "720p"],
+                                self.vertical_res.index(),
+                                self.output_vres_spring.value,
+                                30.0,
+                                144.0,
+                            ) {
+                                self.set_vertical_resolution(VerticalResolution::from_index(idx));
+                            }
+
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("FRAME RATE")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.add_space(3.0);
+                            if let Some(idx) = widgets::segmented_control(
+                                ui,
+                                "out_fps_seg",
+                                None,
+                                &["30 FPS", "60 FPS"],
+                                if self.output_fps == 60 { 1 } else { 0 },
+                                self.output_fps_spring.value,
+                                30.0,
+                                144.0,
+                            ) {
+                                self.set_output_fps(if idx == 1 { 60 } else { 30 });
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Precision Framing, Zoom, Pan & Crop sheet adapted from 21ar/open-ui Edits `1902100962`.
+    /// Lets the user customize *exactly* what region of a source is shown on Twitch 16:9 vs TikTok 9:16.
+    fn draw_framing_popover(&mut self, ctx: &egui::Context) {
+        let anim_t = self.framing_popover_spring.value.clamp(0.0, 1.0);
+        if !self.show_framing_popover && anim_t <= 0.01 {
+            return;
+        }
+        let interactive = self.show_framing_popover;
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_framing_popover = false;
+            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("framing_popover_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(vp.min)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, (70.0 * anim_t) as u8),
+                );
+                if interactive && resp.clicked() {
+                    dismiss = true;
+                }
+            });
+
+        if dismiss {
+            self.show_framing_popover = false;
+            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        }
+
+        let Some(sel_id) = self.selected_layer_id else {
+            self.show_framing_popover = false;
+            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+            return;
+        };
+
+        let pop_w = 360.0f32.min(vp.width() - 24.0);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * -10.0
+        };
+        let pos_x = self
+            .framing_popover_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pos_y = (self.framing_popover_anchor.y + slide_y)
+            .clamp(vp.top() + 12.0, (vp.bottom() - 420.0).max(vp.top() + 12.0));
+
+        let active_target = self.active_canvas;
+        let accent = match active_target {
+            CanvasTarget::Landscape => theme::ACCENT,
+            CanvasTarget::Vertical => theme::TIKTOK,
+        };
+
+        egui::Area::new(egui::Id::unique("layer_framing_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Frame & Crop · {}",
+                                    active_target.label()
+                                ))
+                                .strong()
+                                .size(13.5)
+                                .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Done").clicked() {
+                                        self.show_framing_popover = false;
+                                        self.framing_popover_spring
+                                            .set_target(0.0, self.reduced_motion);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        // Quick target switcher right inside the framing sheet
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Screen:").size(11.5).color(theme::MUTED));
+                            if widgets::filter_pill(
+                                ui,
+                                "Twitch 16:9",
+                                self.active_canvas == CanvasTarget::Landscape,
+                                theme::TWITCH,
+                            )
+                            .clicked()
+                            {
+                                self.active_canvas = CanvasTarget::Landscape;
+                            }
+                            if widgets::filter_pill(
+                                ui,
+                                "TikTok 9:16",
+                                self.active_canvas == CanvasTarget::Vertical,
+                                theme::TIKTOK,
+                            )
+                            .clicked()
+                            {
+                                self.active_canvas = CanvasTarget::Vertical;
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        if let Some(scene) = self.scenes.get_mut(self.active_scene)
+                            && let Some(layer) =
+                                scene.layers.iter_mut().find(|l| l.id == sel_id)
+                        {
+                            let cur_target = self.active_canvas;
+                            let fit_idx = layer.transform_for(cur_target).fit_mode.index();
+                            if (self.framing_fit_spring.target - fit_idx as f32).abs() > 0.01 {
+                                self.framing_fit_spring
+                                    .set_target(fit_idx as f32, self.reduced_motion);
+                            }
+
+                            ui.label(
+                                RichText::new("ASPECT FRAMING MODE")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.add_space(3.0);
+                            if let Some(chosen) = widgets::segmented_control(
+                                ui,
+                                "framing_fit_seg",
+                                None,
+                                &["Fill (Crop)", "Fit (Full)", "Stretch"],
+                                fit_idx,
+                                self.framing_fit_spring.value,
+                                30.0,
+                                102.0,
+                            ) {
+                                layer.transform_mut_for(cur_target).fit_mode =
+                                    LayerFitMode::from_index(chosen);
+                                self.framing_fit_spring
+                                    .set_target(chosen as f32, self.reduced_motion);
+                                self.canvas_dirty = true;
+                            }
+
+                            ui.add_space(8.0);
+                            let mut changed = false;
+                            let t = layer.transform_mut_for(cur_target);
+
+                            let zoom_txt = format!("{:.2}x", t.zoom);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Zoom (double-click to reset)",
+                                &mut t.zoom,
+                                1.0..=3.0,
+                                1.0,
+                                &zoom_txt,
+                                accent,
+                            );
+                            ui.add_space(4.0);
+
+                            let pan_x_txt = format!("{:.0}%", t.pan_x * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Horizontal Focus (Pan X)",
+                                &mut t.pan_x,
+                                0.0..=1.0,
+                                0.5,
+                                &pan_x_txt,
+                                accent,
+                            );
+                            ui.add_space(4.0);
+
+                            let pan_y_txt = format!("{:.0}%", t.pan_y * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Vertical Focus (Pan Y)",
+                                &mut t.pan_y,
+                                0.0..=1.0,
+                                0.5,
+                                &pan_y_txt,
+                                accent,
+                            );
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            let cl_txt = format!("{:.0}%", t.crop_left * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Crop Left",
+                                &mut t.crop_left,
+                                0.0..=0.45,
+                                0.0,
+                                &cl_txt,
+                                theme::ACCENT,
+                            );
+                            let cr_txt = format!("{:.0}%", t.crop_right * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Crop Right",
+                                &mut t.crop_right,
+                                0.0..=0.45,
+                                0.0,
+                                &cr_txt,
+                                theme::ACCENT,
+                            );
+                            let ct_txt = format!("{:.0}%", t.crop_top * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Crop Top",
+                                &mut t.crop_top,
+                                0.0..=0.45,
+                                0.0,
+                                &ct_txt,
+                                theme::ACCENT,
+                            );
+                            let cb_txt = format!("{:.0}%", t.crop_bottom * 100.0);
+                            changed |= widgets::ruler_slider(
+                                ui,
+                                "Crop Bottom",
+                                &mut t.crop_bottom,
+                                0.0..=0.45,
+                                0.0,
+                                &cb_txt,
+                                theme::ACCENT,
+                            );
+
+                            if changed {
+                                t.clamp_valid();
+                                self.canvas_dirty = true;
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let vis = layer.visible_mut_for(cur_target);
+                                if ui
+                                    .checkbox(
+                                        vis,
+                                        format!("Show on {}", cur_target.short_label()),
+                                    )
+                                    .changed()
+                                {
+                                    self.canvas_dirty = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Reset Framing").clicked() {
+                                            layer.transform_mut_for(cur_target).reset_framing();
+                                            self.framing_fit_spring
+                                                .set_target(0.0, self.reduced_motion);
+                                            self.canvas_dirty = true;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+            });
+    }
+
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(
@@ -4270,10 +5413,11 @@ impl RustCastApp {
                     ui.add_space(6.0);
                 }
 
-                // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas
+                // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas(es)
                 let mut z_action: Option<(usize, bool)> = None;
                 let mut refresh_web_id: Option<u64> = None;
                 let mut open_web_window: Option<(String, u32, u32)> = None;
+                let active_target = self.active_canvas;
                 if let Some(sel_id) = self.selected_layer_id
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
                     && let Some((idx, layer)) =
@@ -4286,15 +5430,19 @@ impl RustCastApp {
                         .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                let screen_col = match active_target {
+                                    CanvasTarget::Landscape => theme::TWITCH,
+                                    CanvasTarget::Vertical => theme::TIKTOK,
+                                };
                                 ui.label(
-                                    RichText::new(format!("LAYER: {}", layer.name))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(if layer.locked {
-                                            theme::WARN
-                                        } else {
-                                            theme::ACCENT
-                                        }),
+                                    RichText::new(format!(
+                                        "[{}] {}",
+                                        active_target.short_label(),
+                                        layer.name
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if layer.locked { theme::WARN } else { screen_col }),
                                 );
 
                                 // Quick Lock / Unlock button right in the inspector
@@ -4314,9 +5462,37 @@ impl RustCastApp {
                                     layer.locked = !layer.locked;
                                 }
 
+                                // Frame & Crop customization sheet trigger (Edits 1902100962)
+                                let cur_fit = layer.transform_for(active_target).fit_mode;
+                                let frame_btn = widgets::top_pill_button(
+                                    ui,
+                                    IconKind::Monitor,
+                                    &format!("Frame: {}", cur_fit.label()),
+                                    self.show_framing_popover.then_some(theme::ACCENT),
+                                )
+                                .on_hover_text(
+                                    "Customize Fill/Fit mode, Zoom, Pan, and Crop independently for Twitch 16:9 and TikTok 9:16",
+                                );
+                                if frame_btn.clicked() {
+                                    self.framing_popover_anchor = Pos2::new(
+                                        frame_btn.rect.left(),
+                                        frame_btn.rect.bottom() + 6.0,
+                                    );
+                                    self.show_framing_popover = !self.show_framing_popover;
+                                    self.framing_popover_spring.set_target(
+                                        if self.show_framing_popover { 1.0 } else { 0.0 },
+                                        self.reduced_motion,
+                                    );
+                                    self.framing_fit_spring.set_target(
+                                        cur_fit.index() as f32,
+                                        self.reduced_motion,
+                                    );
+                                }
+
                                 ui.add_enabled_ui(!layer.locked, |ui| {
                                     ui.label(RichText::new("Scale").size(11.5).color(theme::MUTED));
-                                    let mut scale = layer.transform.width;
+                                    let t_cur = layer.transform_for(active_target);
+                                    let mut scale = t_cur.width;
                                     if ui
                                         .add(
                                             egui::DragValue::new(&mut scale)
@@ -4326,54 +5502,60 @@ impl RustCastApp {
                                         )
                                         .changed()
                                     {
-                                        let ratio = (layer.transform.height
-                                            / layer.transform.width.max(0.01))
-                                        .clamp(0.2, 5.0);
-                                        layer.transform.width = scale;
-                                        layer.transform.height = (scale * ratio).clamp(0.08, 1.5);
+                                        let ratio =
+                                            (t_cur.height / t_cur.width.max(0.01)).clamp(0.2, 5.0);
+                                        let tm = layer.transform_mut_for(active_target);
+                                        tm.width = scale;
+                                        tm.height = (scale * ratio).clamp(0.08, 1.5);
                                         self.canvas_dirty = true;
                                     }
 
                                     ui.label(
                                         RichText::new("Radius").size(11.5).color(theme::MUTED),
                                     );
+                                    let mut radius = t_cur.corner_radius;
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut layer.transform.corner_radius)
+                                            egui::DragValue::new(&mut radius)
                                                 .speed(0.005)
                                                 .range(0.0..=0.35)
                                                 .fixed_decimals(2),
                                         )
                                         .changed()
                                     {
+                                        layer.transform_mut_for(active_target).corner_radius =
+                                            radius;
                                         self.canvas_dirty = true;
                                     }
 
                                     ui.label(
                                         RichText::new("Opacity").size(11.5).color(theme::MUTED),
                                     );
+                                    let mut opacity = t_cur.opacity;
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut layer.transform.opacity)
+                                            egui::DragValue::new(&mut opacity)
                                                 .speed(0.02)
                                                 .range(0.05..=1.0)
                                                 .fixed_decimals(2),
                                         )
                                         .changed()
                                     {
+                                        layer.transform_mut_for(active_target).opacity = opacity;
                                         self.canvas_dirty = true;
                                     }
 
                                     if ui.small_button("Fit Full").clicked() {
-                                        layer.transform = LayerTransform::fullscreen();
+                                        *layer.transform_mut_for(active_target) =
+                                            LayerTransform::fullscreen();
                                         self.canvas_dirty = true;
                                     }
                                 });
 
-                                if ui.small_button("Bring Forward").clicked() {
+                                if ui.small_button("Up").on_hover_text("Bring Forward").clicked() {
                                     z_action = Some((idx, true));
                                 }
-                                if ui.small_button("Send Back").clicked() {
+                                if ui.small_button("Down").on_hover_text("Send Back").clicked() {
                                     z_action = Some((idx, false));
                                 }
                                 if let LayerKind::WebOverlay {
@@ -4428,7 +5610,7 @@ impl RustCastApp {
                     self.canvas_dirty = true;
                 }
 
-                // Use remaining rect BELOW the layer bar so the canvas NEVER overlaps it!
+                // Use remaining rect BELOW the layer bar so the canvas(es) NEVER overlap it!
                 let avail_rect = ui.available_rect_before_wrap();
                 let avail = avail_rect.size();
 
@@ -4455,153 +5637,101 @@ impl RustCastApp {
                     return;
                 }
 
-                if let Some(tex_id) = self.compositor_tex_id {
-                    let fitted = layout::fit_rect_preserving_aspect_ratio(
-                        [avail.x, avail.y],
-                        self.canvas_aspect_spring.value,
-                    );
-
-                    let canvas_rect = Rect::from_center_size(
-                        avail_rect.center(),
-                        egui::vec2(fitted[0], fitted[1]),
-                    );
-
-                    // Draw GPU-composited output texture
-                    ui.painter().image(
-                        tex_id,
-                        canvas_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    ui.painter().rect_stroke(
-                        canvas_rect,
-                        2.0,
-                        Stroke::new(1.0, theme::LINE),
-                        StrokeKind::Outside,
-                    );
-
-                    // Interactive click-to-select & drag-to-move (respecting locked layers!)
-                    let canvas_resp = ui.interact(
-                        canvas_rect,
-                        ui.scope_id().with("gpu_canvas"),
-                        egui::Sense::click_and_drag(),
-                    );
-
-                    if canvas_resp.clicked()
-                        && let Some(pos) = canvas_resp.interact_pointer_pos()
-                    {
-                        let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
-                        let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
-                        if let Some(scene) = self.scenes.get(self.active_scene)
-                            && let Some(hit_idx) = scene.topmost_layer_at(nx, ny)
+                match self.viewport_mode {
+                    ViewportMode::Dual => {
+                        if let (Some(tex_l), Some(tex_v)) =
+                            (self.compositor_tex_landscape, self.compositor_tex_vertical)
                         {
-                            self.selected_layer_id = Some(scene.layers[hit_idx].id);
-                        }
-                    }
+                            let gap = 16.0;
+                            let hdr_h = 24.0;
+                            let hdr_gap = 6.0;
+                            let ([lw, lh], [vw, vh]) = layout::compute_dual_canvas_sizes(
+                                [avail.x, avail.y],
+                                gap,
+                                hdr_h + hdr_gap,
+                                16.0 / 9.0,
+                                9.0 / 16.0,
+                            );
+                            let total_w = lw + gap + vw;
+                            let total_h = hdr_h + hdr_gap + lh;
+                            let origin_x = avail_rect.center().x - total_w * 0.5;
+                            let origin_y = avail_rect.center().y - total_h * 0.5;
 
-                    if canvas_resp.drag_started()
-                        && let Some(pos) = canvas_resp.interact_pointer_pos()
-                    {
-                        let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
-                        let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
-                        if let Some(scene) = self.scenes.get(self.active_scene)
-                            && let Some(hit_idx) = scene.topmost_draggable_layer_at(nx, ny)
-                        {
-                            self.selected_layer_id = Some(scene.layers[hit_idx].id);
-                            self.dragging_layer = true;
-                        }
-                    }
+                            let l_hdr = Rect::from_min_size(
+                                Pos2::new(origin_x, origin_y),
+                                egui::vec2(lw, hdr_h),
+                            );
+                            let l_rect = Rect::from_min_size(
+                                Pos2::new(origin_x, origin_y + hdr_h + hdr_gap),
+                                egui::vec2(lw, lh),
+                            );
+                            let v_x = origin_x + lw + gap;
+                            let v_hdr = Rect::from_min_size(
+                                Pos2::new(v_x, origin_y),
+                                egui::vec2(vw, hdr_h),
+                            );
+                            let v_rect = Rect::from_min_size(
+                                Pos2::new(v_x, origin_y + hdr_h + hdr_gap),
+                                egui::vec2(vw, vh),
+                            );
 
-                    if canvas_resp.dragged()
-                        && self.dragging_layer
-                        && let Some(sel_id) = self.selected_layer_id
-                        && let Some(scene) = self.scenes.get_mut(self.active_scene)
-                        && let Some(layer) = scene
-                            .layers
-                            .iter_mut()
-                            .find(|l| l.id == sel_id && !l.locked)
-                    {
-                        let delta = canvas_resp.drag_delta();
-                        let dx = delta.x / canvas_rect.width().max(1.0);
-                        let dy = delta.y / canvas_rect.height().max(1.0);
-                        layer.transform.translate(dx, dy);
-                    }
-
-                    if canvas_resp.drag_stopped() {
-                        self.dragging_layer = false;
-                    }
-
-                    // Draw crisp selection border (amber if locked, cyan if unlocked)
-                    if let Some(sel_id) = self.selected_layer_id
-                        && let Some(scene) = self.scenes.get(self.active_scene)
-                        && let Some(layer) =
-                            scene.layers.iter().find(|l| l.id == sel_id && l.visible)
-                    {
-                        let t = layer.transform;
-                        let r = Rect::from_min_size(
-                            Pos2::new(
-                                canvas_rect.left() + t.x * canvas_rect.width(),
-                                canvas_rect.top() + t.y * canvas_rect.height(),
-                            ),
-                            egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
-                        )
-                        .intersect(canvas_rect);
-                        if r.width() > 2.0 && r.height() > 2.0 {
-                            ui.painter().rect_stroke(
-                                r,
-                                2.0,
-                                Stroke::new(
-                                    1.5,
-                                    if layer.locked {
-                                        theme::WARN
-                                    } else {
-                                        theme::ACCENT
-                                    },
-                                ),
-                                StrokeKind::Inside,
+                            self.draw_canvas_surface(
+                                ui,
+                                CanvasTarget::Landscape,
+                                tex_l,
+                                l_hdr,
+                                l_rect,
+                                true,
+                            );
+                            self.draw_canvas_surface(
+                                ui,
+                                CanvasTarget::Vertical,
+                                tex_v,
+                                v_hdr,
+                                v_rect,
+                                true,
                             );
                         }
                     }
-
-                    // Hint overlay when idle — strictly clipped and center-wrapped inside canvas_rect
-                    // so narrow 9:16 vertical canvases never overflow text outside the border.
-                    if !self.capturing_enabled && canvas_rect.width() > 64.0 {
-                        let wrap_w = layout::compute_canvas_idle_wrap_width(canvas_rect.width());
-                        let clipped = ui.painter().with_clip_rect(canvas_rect.shrink(4.0));
-
-                        let mut title_job = egui::text::LayoutJob::simple(
-                            "Preview Idle".to_owned(),
-                            egui::FontId::proportional(13.5),
-                            Color32::from_rgba_unmultiplied(
-                                theme::INK.r(),
-                                theme::INK.g(),
-                                theme::INK.b(),
-                                215,
-                            ),
-                            wrap_w,
-                        );
-                        title_job.halign = egui::Align::Center;
-                        let title_galley = ui.painter().layout_job(title_job);
-
-                        let mut sub_job = egui::text::LayoutJob::simple(
-                            "Click Start Capture or drag layers on canvas".to_owned(),
-                            egui::FontId::proportional(11.5),
-                            theme::MUTED,
-                            wrap_w,
-                        );
-                        sub_job.halign = egui::Align::Center;
-                        let sub_galley = ui.painter().layout_job(sub_job);
-
-                        let gap_y = 4.0;
-                        let total_h = title_galley.size().y + gap_y + sub_galley.size().y;
-                        let top_y = canvas_rect.center().y - total_h * 0.5;
-                        let title_pos = Pos2::new(canvas_rect.center().x, top_y);
-                        let sub_pos = Pos2::new(
-                            canvas_rect.center().x,
-                            top_y + title_galley.size().y + gap_y,
-                        );
-                        clipped.galley(title_pos, title_galley, theme::INK);
-                        clipped.galley(sub_pos, sub_galley, theme::MUTED);
+                    ViewportMode::LandscapeOnly => {
+                        if let Some(tex_l) = self.compositor_tex_landscape {
+                            let fitted = layout::fit_rect_preserving_aspect_ratio(
+                                [avail.x, avail.y],
+                                self.canvas_aspect_spring.value,
+                            );
+                            let canvas_rect = Rect::from_center_size(
+                                avail_rect.center(),
+                                egui::vec2(fitted[0], fitted[1]),
+                            );
+                            self.draw_canvas_surface(
+                                ui,
+                                CanvasTarget::Landscape,
+                                tex_l,
+                                Rect::NOTHING,
+                                canvas_rect,
+                                false,
+                            );
+                        }
+                    }
+                    ViewportMode::VerticalOnly => {
+                        if let Some(tex_v) = self.compositor_tex_vertical {
+                            let fitted = layout::fit_rect_preserving_aspect_ratio(
+                                [avail.x, avail.y],
+                                self.canvas_aspect_spring.value,
+                            );
+                            let canvas_rect = Rect::from_center_size(
+                                avail_rect.center(),
+                                egui::vec2(fitted[0], fitted[1]),
+                            );
+                            self.draw_canvas_surface(
+                                ui,
+                                CanvasTarget::Vertical,
+                                tex_v,
+                                Rect::NOTHING,
+                                canvas_rect,
+                                false,
+                            );
+                        }
                     }
                 }
 
@@ -4686,10 +5816,16 @@ impl eframe::App for RustCastApp {
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
         self.last_meter_tick = now;
         let rm = self.reduced_motion;
-        self.canvas_pill_spring.step(dt_secs, rm);
+        self.viewport_mode_spring.step(dt_secs, rm);
         self.canvas_aspect_spring.step(dt_secs, rm);
         self.add_source_open_spring.step(dt_secs, rm);
         self.add_source_tab_spring.step(dt_secs, rm);
+        self.output_popover_spring.step(dt_secs, rm);
+        self.output_lres_spring.step(dt_secs, rm);
+        self.output_vres_spring.step(dt_secs, rm);
+        self.output_fps_spring.step(dt_secs, rm);
+        self.framing_popover_spring.step(dt_secs, rm);
+        self.framing_fit_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
@@ -4707,6 +5843,8 @@ impl eframe::App for RustCastApp {
         self.draw_creator_rail(ui);
         self.draw_obs_bottom_docks(ui);
         self.draw_viewport(ui);
+        self.draw_output_popover(ui.ctx());
+        self.draw_framing_popover(ui.ctx());
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
         self.draw_tikfinity_confirm_modal(ui.ctx());

@@ -1,6 +1,10 @@
 struct LayerUniform {
     // [x, y, width, height] in normalized [0..1] top-left canvas space
     rect: vec4<f32>,
+    // [u0, v0, u_span, v_span] mapping quad UV [0..1] into source texture UV (Cover/Contain/Zoom/Pan)
+    uv_rect: vec4<f32>,
+    // [min_u, min_v, max_u, max_v] active cropped source UV bounds (outside -> transparent)
+    uv_clip: vec4<f32>,
     // Solid RGBA color (or tint when textured)
     color: vec4<f32>,
     // [use_texture (1.0/0.0), corner_radius, layer_aspect, opacity]
@@ -55,8 +59,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var col = u_layer.color;
     if (use_tex > 0.5) {
-        let texel = textureSample(t_layer, s_layer, in.uv);
-        col = vec4<f32>(texel.rgb, texel.a);
+        let sample_uv = u_layer.uv_rect.xy + in.uv * u_layer.uv_rect.zw;
+        let in_bounds = sample_uv.x >= u_layer.uv_clip.x
+            && sample_uv.x <= u_layer.uv_clip.z
+            && sample_uv.y >= u_layer.uv_clip.y
+            && sample_uv.y <= u_layer.uv_clip.w;
+        // Sample unconditionally for uniform control flow, then mask outside crop/letterbox cleanly
+        let clamped_uv = clamp(sample_uv, u_layer.uv_clip.xy, u_layer.uv_clip.zw);
+        let texel = textureSample(t_layer, s_layer, clamped_uv);
+        col = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(texel.rgb, texel.a), in_bounds);
     }
 
     var mask = 1.0;

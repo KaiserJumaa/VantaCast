@@ -2,10 +2,18 @@
 //! stream targets, chat settings, and hotkeys on `D:\Projects\rustcast\config\studio.json`.
 
 use rustcast_audio::AudioDeviceKind;
-use rustcast_core::{CanvasPreset, Scene};
+use rustcast_core::{CanvasPreset, CanvasTarget, LandscapeResolution, Scene, VerticalResolution};
 use rustcast_output::{StreamPlatform, StreamTarget};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+fn default_output_fps() -> u32 {
+    60
+}
+
+fn default_true() -> bool {
+    true
+}
 
 pub const DEFAULT_CONFIG_PATH: &str = r"D:\Projects\rustcast\config\studio.json";
 
@@ -38,6 +46,8 @@ pub struct SavedStreamTarget {
     pub ingest_url: String,
     pub stream_key: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub canvas: Option<CanvasTarget>,
 }
 
 impl SavedStreamTarget {
@@ -56,6 +66,7 @@ impl SavedStreamTarget {
             ingest_url: t.ingest_url.clone(),
             stream_key: t.stream_key.clone(),
             enabled: t.enabled,
+            canvas: Some(t.canvas),
         }
     }
 
@@ -74,6 +85,7 @@ impl SavedStreamTarget {
             ingest_url: self.ingest_url,
             stream_key: self.stream_key,
             enabled: self.enabled,
+            canvas: self.canvas.unwrap_or_else(|| platform.default_canvas()),
         }
     }
 }
@@ -81,6 +93,14 @@ impl SavedStreamTarget {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StudioConfig {
     pub canvas_preset: CanvasPreset,
+    #[serde(default)]
+    pub landscape_res: LandscapeResolution,
+    #[serde(default)]
+    pub vertical_res: VerticalResolution,
+    #[serde(default = "default_output_fps")]
+    pub output_fps: u32,
+    #[serde(default = "default_true")]
+    pub dual_canvas_view: bool,
     pub show_creator_rail: bool,
     pub hotkeys_enabled: bool,
     pub stream_bitrate_kbps: u32,
@@ -131,6 +151,10 @@ mod tests {
     fn studio_config_round_trips_scenes_web_overlays_and_chat_settings() {
         let cfg = StudioConfig {
             canvas_preset: CanvasPreset::Landscape16x9,
+            landscape_res: LandscapeResolution::P1080,
+            vertical_res: VerticalResolution::P1080,
+            output_fps: 60,
+            dual_canvas_view: true,
             show_creator_rail: true,
             hotkeys_enabled: true,
             stream_bitrate_kbps: 6000,
@@ -143,7 +167,9 @@ mod tests {
                         name: "Display".to_owned(),
                         kind: LayerKind::DisplayCapture { monitor_index: 0 },
                         transform: LayerTransform::fullscreen(),
+                        vertical_transform: None,
                         visible: true,
+                        visible_vertical: true,
                         locked: false,
                     },
                     Layer {
@@ -155,15 +181,10 @@ mod tests {
                             height: 160,
                             refresh_secs: 15,
                         },
-                        transform: LayerTransform {
-                            x: 0.03,
-                            y: 0.04,
-                            width: 0.27,
-                            height: 0.15,
-                            opacity: 1.0,
-                            corner_radius: 0.0,
-                        },
+                        transform: LayerTransform::from_box(0.03, 0.04, 0.27, 0.15, 1.0, 0.0),
+                        vertical_transform: None,
                         visible: true,
+                        visible_vertical: true,
                         locked: true,
                     },
                 ],
@@ -185,6 +206,7 @@ mod tests {
                 ingest_url: "rtmp://live.twitch.tv/app".to_owned(),
                 stream_key: String::new(),
                 enabled: true,
+                canvas: Some(CanvasTarget::Landscape),
             }],
             twitch_channel: "shroud".to_owned(),
             twitch_username: String::new(),

@@ -849,3 +849,146 @@ pub fn segmented_control(
     let _ = id_salt;
     chosen
 }
+
+/// Custom notched ruler scrub slider adapted from 21ar/open-ui Edits `1902100962`:
+/// - Direct pointer scrub with crisp vertical tick ruler marks and live numeric readout
+/// - Double-click resets to `default_value`
+/// - Keyboard `ArrowLeft`/`ArrowRight` stepping when focused via `Tab`
+///
+/// Returns `true` when `*value` changed.
+#[allow(clippy::too_many_arguments)]
+pub fn ruler_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_value: f32,
+    readout: &str,
+    accent: Color32,
+) -> bool {
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let span = (max_v - min_v).max(1e-5);
+    let width = ui.available_width();
+    let mut changed = false;
+
+    // Header row: label left, live monospace numeric readout right
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+    let hp = ui.painter();
+    hp.text(
+        Pos2::new(hdr_rect.left(), hdr_rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        theme::MUTED,
+    );
+    hp.text(
+        Pos2::new(hdr_rect.right(), hdr_rect.center().y),
+        Align2::RIGHT_CENTER,
+        readout,
+        FontId::monospace(11.5),
+        theme::INK,
+    );
+
+    // Ruler track (28px height for comfortable mouse & touch scrubbing)
+    let (track_rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
+
+    let pad_x = 10.0;
+    let inner_l = track_rect.left() + pad_x;
+    let inner_r = (track_rect.right() - pad_x).max(inner_l + 1.0);
+    let inner_w = inner_r - inner_l;
+
+    if resp.double_clicked() {
+        *value = default_value.clamp(min_v, max_v);
+        changed = true;
+    } else if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - inner_l) / inner_w).clamp(0.0, 1.0);
+        let next = min_v + t * span;
+        if (next - *value).abs() > 1e-4 {
+            *value = next;
+            changed = true;
+        }
+    }
+
+    // Keyboard stepping when focused via Tab
+    if resp.has_focus() {
+        let step = span * 0.02;
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowRight) {
+                *value = (*value + step).clamp(min_v, max_v);
+                changed = true;
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                *value = (*value - step).clamp(min_v, max_v);
+                changed = true;
+            } else if i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete) {
+                *value = default_value.clamp(min_v, max_v);
+                changed = true;
+            }
+        });
+    }
+
+    let t = ((*value - min_v) / span).clamp(0.0, 1.0);
+    let thumb_x = inner_l + t * inner_w;
+
+    let p = ui.painter();
+    let border = if resp.has_focus() || resp.dragged() {
+        Stroke::new(1.4, accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0, Color32::from_rgb(56, 66, 86))
+    } else {
+        Stroke::new(1.0, theme::LINE)
+    };
+    p.rect_filled(track_rect, CornerRadius::same(6), theme::BG_DEEP);
+
+    // Subtle filled scrub bar behind the ticks up to the thumb
+    let fill_rect = Rect::from_min_max(
+        Pos2::new(track_rect.left() + 2.0, track_rect.top() + 2.0),
+        Pos2::new(thumb_x.max(track_rect.left() + 4.0), track_rect.bottom() - 2.0),
+    );
+    p.rect_filled(
+        fill_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+    );
+
+    // Vertical ruler tick marks (Edits 1902100962 aesthetic)
+    let ticks = 21;
+    for i in 0..ticks {
+        let frac = i as f32 / (ticks - 1) as f32;
+        let tx = inner_l + frac * inner_w;
+        let is_major = i % 5 == 0;
+        let half_h = if is_major { 6.5 } else { 3.5 };
+        let tick_col = if tx <= thumb_x {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155)
+        } else {
+            Color32::from_rgb(55, 64, 80)
+        };
+        p.line_segment(
+            [
+                Pos2::new(tx, track_rect.center().y - half_h),
+                Pos2::new(tx, track_rect.center().y + half_h),
+            ],
+            Stroke::new(if is_major { 1.4 } else { 1.0 }, tick_col),
+        );
+    }
+
+    // Crisp vertical capsule thumb (Edits 1902100962 signature handle)
+    let thumb_w = if resp.dragged() || resp.hovered() { 6.0 } else { 4.5 };
+    let thumb_rect = Rect::from_center_size(
+        Pos2::new(thumb_x, track_rect.center().y),
+        Vec2::new(thumb_w, 20.0),
+    );
+    p.rect_filled(thumb_rect, CornerRadius::same(3), Color32::WHITE);
+    p.rect_stroke(
+        thumb_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, accent),
+        StrokeKind::Outside,
+    );
+
+    p.rect_stroke(track_rect, CornerRadius::same(6), border, StrokeKind::Inside);
+    changed
+}

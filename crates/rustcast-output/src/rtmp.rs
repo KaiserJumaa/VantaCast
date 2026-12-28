@@ -17,7 +17,7 @@ use rml_rtmp::sessions::{
     PublishRequestType, StreamMetadata,
 };
 use rml_rtmp::time::RtmpTimestamp;
-use rustcast_core::MixedAudioPacket;
+use rustcast_core::{CanvasTarget, MixedAudioPacket};
 use rustcast_encode::{
     LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc,
     build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
@@ -79,6 +79,14 @@ impl StreamPlatform {
             Self::Custom => "rtmp://127.0.0.1:1935/live",
         }
     }
+
+    /// Default broadcast canvas for each platform (TikTok defaults to 9:16 Vertical; others 16:9 Landscape).
+    pub fn default_canvas(self) -> CanvasTarget {
+        match self {
+            Self::TikTok => CanvasTarget::Vertical,
+            Self::Twitch | Self::YouTube | Self::Kick | Self::Custom => CanvasTarget::Landscape,
+        }
+    }
 }
 
 /// Configuration for one RTMP/RTMPS streaming destination.
@@ -90,6 +98,7 @@ pub struct StreamTarget {
     pub ingest_url: String,
     pub stream_key: String,
     pub enabled: bool,
+    pub canvas: CanvasTarget,
 }
 
 /// Live connection state of a single streaming destination.
