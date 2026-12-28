@@ -95,22 +95,22 @@ fn default_true_flag() -> bool {
 }
 
 fn default_hud_opacity() -> f32 {
-    0.72
+    0.92
 }
 
 fn default_hud_width() -> i32 {
-    350
+    380
 }
 
 fn default_hud_height() -> i32 {
-    260
+    300
 }
 
 fn default_hud_font() -> i32 {
-    15
+    16
 }
 
-/// Which screen corner the 1-monitor transparent in-game Chat HUD anchors to.
+/// Legacy fallback anchor corner for the 1-monitor Chat HUD when `pos_x`/`pos_y` are unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HudCorner {
     TopLeft,
@@ -118,26 +118,6 @@ pub enum HudCorner {
     TopRight,
     BottomLeft,
     BottomRight,
-}
-
-impl HudCorner {
-    pub const fn index(self) -> usize {
-        match self {
-            Self::TopLeft => 0,
-            Self::TopRight => 1,
-            Self::BottomLeft => 2,
-            Self::BottomRight => 3,
-        }
-    }
-
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::TopLeft,
-            2 => Self::BottomLeft,
-            3 => Self::BottomRight,
-            _ => Self::TopRight,
-        }
-    }
 }
 
 /// Settings for the 1-monitor transparent click-through in-game Chat HUD overlay.
@@ -149,6 +129,12 @@ pub struct ChatHudConfig {
     pub opacity: f32,
     #[serde(default)]
     pub corner: HudCorner,
+    /// Free-roam screen X coordinate (saved when user drags the HUD anywhere on screen).
+    #[serde(default)]
+    pub pos_x: Option<i32>,
+    /// Free-roam screen Y coordinate (saved when user drags the HUD anywhere on screen).
+    #[serde(default)]
+    pub pos_y: Option<i32>,
     #[serde(default = "default_hud_width")]
     pub width: i32,
     #[serde(default = "default_hud_height")]
@@ -167,6 +153,8 @@ impl Default for ChatHudConfig {
             enabled: false,
             opacity: default_hud_opacity(),
             corner: HudCorner::TopRight,
+            pos_x: None,
+            pos_y: None,
             width: default_hud_width(),
             height: default_hud_height(),
             font_size: default_hud_font(),

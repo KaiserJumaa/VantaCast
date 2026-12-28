@@ -6,3 +6,8 @@
 *.log
 .DS_Store
 Thumbs.db
+# Local studio settings contain private stream keys and OAuth tokens — never commit!
+/config/
+/recordings/
+.env
+.env.*

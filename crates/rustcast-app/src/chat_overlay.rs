@@ -1,39 +1,51 @@
-//! Native Win32 transparent, always-on-top, click-through In-Game Chat HUD for 1-monitor streamers.
+//! Native Win32 transparent, zero-background, free-roam In-Game Chat HUD for 1-monitor streamers.
 //!
 //! Architecture:
 //! - Runs a dedicated zero-idle-CPU Win32 message thread (`GetMessageW`, sleeps at 0.0% CPU until
-//!   a new chat message or config update arrives).
-//! - Uses `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (+ `WS_EX_TRANSPARENT`
-//!   when click-through is enabled) so it NEVER steals focus or mouse clicks from fullscreen/borderless games.
+//!   a new chat message, move/resize, or config update arrives).
+//! - Renders a true per-pixel-alpha 32-bit premultiplied BGRA surface via `UpdateLayeredWindow`
+//!   (`ULW_ALPHA`): when locked (`click_through == true`), there is ZERO background box and ZERO
+//!   border — only crisp floating anti-aliased chat text with drop shadows and supersampled vector
+//!   platform logos (Twitch, TikTok, YouTube, Kick).
+//! - When unlocked (`click_through == false`), shows a subtle placement frame & resize grip so you
+//!   can drag the HUD anywhere on screen and drag any edge/corner to resize it freely.
 //! - Uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` when `hide_from_capture` is enabled so
-//!   only YOU see the HUD on your single monitor while your stream stays clean!
+//!   only YOU see the HUD on your single monitor while your stream stays clean.
 
 use crate::config::{ChatHudConfig, HudCorner};
 use rustcast_chat::{ChatPlatform, UnifiedChatMessage};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
-    DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
-    FW_BOLD, FW_NORMAL, FillRect, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_SEMIBOLD, GetDC,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindowLongW, HTCAPTION, HWND_TOPMOST, LWA_ALPHA, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, MINMAXINFO, MSG,
     PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_NCHITTEST, WM_SIZE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const WM_HUD_UPDATE: u32 = WM_APP + 17;
 const WM_HUD_QUIT: u32 = WM_APP + 18;
+
+const HUD_MIN_W: i32 = 180;
+const HUD_MAX_W: i32 = 960;
+const HUD_MIN_H: i32 = 100;
+const HUD_MAX_H: i32 = 860;
 
 #[derive(Clone)]
 struct HudRenderLine {
@@ -46,9 +58,10 @@ struct HudRenderLine {
 struct HudSharedState {
     config: ChatHudConfig,
     lines: Vec<HudRenderLine>,
-    /// Incremented when corner/width/height changed so the HUD repositions cleanly
-    /// without overriding manual drags when only chat messages arrive.
+    /// Incremented when the app UI changes position or size so the Win32 window applies it.
     geometry_gen: u64,
+    /// Set by the Win32 thread when the user interactively drags or resizes the HUD on screen.
+    user_geometry_update: Option<(i32, i32, i32, i32)>,
 }
 
 static GLOBAL_HUD_STATE: OnceLock<Arc<Mutex<HudSharedState>>> = OnceLock::new();
@@ -59,11 +72,12 @@ fn hud_state() -> &'static Arc<Mutex<HudSharedState>> {
             config: ChatHudConfig::default(),
             lines: Vec::new(),
             geometry_gen: 1,
+            user_geometry_update: None,
         }))
     })
 }
 
-/// Computes `(x, y)` screen coordinates for anchoring the Chat HUD to one of the 4 monitor corners.
+/// Computes `(x, y)` fallback coordinates when the user has not yet dragged the HUD to a custom spot.
 pub fn compute_hud_corner_pos(
     screen_w: i32,
     screen_h: i32,
@@ -71,8 +85,8 @@ pub fn compute_hud_corner_pos(
     hud_h: i32,
     corner: HudCorner,
 ) -> (i32, i32) {
-    let margin_x = 18;
-    let margin_top = 42;
+    let margin_x = 22;
+    let margin_top = 46;
     let margin_bottom = 64;
     match corner {
         HudCorner::TopLeft => (margin_x, margin_top),
@@ -83,6 +97,23 @@ pub fn compute_hud_corner_pos(
             (screen_h - hud_h - margin_bottom).max(0),
         ),
     }
+}
+
+/// Resolves the target HUD screen `(x, y, width, height)`, honoring free-roam `pos_x`/`pos_y`.
+pub fn resolve_hud_rect(
+    screen_w: i32,
+    screen_h: i32,
+    cfg: &ChatHudConfig,
+) -> (i32, i32, i32, i32) {
+    let w = cfg.width.clamp(HUD_MIN_W, HUD_MAX_W);
+    let h = cfg.height.clamp(HUD_MIN_H, HUD_MAX_H);
+    let (default_x, default_y) = compute_hud_corner_pos(screen_w, screen_h, w, h, cfg.corner);
+    let x = cfg.pos_x.unwrap_or(default_x);
+    let y = cfg.pos_y.unwrap_or(default_y);
+    // Keep at least 60px visible on-screen so the HUD can never get completely lost
+    let clamped_x = x.clamp(-(w - 60), (screen_w - 60).max(0));
+    let clamped_y = y.clamp(0, (screen_h - 60).max(0));
+    (clamped_x, clamped_y, w, h)
 }
 
 /// Handle to the background native Win32 1-monitor transparent Chat HUD window.
@@ -99,6 +130,7 @@ impl ChatOverlayHud {
         if let Ok(mut guard) = hud_state().lock() {
             guard.config = initial_cfg.clone();
             guard.geometry_gen = guard.geometry_gen.wrapping_add(1);
+            guard.user_geometry_update = None;
         }
 
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
@@ -120,7 +152,23 @@ impl ChatOverlayHud {
 
     /// Synchronizes config & latest unified chat messages to the transparent overlay window
     /// only when something actually changed (0.0% idle CPU).
-    pub fn sync(&mut self, cfg: &ChatHudConfig, messages: &[UnifiedChatMessage]) {
+    /// Returns `true` if the user interactively dragged or resized the HUD (so caller can save config).
+    pub fn sync(&mut self, cfg: &mut ChatHudConfig, messages: &[UnifiedChatMessage]) -> bool {
+        let mut user_geom_changed = false;
+        if let Ok(mut guard) = hud_state().lock()
+            && let Some((ux, uy, uw, uh)) = guard.user_geometry_update.take()
+        {
+            cfg.pos_x = Some(ux);
+            cfg.pos_y = Some(uy);
+            cfg.width = uw.clamp(HUD_MIN_W, HUD_MAX_W);
+            cfg.height = uh.clamp(HUD_MIN_H, HUD_MAX_H);
+            self.last_config.pos_x = cfg.pos_x;
+            self.last_config.pos_y = cfg.pos_y;
+            self.last_config.width = cfg.width;
+            self.last_config.height = cfg.height;
+            user_geom_changed = true;
+        }
+
         let cfg_changed = *cfg != self.last_config;
         let tail_key = messages
             .last()
@@ -129,10 +177,12 @@ impl ChatOverlayHud {
         let msgs_changed = messages.len() != self.last_msg_count || tail_key != self.last_msg_tail;
 
         if !cfg_changed && !msgs_changed {
-            return;
+            return user_geom_changed;
         }
 
-        let geom_changed = cfg.corner != self.last_config.corner
+        let geom_changed = cfg.pos_x != self.last_config.pos_x
+            || cfg.pos_y != self.last_config.pos_y
+            || cfg.corner != self.last_config.corner
             || cfg.width != self.last_config.width
             || cfg.height != self.last_config.height;
 
@@ -145,7 +195,7 @@ impl ChatOverlayHud {
             if geom_changed {
                 guard.geometry_gen = guard.geometry_gen.wrapping_add(1);
             }
-            let start = messages.len().saturating_sub(14);
+            let start = messages.len().saturating_sub(18);
             guard.lines = messages[start..]
                 .iter()
                 .map(|m| HudRenderLine {
@@ -160,9 +210,16 @@ impl ChatOverlayHud {
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             unsafe {
-                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_HUD_UPDATE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut _)),
+                    WM_HUD_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
+
+        user_geom_changed
     }
 }
 
@@ -188,14 +245,18 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-fn platform_tag_and_color(p: ChatPlatform) -> (&'static str, COLORREF) {
-    match p {
-        ChatPlatform::Twitch => ("TW", rgb(169, 112, 255)),
-        ChatPlatform::TikTok => ("TT", rgb(254, 44, 85)),
-        ChatPlatform::YouTube => ("YT", rgb(239, 68, 68)),
-        ChatPlatform::Kick => ("KK", rgb(83, 252, 24)),
-        ChatPlatform::System => ("VC", rgb(34, 211, 238)),
+/// Ensures dark chat author colors stay bright and readable over dark gameplay scenes.
+fn boost_author_color(rgb_in: [u8; 3]) -> [u8; 3] {
+    let luma = 0.299 * rgb_in[0] as f32 + 0.587 * rgb_in[1] as f32 + 0.114 * rgb_in[2] as f32;
+    if luma >= 110.0 {
+        return rgb_in;
     }
+    let lift = (125.0 - luma).clamp(0.0, 125.0);
+    [
+        (rgb_in[0] as f32 + lift).min(255.0) as u8,
+        (rgb_in[1] as f32 + lift).min(255.0) as u8,
+        (rgb_in[2] as f32 + lift).min(255.0) as u8,
+    ]
 }
 
 fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
@@ -217,11 +278,7 @@ fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, desired_ex as i32);
         }
 
-        // Translucent window alpha (60..245 so text stays legible and see-through)
-        let alpha = (cfg.opacity.clamp(0.20, 0.96) * 255.0).round() as u8;
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-
-        // Hide from Display Capture so viewers don't see a duplicate chat box on stream!
+        // Hide from Display Capture so viewers don't see a duplicate chat overlay on stream!
         let affinity = if cfg.hide_from_capture {
             WDA_EXCLUDEFROMCAPTURE
         } else {
@@ -233,9 +290,7 @@ fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
             *last_geom_gen = geom_gen;
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
             let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let w = cfg.width.clamp(220, 640);
-            let h = cfg.height.clamp(140, 620);
-            let (x, y) = compute_hud_corner_pos(sw, sh, w, h, cfg.corner);
+            let (x, y, w, h) = resolve_hud_rect(sw, sh, &cfg);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
         } else {
             let _ = SetWindowPos(
@@ -251,6 +306,7 @@ fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
 
         if cfg.enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            render_layered_hud(hwnd);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -260,7 +316,6 @@ fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
             );
-            let _ = InvalidateRect(Some(hwnd), None, true);
         } else {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -289,8 +344,8 @@ fn run_hud_window_thread(hwnd_out: Arc<AtomicIsize>) {
             WS_POPUP,
             40,
             40,
-            350,
-            260,
+            380,
+            300,
             None,
             None,
             None,
@@ -322,6 +377,23 @@ fn run_hud_window_thread(hwnd_out: Arc<AtomicIsize>) {
     }
 }
 
+fn record_user_window_rect(hwnd: HWND) {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            let w = (r.right - r.left).clamp(HUD_MIN_W, HUD_MAX_W);
+            let h = (r.bottom - r.top).clamp(HUD_MIN_H, HUD_MAX_H);
+            if let Ok(mut guard) = hud_state().lock() {
+                guard.config.pos_x = Some(r.left);
+                guard.config.pos_y = Some(r.top);
+                guard.config.width = w;
+                guard.config.height = h;
+                guard.user_geometry_update = Some((r.left, r.top, w, h));
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn hud_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -330,20 +402,72 @@ unsafe extern "system" fn hud_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                mmi.ptMinTrackSize.x = HUD_MIN_W;
+                mmi.ptMinTrackSize.y = HUD_MIN_H;
+                mmi.ptMaxTrackSize.x = HUD_MAX_W;
+                mmi.ptMaxTrackSize.y = HUD_MAX_H;
+            }
+            LRESULT(0)
+        }
         WM_NCHITTEST => {
-            // When unlocked (click_through == false), dragging anywhere moves the HUD smoothly!
             let click_through = hud_state()
                 .lock()
                 .map(|g| g.config.click_through)
                 .unwrap_or(true);
             if click_through {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            } else {
-                LRESULT(HTCAPTION as isize)
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
+            // Free-roam drag inside + live resize on all 4 edges & 4 corners!
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                let lx = sx - wr.left;
+                let ly = sy - wr.top;
+                let w = wr.right - wr.left;
+                let h = wr.bottom - wr.top;
+                let edge = 10;
+                let corner = 18;
+
+                // Generous bottom-right corner grip
+                if lx >= w - corner && ly >= h - corner {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if lx <= corner && ly <= corner {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if lx >= w - corner && ly <= corner {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if lx <= corner && ly >= h - corner {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if lx <= edge {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if lx >= w - edge {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if ly <= edge {
+                    return LRESULT(HTTOP as isize);
+                }
+                if ly >= h - edge {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+            LRESULT(HTCAPTION as isize)
         }
-        WM_PAINT => {
-            unsafe { paint_hud(hwnd) };
+        WM_SIZE => {
+            // Re-wrap and re-render chat live while the user drags edges/corners
+            unsafe { render_layered_hud(hwnd) };
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            record_user_window_rect(hwnd);
+            unsafe { render_layered_hud(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -351,67 +475,431 @@ unsafe extern "system" fn hud_wnd_proc(
     }
 }
 
-unsafe fn paint_hud(hwnd: HWND) {
+/// Premultiplied BGRA `src-over` blend of an unpremultiplied RGBA pixel `(r, g, b, a)` onto `dst`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_over_premul_bgra(buf: &mut [u8], width: usize, height: usize, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 || x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return;
+    }
+    let idx = ((y as usize) * width + (x as usize)) * 4;
+    let sa = a as u32;
+    let inv_sa = 255 - sa;
+
+    let sr_p = (r as u32 * sa + 127) / 255;
+    let sg_p = (g as u32 * sa + 127) / 255;
+    let sb_p = (b as u32 * sa + 127) / 255;
+
+    let db = buf[idx] as u32;
+    let dg = buf[idx + 1] as u32;
+    let dr = buf[idx + 2] as u32;
+    let da = buf[idx + 3] as u32;
+
+    buf[idx] = (sb_p + (db * inv_sa + 127) / 255).min(255) as u8;
+    buf[idx + 1] = (sg_p + (dg * inv_sa + 127) / 255).min(255) as u8;
+    buf[idx + 2] = (sr_p + (dr * inv_sa + 127) / 255).min(255) as u8;
+    buf[idx + 3] = (sa + (da * inv_sa + 127) / 255).min(255) as u8;
+}
+
+/// Evaluates whether normalized point `(u, v) in [0, 1]^2` lies inside a rounded rectangle.
+#[inline]
+fn inside_rounded_rect(u: f32, v: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
+    if u < x0 || u > x1 || v < y0 || v > y1 {
+        return false;
+    }
+    let cx = if u < x0 + r {
+        x0 + r
+    } else if u > x1 - r {
+        x1 - r
+    } else {
+        return true;
+    };
+    let cy = if v < y0 + r {
+        y0 + r
+    } else if v > y1 - r {
+        y1 - r
+    } else {
+        return true;
+    };
+    let dx = u - cx;
+    let dy = v - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+/// Evaluates whether `(u, v)` lies inside a triangle `(ax, ay), (bx, by), (cx, cy)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn inside_triangle(u: f32, v: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
+    let d1 = (u - bx) * (ay - by) - (ax - bx) * (v - by);
+    let d2 = (u - cx) * (by - cy) - (bx - cx) * (v - cy);
+    let d3 = (u - ax) * (cy - ay) - (cx - ax) * (v - ay);
+    let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    !(has_neg && has_pos)
+}
+
+/// Distance from point `(u, v)` to line segment `(x0, y0)-(x1, y1)`.
+#[inline]
+fn dist_to_segment(u: f32, v: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-6 {
+        0.0
+    } else {
+        (((u - x0) * dx + (v - y0) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let px = x0 + t * dx;
+    let py = y0 + t * dy;
+    ((u - px) * (u - px) + (v - py) * (v - py)).sqrt()
+}
+
+/// Evaluates the TikTok musical note silhouette at normalized `(u, v)`.
+#[inline]
+fn inside_tiktok_note(u: f32, v: f32) -> bool {
+    // Bottom circular loop (ring)
+    let dx = u - 0.42;
+    let dy = v - 0.67;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let in_ring = (0.09..=0.20).contains(&dist) && !(u > 0.44 && v < 0.64);
+    // Vertical stem
+    let in_stem = (0.50..=0.61).contains(&u) && (0.20..=0.67).contains(&v);
+    // Top-right curved flag
+    let fdx = u - 0.77;
+    let fdy = v - 0.20;
+    let fdist = (fdx * fdx + fdy * fdy).sqrt();
+    let in_flag = (0.14..=0.25).contains(&fdist) && u >= 0.52 && (0.20..=0.44).contains(&v);
+    in_ring || in_stem || in_flag
+}
+
+/// Samples a crisp vector platform logo at normalized `(u, v) in [0, 1]^2`, returning unpremultiplied RGBA.
+fn sample_platform_icon(platform: ChatPlatform, u: f32, v: f32) -> [u8; 4] {
+    match platform {
+        ChatPlatform::Twitch => {
+            // Iconic Twitch purple speech-bubble silhouette + white inner screen + two eye bars
+            let in_main = inside_rounded_rect(u, v, 0.08, 0.06, 0.94, 0.78, 0.14);
+            let in_tail = inside_triangle(u, v, 0.24, 0.76, 0.46, 0.76, 0.24, 0.96);
+            if !in_main && !in_tail {
+                return [0, 0, 0, 0];
+            }
+            let in_screen = inside_rounded_rect(u, v, 0.22, 0.18, 0.82, 0.64, 0.06);
+            let in_left_eye = (0.43..=0.51).contains(&u) && (0.29..=0.50).contains(&v);
+            let in_right_eye = (0.62..=0.70).contains(&u) && (0.29..=0.50).contains(&v);
+            if in_screen && !in_left_eye && !in_right_eye {
+                [255, 255, 255, 255]
+            } else {
+                [145, 70, 255, 255]
+            }
+        }
+        ChatPlatform::TikTok => {
+            if !inside_rounded_rect(u, v, 0.04, 0.04, 0.96, 0.96, 0.24) {
+                return [0, 0, 0, 0];
+            }
+            let white = inside_tiktok_note(u, v);
+            let cyan = inside_tiktok_note(u + 0.055, v + 0.045);
+            let pink = inside_tiktok_note(u - 0.055, v - 0.045);
+            if white {
+                [255, 255, 255, 255]
+            } else if cyan {
+                [37, 244, 238, 255]
+            } else if pink {
+                [254, 44, 85, 255]
+            } else {
+                [14, 16, 22, 245]
+            }
+        }
+        ChatPlatform::YouTube => {
+            // Crisp YouTube crimson landscape pill + centered white play triangle
+            if !inside_rounded_rect(u, v, 0.02, 0.14, 0.98, 0.86, 0.20) {
+                return [0, 0, 0, 0];
+            }
+            if inside_triangle(u, v, 0.40, 0.31, 0.40, 0.69, 0.72, 0.50) {
+                [255, 255, 255, 255]
+            } else {
+                [255, 0, 51, 255]
+            }
+        }
+        ChatPlatform::Kick => {
+            // Neon Kick green rounded square + bold geometric black K
+            if !inside_rounded_rect(u, v, 0.05, 0.05, 0.95, 0.95, 0.20) {
+                return [0, 0, 0, 0];
+            }
+            let stem = (0.24..=0.40).contains(&u) && (0.20..=0.80).contains(&v);
+            let upper_leg = dist_to_segment(u, v, 0.36, 0.50, 0.74, 0.22) <= 0.105;
+            let lower_leg = dist_to_segment(u, v, 0.42, 0.48, 0.75, 0.78) <= 0.105;
+            if stem || upper_leg || lower_leg {
+                [10, 12, 16, 255]
+            } else {
+                [83, 252, 24, 255]
+            }
+        }
+        ChatPlatform::System => {
+            if !inside_rounded_rect(u, v, 0.05, 0.05, 0.95, 0.95, 0.24) {
+                return [0, 0, 0, 0];
+            }
+            let top_bolt = inside_triangle(u, v, 0.58, 0.15, 0.26, 0.55, 0.54, 0.55);
+            let bot_bolt = inside_triangle(u, v, 0.44, 0.45, 0.74, 0.45, 0.42, 0.85);
+            if top_bolt || bot_bolt {
+                [10, 14, 20, 255]
+            } else {
+                [34, 211, 238, 255]
+            }
+        }
+    }
+}
+
+/// Draws a 2x2 supersampled anti-aliased platform logo with a soft drop shadow into the BGRA canvas.
+fn draw_platform_icon_aa(
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    platform: ChatPlatform,
+    origin_x: i32,
+    origin_y: i32,
+    size: i32,
+) {
+    let sz = size.max(12);
+    let inv_sz = 1.0 / sz as f32;
+    const OFFSETS: [f32; 2] = [0.25, 0.75];
+
+    // Subtle 1px drop shadow behind the icon so it pops over light or dark gameplay
+    for py in 0..sz {
+        for px in 0..sz {
+            let mut a_sum = 0u32;
+            for oy in OFFSETS {
+                for ox in OFFSETS {
+                    let u = (px as f32 + ox) * inv_sz;
+                    let v = (py as f32 + oy) * inv_sz;
+                    a_sum += sample_platform_icon(platform, u, v)[3] as u32;
+                }
+            }
+            let a = (a_sum / 4) as u8;
+            if a > 0 {
+                let sh_a = ((a as u32 * 165) / 255) as u8;
+                blend_over_premul_bgra(
+                    dst,
+                    width,
+                    height,
+                    origin_x + px + 1,
+                    origin_y + py + 1,
+                    0,
+                    0,
+                    0,
+                    sh_a,
+                );
+            }
+        }
+    }
+
+    // Crisp foreground 2x2 supersampled icon
+    for py in 0..sz {
+        for px in 0..sz {
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut a_sum = 0u32;
+            for oy in OFFSETS {
+                for ox in OFFSETS {
+                    let u = (px as f32 + ox) * inv_sz;
+                    let v = (py as f32 + oy) * inv_sz;
+                    let c = sample_platform_icon(platform, u, v);
+                    let a = c[3] as u32;
+                    r_sum += c[0] as u32 * a;
+                    g_sum += c[1] as u32 * a;
+                    b_sum += c[2] as u32 * a;
+                    a_sum += a;
+                }
+            }
+            if a_sum > 0 {
+                let a = (a_sum / 4).min(255) as u8;
+                let r = (r_sum / a_sum).min(255) as u8;
+                let g = (g_sum / a_sum).min(255) as u8;
+                let b = (b_sum / a_sum).min(255) as u8;
+                blend_over_premul_bgra(dst, width, height, origin_x + px, origin_y + py, r, g, b, a);
+            }
+        }
+    }
+}
+
+/// Paints a translucent placement guide frame + corner resize grip ONLY when unlocked (`!click_through`).
+fn draw_unlocked_placement_frame(dst: &mut [u8], width: usize, height: usize) {
+    let w = width as i32;
+    let h = height as i32;
+    // Faint dark tint so every pixel inside is clickable for smooth dragging
+    for y in 0..h {
+        for x in 0..w {
+            blend_over_premul_bgra(dst, width, height, x, y, 10, 14, 22, 56);
+        }
+    }
+    // Crisp 1px dashed cyan perimeter border
+    for x in 0..w {
+        if (x / 6) % 2 == 0 {
+            blend_over_premul_bgra(dst, width, height, x, 0, 34, 211, 238, 220);
+            blend_over_premul_bgra(dst, width, height, x, h - 1, 34, 211, 238, 220);
+        }
+    }
+    for y in 0..h {
+        if (y / 6) % 2 == 0 {
+            blend_over_premul_bgra(dst, width, height, 0, y, 34, 211, 238, 220);
+            blend_over_premul_bgra(dst, width, height, w - 1, y, 34, 211, 238, 220);
+        }
+    }
+    // Subtle header tint strip
+    for y in 1..22.min(h) {
+        for x in 1..(w - 1).max(1) {
+            blend_over_premul_bgra(dst, width, height, x, y, 14, 20, 30, 145);
+        }
+    }
+    // Highlighted bottom-right diagonal resize grip (3 crisp cyan bars)
+    for d in [5, 10, 15] {
+        for k in 0..d {
+            let gx = w - 2 - k;
+            let gy = h - 2 - (d - 1 - k);
+            blend_over_premul_bgra(dst, width, height, gx, gy, 34, 211, 238, 240);
+            blend_over_premul_bgra(dst, width, height, gx - 1, gy, 34, 211, 238, 170);
+        }
+    }
+}
+
+/// Composites grayscale antialiased text coverage from a black scratch DIB onto `dst` with a
+/// soft readability shadow + optional two-tone author/body coloring.
+#[allow(clippy::too_many_arguments)]
+fn composite_text_with_shadow(
+    dst: &mut [u8],
+    scratch: &[u8],
+    width: usize,
+    height: usize,
+    clip: RECT,
+    author_end_x: i32,
+    first_line_bottom_y: i32,
+    author_rgb: [u8; 3],
+    body_rgb: [u8; 3],
+) {
+    let x0 = clip.left.max(0);
+    let y0 = clip.top.max(0);
+    let x1 = clip.right.min(width as i32);
+    let y1 = clip.bottom.min(height as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    // Pass 1: Soft dark shadow + micro-outline for instant legibility over bright or dark games
+    for y in y0..y1 {
+        let row_off = (y as usize) * width;
+        for x in x0..x1 {
+            let cov = scratch[(row_off + (x as usize)) * 4 + 1]; // green channel of white-on-black AA
+            if cov == 0 {
+                continue;
+            }
+            let outline_a = ((cov as u32 * 135) / 255) as u8;
+            let drop1_a = ((cov as u32 * 225) / 255) as u8;
+            let drop2_a = ((cov as u32 * 115) / 255) as u8;
+
+            blend_over_premul_bgra(dst, width, height, x - 1, y, 0, 0, 0, outline_a);
+            blend_over_premul_bgra(dst, width, height, x + 1, y, 0, 0, 0, outline_a);
+            blend_over_premul_bgra(dst, width, height, x, y - 1, 0, 0, 0, outline_a);
+            blend_over_premul_bgra(dst, width, height, x, y + 1, 0, 0, 0, outline_a);
+            blend_over_premul_bgra(dst, width, height, x + 1, y + 1, 0, 0, 0, drop1_a);
+            blend_over_premul_bgra(dst, width, height, x + 2, y + 2, 0, 0, 0, drop2_a);
+        }
+    }
+
+    // Pass 2: Crisp foreground glyphs
+    for y in y0..y1 {
+        let row_off = (y as usize) * width;
+        for x in x0..x1 {
+            let cov = scratch[(row_off + (x as usize)) * 4 + 1];
+            if cov == 0 {
+                continue;
+            }
+            let col = if y < first_line_bottom_y && x < author_end_x {
+                author_rgb
+            } else {
+                body_rgb
+            };
+            blend_over_premul_bgra(dst, width, height, x, y, col[0], col[1], col[2], cov);
+        }
+    }
+}
+
+/// Renders the entire per-pixel-alpha HUD surface and pushes it atomically via `UpdateLayeredWindow`.
+unsafe fn render_layered_hud(hwnd: HWND) {
     let (cfg, lines) = match hud_state().lock() {
         Ok(g) => (g.config.clone(), g.lines.clone()),
         Err(_) => return,
     };
 
     unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.is_invalid() {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let w = (wr.right - wr.left).clamp(HUD_MIN_W, HUD_MAX_W);
+        let h = (wr.bottom - wr.top).clamp(HUD_MIN_H, HUD_MAX_H);
+        let wu = w as usize;
+        let hu = h as usize;
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
             return;
         }
 
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let scratch_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() || scratch_dc.is_invalid() {
+            if !mem_dc.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+            }
+            if !scratch_dc.is_invalid() {
+                let _ = DeleteDC(scratch_dc);
+            }
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
 
-        // Obsidian dark glass background
-        let bg_brush = CreateSolidBrush(rgb(9, 12, 18));
-        FillRect(hdc, &client, bg_brush);
-        let _ = DeleteObject(bg_brush.into());
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
-        // Crisp 1px perimeter border (cyan when movable/unlocked, slate when locked click-through)
-        let border_col = if cfg.click_through {
-            rgb(44, 52, 68)
-        } else {
-            rgb(34, 211, 238)
+        let mut dst_bits: *mut c_void = std::ptr::null_mut();
+        let mut scratch_bits: *mut c_void = std::ptr::null_mut();
+        let Ok(dst_bmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut dst_bits, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = DeleteDC(scratch_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
         };
-        let border_brush = CreateSolidBrush(border_col);
-        let top_bar = RECT {
-            left: 0,
-            top: 0,
-            right: client.right,
-            bottom: 2,
+        let Ok(scratch_bmp) =
+            CreateDIBSection(Some(scratch_dc), &bmi, DIB_RGB_COLORS, &mut scratch_bits, None, 0)
+        else {
+            let _ = DeleteObject(dst_bmp.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = DeleteDC(scratch_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
         };
-        let bot_bar = RECT {
-            left: 0,
-            top: (client.bottom - 1).max(0),
-            right: client.right,
-            bottom: client.bottom,
-        };
-        let left_bar = RECT {
-            left: 0,
-            top: 0,
-            right: 1,
-            bottom: client.bottom,
-        };
-        let right_bar = RECT {
-            left: (client.right - 1).max(0),
-            top: 0,
-            right: client.right,
-            bottom: client.bottom,
-        };
-        FillRect(hdc, &top_bar, border_brush);
-        FillRect(hdc, &bot_bar, border_brush);
-        FillRect(hdc, &left_bar, border_brush);
-        FillRect(hdc, &right_bar, border_brush);
-        let _ = DeleteObject(border_brush.into());
 
-        let _ = SetBkMode(hdc, TRANSPARENT);
+        let old_dst = SelectObject(mem_dc, dst_bmp.into());
+        let old_scratch = SelectObject(scratch_dc, scratch_bmp.into());
+
+        let byte_len = wu * hu * 4;
+        let dst = std::slice::from_raw_parts_mut(dst_bits as *mut u8, byte_len);
+        let scratch = std::slice::from_raw_parts_mut(scratch_bits as *mut u8, byte_len);
+        dst.fill(0); // 100% pure transparent background!
+
         let font_face = to_wide("Segoe UI");
-        let font_h = cfg.font_size.clamp(12, 24);
+        let font_h = cfg.font_size.clamp(11, 30);
+        // FONT_QUALITY(4) = ANTIALIASED_QUALITY (pure grayscale AA, zero ClearType color fringes!)
         let header_font = CreateFontW(
             13,
             0,
@@ -424,7 +912,7 @@ unsafe fn paint_hud(hwnd: HWND) {
             FONT_CHARSET(0),
             FONT_OUTPUT_PRECISION(0),
             FONT_CLIP_PRECISION(0),
-            FONT_QUALITY(5), // CLEARTYPE_QUALITY
+            FONT_QUALITY(4),
             0,
             PCWSTR(font_face.as_ptr()),
         );
@@ -433,172 +921,243 @@ unsafe fn paint_hud(hwnd: HWND) {
             0,
             0,
             0,
-            FW_NORMAL.0 as i32,
+            FW_SEMIBOLD.0 as i32,
             0,
             0,
             0,
             FONT_CHARSET(0),
             FONT_OUTPUT_PRECISION(0),
             FONT_CLIP_PRECISION(0),
-            FONT_QUALITY(5),
+            FONT_QUALITY(4),
             0,
             PCWSTR(font_face.as_ptr()),
         );
 
-        // Compact HUD header strip
-        let hdr_bg = CreateSolidBrush(rgb(15, 19, 27));
-        let hdr_rect = RECT {
-            left: 1,
-            top: 2,
-            right: (client.right - 1).max(1),
-            bottom: 24,
-        };
-        FillRect(hdc, &hdr_rect, hdr_bg);
-        let _ = DeleteObject(hdr_bg.into());
+        let _ = SetBkMode(scratch_dc, TRANSPARENT);
+        SetTextColor(scratch_dc, rgb(255, 255, 255));
+        let old_font = SelectObject(scratch_dc, header_font.into());
 
-        let old_font = SelectObject(hdc, header_font.into());
-        SetTextColor(
-            hdc,
-            if cfg.click_through {
-                rgb(127, 138, 159)
-            } else {
-                rgb(34, 211, 238)
-            },
-        );
-        let hdr_text = if cfg.click_through {
-            "VANTACAST CHAT HUD  (CLICK-THROUGH)"
-        } else {
-            "VANTACAST CHAT HUD  (DRAG TO MOVE)"
-        };
-        let mut hdr_w: Vec<u16> = hdr_text.encode_utf16().collect();
-        let mut hdr_text_rect = RECT {
-            left: 10,
-            top: 5,
-            right: (client.right - 8).max(10),
-            bottom: 22,
-        };
-        DrawTextW(hdc, &mut hdr_w, &mut hdr_text_rect, DT_LEFT | DT_NOPREFIX);
-
-        // Draw newest messages bottom-to-top so latest chat is always visible at the bottom!
-        let _ = SelectObject(hdc, body_font.into());
-        let pad_x = 10;
-        let max_right = (client.right - pad_x).max(pad_x + 40);
-        let mut cursor_y = client.bottom - 8;
-
-        if lines.is_empty() {
-            SetTextColor(hdc, rgb(127, 138, 159));
-            let mut empty_w: Vec<u16> = "Waiting for Twitch, YouTube, Kick, or TikTok chat..."
+        let top_limit = if !cfg.click_through {
+            draw_unlocked_placement_frame(dst, wu, hu);
+            // Draw placement hint inside unlocked top strip
+            scratch.fill(0);
+            let mut hdr_w: Vec<u16> = "DRAG TO MOVE  ·  DRAG CORNERS TO RESIZE"
                 .encode_utf16()
                 .collect();
-            let mut r = RECT {
-                left: pad_x,
-                top: 34,
-                right: max_right,
-                bottom: client.bottom - 8,
+            let mut hdr_r = RECT {
+                left: 8,
+                top: 4,
+                right: (w - 8).max(8),
+                bottom: 21,
             };
             DrawTextW(
-                hdc,
-                &mut empty_w,
-                &mut r,
-                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                scratch_dc,
+                &mut hdr_w,
+                &mut hdr_r,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
             );
+            composite_text_with_shadow(
+                dst,
+                scratch,
+                wu,
+                hu,
+                hdr_r,
+                w,
+                22,
+                [34, 211, 238],
+                [34, 211, 238],
+            );
+            26
+        } else {
+            4
+        };
+
+        let _ = SelectObject(scratch_dc, body_font.into());
+
+        let pad_x = 8;
+        let icon_size = (font_h + 1).clamp(14, 28);
+        let icon_gap = 6;
+        let text_left = pad_x + icon_size + icon_gap;
+        let max_right = (w - pad_x).max(text_left + 40);
+        let mut cursor_y = h - 8;
+
+        // Measure single-line height once for accurate author-line coloring & icon alignment
+        let mut line_sample: Vec<u16> = "Ag".encode_utf16().collect();
+        let mut line_calc = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 0,
+        };
+        let single_line_h = DrawTextW(
+            scratch_dc,
+            &mut line_sample,
+            &mut line_calc,
+            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        )
+        .max(font_h);
+
+        if lines.is_empty() {
+            // Only show a faint waiting hint while positioning (`!click_through`), keeping
+            // locked screen 100% spotless until a real message arrives!
+            if !cfg.click_through {
+                scratch.fill(0);
+                let mut empty_w: Vec<u16> = "Chat messages will float here with no background..."
+                    .encode_utf16()
+                    .collect();
+                let mut r = RECT {
+                    left: pad_x,
+                    top: top_limit + 8,
+                    right: (w - pad_x).max(pad_x + 40),
+                    bottom: h - 10,
+                };
+                DrawTextW(
+                    scratch_dc,
+                    &mut empty_w,
+                    &mut r,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                composite_text_with_shadow(
+                    dst,
+                    scratch,
+                    wu,
+                    hu,
+                    r,
+                    0,
+                    0,
+                    [180, 192, 210],
+                    [180, 192, 210],
+                );
+            }
         } else {
             for line in lines.iter().rev() {
-                if cursor_y <= 30 {
+                if cursor_y <= top_limit + single_line_h {
                     break;
                 }
-                let (tag, tag_col) = platform_tag_and_color(line.platform);
-                let full_text = format!("[{tag}] {}: {}", line.author, line.body);
+
+                let full_text = format!("{}: {}", line.author, line.body);
                 let mut wide: Vec<u16> = full_text.encode_utf16().collect();
 
-                // Measure wrapped height first
                 let mut calc = RECT {
-                    left: pad_x + 7,
+                    left: text_left,
                     top: 0,
                     right: max_right,
                     bottom: 0,
                 };
-                // DT_CALCRECT = 0x0400
                 let measured_h = DrawTextW(
-                    hdc,
+                    scratch_dc,
                     &mut wide,
                     &mut calc,
-                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
                 )
-                .max(font_h);
+                .max(single_line_h);
 
-                let row_top = cursor_y - measured_h;
-                if row_top < 28 {
+                let row_h = measured_h.max(icon_size);
+                let row_top = cursor_y - row_h;
+                if row_top < top_limit {
                     break;
                 }
 
-                // Crisp 3px platform accent bar on the left of each message
-                let bar_brush = CreateSolidBrush(tag_col);
-                let bar_rect = RECT {
-                    left: pad_x,
-                    top: row_top + 2,
-                    right: pad_x + 3,
-                    bottom: cursor_y - 2,
+                // Measure author prefix width for clean two-tone coloring on line 1
+                let author_prefix = format!("{}: ", line.author);
+                let mut pref_w_utf16: Vec<u16> = author_prefix.encode_utf16().collect();
+                let mut pref_calc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: max_right - text_left,
+                    bottom: 0,
                 };
-                FillRect(hdc, &bar_rect, bar_brush);
-                let _ = DeleteObject(bar_brush.into());
+                DrawTextW(
+                    scratch_dc,
+                    &mut pref_w_utf16,
+                    &mut pref_calc,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let author_end_x = (text_left + pref_calc.right).min(max_right);
 
-                // Draw crisp message text (subtle tint using author/body contrast)
-                let author_prefix = format!("[{tag}] {}: ", line.author);
+                // Clear only this row's band in scratch DIB for max speed
+                let band_top = row_top.max(0) as usize;
+                let band_bot = (cursor_y + 2).min(h) as usize;
+                if band_top < band_bot {
+                    scratch[band_top * wu * 4..band_bot * wu * 4].fill(0);
+                }
+
                 let mut draw_rect = RECT {
-                    left: pad_x + 7,
+                    left: text_left,
                     top: row_top,
                     right: max_right,
                     bottom: cursor_y,
                 };
-                // Shadow pass (1px offset for crisp legibility over bright games)
-                SetTextColor(hdc, rgb(0, 0, 0));
-                let mut shadow_rect = RECT {
-                    left: draw_rect.left + 1,
-                    top: draw_rect.top + 1,
-                    right: draw_rect.right + 1,
-                    bottom: draw_rect.bottom + 1,
-                };
                 DrawTextW(
-                    hdc,
-                    &mut wide,
-                    &mut shadow_rect,
-                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
-                );
-
-                // Foreground crisp white body
-                SetTextColor(hdc, rgb(237, 241, 247));
-                DrawTextW(
-                    hdc,
+                    scratch_dc,
                     &mut wide,
                     &mut draw_rect,
                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                 );
 
-                // Overlay colored "[TAG] Author:" prefix on first line
-                let mut pref_w: Vec<u16> = author_prefix.encode_utf16().collect();
+                // Draw crisp anti-aliased platform logo aligned with the first line of text
+                let icon_y = row_top + ((single_line_h - icon_size) / 2).max(0);
+                draw_platform_icon_aa(dst, wu, hu, line.platform, pad_x, icon_y, icon_size);
+
+                // Composite shadowed + colored author & crisp white message body
                 let author_col = if line.platform == ChatPlatform::System {
-                    rgb(34, 211, 238)
+                    [34, 211, 238]
                 } else {
-                    rgb(line.author_rgb[0], line.author_rgb[1], line.author_rgb[2])
+                    boost_author_color(line.author_rgb)
                 };
-                SetTextColor(hdc, author_col);
-                let mut pref_rect = RECT {
-                    left: pad_x + 7,
-                    top: row_top,
-                    right: max_right,
-                    bottom: row_top + font_h + 4,
-                };
-                DrawTextW(hdc, &mut pref_w, &mut pref_rect, DT_LEFT | DT_NOPREFIX);
+                composite_text_with_shadow(
+                    dst,
+                    scratch,
+                    wu,
+                    hu,
+                    draw_rect,
+                    author_end_x,
+                    row_top + single_line_h,
+                    author_col,
+                    [246, 249, 255],
+                );
 
                 cursor_y = row_top - 6;
             }
         }
 
-        let _ = SelectObject(hdc, old_font);
+        // Apply global user opacity cleanly via BLENDFUNCTION.SourceConstantAlpha
+        let global_alpha = (cfg.opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: global_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let pt_dst = POINT {
+            x: wr.left,
+            y: wr.top,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            Some(&pt_dst),
+            Some(&sz),
+            Some(mem_dc),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+
+        let _ = SelectObject(scratch_dc, old_font);
+        let _ = SelectObject(mem_dc, old_dst);
+        let _ = SelectObject(scratch_dc, old_scratch);
         let _ = DeleteObject(header_font.into());
         let _ = DeleteObject(body_font.into());
-        let _ = EndPaint(hwnd, &ps);
+        let _ = DeleteObject(dst_bmp.into());
+        let _ = DeleteObject(scratch_bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = DeleteDC(scratch_dc);
+        let _ = ReleaseDC(None, screen_dc);
     }
 }
 
@@ -614,9 +1173,34 @@ mod tests {
             HudCorner::BottomLeft,
             HudCorner::BottomRight,
         ] {
-            let (x, y) = compute_hud_corner_pos(1920, 1080, 350, 260, corner);
-            assert!(x >= 0 && x + 350 <= 1920, "x={x} out of bounds for {corner:?}");
-            assert!(y >= 0 && y + 260 <= 1080, "y={y} out of bounds for {corner:?}");
+            let (x, y) = compute_hud_corner_pos(1920, 1080, 380, 300, corner);
+            assert!((0..=1920 - 380).contains(&x));
+            assert!((0..=1080 - 300).contains(&y));
+        }
+    }
+
+    #[test]
+    fn free_roam_rect_honors_custom_xy_and_clamps_sizes() {
+        let cfg = ChatHudConfig {
+            pos_x: Some(640),
+            pos_y: Some(320),
+            width: 500,
+            height: 420,
+            ..Default::default()
+        };
+        let (x, y, w, h) = resolve_hud_rect(1920, 1080, &cfg);
+        assert_eq!((x, y, w, h), (640, 320, 500, 420));
+
+        // Platform logos sample opaque foreground colors at center
+        for platform in [
+            ChatPlatform::Twitch,
+            ChatPlatform::TikTok,
+            ChatPlatform::YouTube,
+            ChatPlatform::Kick,
+            ChatPlatform::System,
+        ] {
+            let c = sample_platform_icon(platform, 0.5, 0.5);
+            assert!(c[3] > 200, "platform {:?} icon should be opaque at center", platform);
         }
     }
 }

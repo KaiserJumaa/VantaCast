@@ -7,7 +7,7 @@
 
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
-    BroadcastInfo, ChatHudConfig, HudCorner, SavedAudioTrack, SavedStreamTarget, StudioConfig,
+    BroadcastInfo, ChatHudConfig, SavedAudioTrack, SavedStreamTarget, StudioConfig,
 };
 use crate::connect;
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
@@ -271,7 +271,6 @@ pub struct RustCastApp {
     show_hud_popover: bool,
     hud_popover_anchor: Pos2,
     hud_popover_spring: Spring1D,
-    hud_corner_spring: Spring1D,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -762,10 +761,6 @@ impl RustCastApp {
             ),
             twitch_sync_rx: None,
             twitch_sync_status: None,
-            hud_corner_spring: Spring1D::new(
-                chat_hud_cfg.corner.index() as f32,
-                SpringConfig::snappy(),
-            ),
             chat_hud_cfg,
             chat_hud,
             show_hud_popover: false,
@@ -2067,7 +2062,6 @@ impl RustCastApp {
             || !self.go_live_spring.is_settled()
             || !self.go_live_mode_spring.is_settled()
             || !self.hud_popover_spring.is_settled()
-            || !self.hud_corner_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -7466,7 +7460,7 @@ impl RustCastApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "See-through overlay that floats over borderless games with 0% input steal so you can read Twitch, YT, Kick & TikTok chat on 1 monitor.",
+                                    "Pure floating chat with platform icons and zero background box. Unlock to drag anywhere on screen and drag any corner or edge to resize.",
                                 )
                                 .size(11.0)
                                 .color(theme::MUTED),
@@ -7475,12 +7469,13 @@ impl RustCastApp {
                         );
                         ui.add_space(8.0);
 
+                        let mut cfg_dirty = false;
                         if widgets::studio_button(
                             ui,
                             if self.chat_hud_cfg.enabled {
                                 "Turn Off Chat HUD"
                             } else {
-                                "Enable Transparent Chat HUD"
+                                "Enable Floating Chat HUD"
                             },
                             Some(IconKind::Eye),
                             if self.chat_hud_cfg.enabled {
@@ -7493,57 +7488,75 @@ impl RustCastApp {
                         .clicked()
                         {
                             self.chat_hud_cfg.enabled = !self.chat_hud_cfg.enabled;
-                            let _ = self.save_studio_config();
+                            cfg_dirty = true;
                         }
 
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("SCREEN CORNER")
-                                .strong()
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(3.0);
-                        if let Some(idx) = widgets::segmented_control(
+                        ui.add_space(6.0);
+                        if widgets::studio_button(
                             ui,
-                            "hud_corner_seg",
-                            None,
-                            &["Top-L", "Top-R", "Bot-L", "Bot-R"],
-                            self.chat_hud_cfg.corner.index(),
-                            self.hud_corner_spring.value,
-                            28.0,
-                            70.0,
-                        ) {
-                            self.chat_hud_cfg.corner = HudCorner::from_index(idx);
-                            self.hud_corner_spring
-                                .set_target(idx as f32, self.reduced_motion);
+                            if self.chat_hud_cfg.click_through {
+                                "Unlock: Free-Roam Move & Resize"
+                            } else {
+                                "Lock HUD (Click-Through, No Background)"
+                            },
+                            Some(if self.chat_hud_cfg.click_through {
+                                IconKind::Unlock
+                            } else {
+                                IconKind::Lock
+                            }),
+                            if self.chat_hud_cfg.click_through {
+                                StudioButtonStyle::Subtle
+                            } else {
+                                StudioButtonStyle::ActiveWarn
+                            },
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            self.chat_hud_cfg.enabled = true;
+                            self.chat_hud_cfg.click_through = !self.chat_hud_cfg.click_through;
+                            cfg_dirty = true;
+                        }
+
+                        if !self.chat_hud_cfg.click_through {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Placement active: drag the cyan frame anywhere on your screen or pull any corner/edge to resize.",
+                                )
+                                .size(10.5)
+                                .color(theme::ACCENT),
+                            );
                         }
 
                         ui.add_space(8.0);
                         let op_txt = format!("{:.0}%", self.chat_hud_cfg.opacity * 100.0);
-                        widgets::ruler_slider(
+                        if widgets::ruler_slider(
                             ui,
-                            "See-Through Opacity",
+                            "Text Opacity",
                             &mut self.chat_hud_cfg.opacity,
-                            0.25..=0.95,
-                            0.72,
+                            0.20..=1.0,
+                            0.92,
                             &op_txt,
                             theme::ACCENT,
-                        );
+                        ) {
+                            cfg_dirty = true;
+                        }
                         ui.add_space(4.0);
 
                         let mut w_f = self.chat_hud_cfg.width as f32;
                         let w_txt = format!("{} px", self.chat_hud_cfg.width);
                         if widgets::ruler_slider(
                             ui,
-                            "HUD Width",
+                            "Chat Width",
                             &mut w_f,
-                            240.0..=520.0,
-                            350.0,
+                            180.0..=900.0,
+                            380.0,
                             &w_txt,
                             theme::ACCENT,
                         ) {
                             self.chat_hud_cfg.width = w_f.round() as i32;
+                            cfg_dirty = true;
                         }
                         ui.add_space(4.0);
 
@@ -7551,14 +7564,15 @@ impl RustCastApp {
                         let h_txt = format!("{} px", self.chat_hud_cfg.height);
                         if widgets::ruler_slider(
                             ui,
-                            "HUD Height",
+                            "Chat Height",
                             &mut h_f,
-                            160.0..=480.0,
-                            260.0,
+                            100.0..=800.0,
+                            300.0,
                             &h_txt,
                             theme::ACCENT,
                         ) {
                             self.chat_hud_cfg.height = h_f.round() as i32;
+                            cfg_dirty = true;
                         }
                         ui.add_space(4.0);
 
@@ -7566,41 +7580,82 @@ impl RustCastApp {
                         let f_txt = format!("{} px", self.chat_hud_cfg.font_size);
                         if widgets::ruler_slider(
                             ui,
-                            "Text Size",
+                            "Text & Icon Size",
                             &mut f_f,
-                            12.0..=22.0,
-                            15.0,
+                            11.0..=30.0,
+                            16.0,
                             &f_txt,
                             theme::ACCENT,
                         ) {
                             self.chat_hud_cfg.font_size = f_f.round() as i32;
+                            cfg_dirty = true;
                         }
 
                         ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut self.chat_hud_cfg.click_through,
-                            "Click-Through (uncheck briefly to drag HUD anywhere)",
-                        );
-                        ui.checkbox(
-                            &mut self.chat_hud_cfg.hide_from_capture,
-                            "Hide HUD from Stream Capture (only visible to you)",
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.chat_hud_cfg.hide_from_capture,
+                                "Hide HUD from Stream Capture (only visible to you)",
+                            )
+                            .changed()
+                        {
+                            cfg_dirty = true;
+                        }
                         ui.add_space(6.0);
-                        if ui.button("Send Test Message to HUD").clicked() {
-                            push_test_msg = true;
+                        ui.horizontal(|ui| {
+                            if ui.button("Preview Platform Icons").clicked() {
+                                push_test_msg = true;
+                            }
+                            if ui.button("Reset Position").clicked() {
+                                self.chat_hud_cfg.pos_x = None;
+                                self.chat_hud_cfg.pos_y = None;
+                                self.chat_hud_cfg.width = 380;
+                                self.chat_hud_cfg.height = 300;
+                                cfg_dirty = true;
+                            }
+                        });
+                        if cfg_dirty {
+                            let _ = self.save_studio_config();
                         }
                     });
             });
 
         if push_test_msg {
             self.chat_hud_cfg.enabled = true;
-            self.push_chat_message(UnifiedChatMessage {
-                platform: ChatPlatform::Twitch,
-                author: "ViewerGG".to_owned(),
-                author_rgb: [169, 112, 255],
-                badges: vec![ChatBadge::Subscriber],
-                body: "Testing the transparent 1-monitor chat HUD — zero lag!".to_owned(),
-            });
+            for (platform, author, rgb_col, body) in [
+                (
+                    ChatPlatform::Twitch,
+                    "ViewerGG",
+                    [169, 112, 255],
+                    "Twitch icon looking super crisp with zero box!",
+                ),
+                (
+                    ChatPlatform::TikTok,
+                    "tok_live",
+                    [37, 244, 238],
+                    "TikTok chat floating right over gameplay!",
+                ),
+                (
+                    ChatPlatform::YouTube,
+                    "YT_Fan",
+                    [255, 110, 110],
+                    "YouTube live message coming through clean.",
+                ),
+                (
+                    ChatPlatform::Kick,
+                    "KickClutch",
+                    [83, 252, 24],
+                    "Kick chat unified right alongside everyone else!",
+                ),
+            ] {
+                self.push_chat_message(UnifiedChatMessage {
+                    platform,
+                    author: author.to_owned(),
+                    author_rgb: rgb_col,
+                    badges: vec![ChatBadge::Subscriber],
+                    body: body.to_owned(),
+                });
+            }
         }
     }
 
@@ -8020,7 +8075,9 @@ impl eframe::App for RustCastApp {
         self.monitor_stream_health();
         self.drain_twitch_sync();
         self.drain_chat_events();
-        self.chat_hud.sync(&self.chat_hud_cfg, &self.chat_messages);
+        if self.chat_hud.sync(&mut self.chat_hud_cfg, &self.chat_messages) {
+            let _ = self.save_studio_config();
+        }
 
         let now = Instant::now();
         if now.saturating_duration_since(self.last_ram_tick) >= Duration::from_secs(1) {
@@ -8045,7 +8102,6 @@ impl eframe::App for RustCastApp {
         self.go_live_spring.step(dt_secs, rm);
         self.go_live_mode_spring.step(dt_secs, rm);
         self.hud_popover_spring.step(dt_secs, rm);
-        self.hud_corner_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
