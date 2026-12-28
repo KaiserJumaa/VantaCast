@@ -24,8 +24,8 @@ use rustcast_capture::{
     capture_window_thumbnail, list_monitors, list_windows,
 };
 use rustcast_chat::{
-    ActivityKind, ChatBadge, ChatEvent, ChatPlatform, PlatformConnectionState,
-    UnifiedActivityEvent, UnifiedChatManager, UnifiedChatMessage,
+    ActivityKind, ChatBadge, ChatEvent, ChatPlatform, DEFAULT_TIKFINITY_WS_URL,
+    PlatformConnectionState, UnifiedActivityEvent, UnifiedChatManager, UnifiedChatMessage,
 };
 use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
@@ -164,14 +164,16 @@ pub struct RustCastApp {
     last_meter_tick: Instant,
     status_toast: Option<(String, Instant)>,
 
-    // Creator rail (Unified Twitch + TikTok Activity Feed & Live Chat)
+    // Creator rail (Unified Twitch + TikTok + YouTube + Kick Activity Feed & Live Chat)
     chat_manager: UnifiedChatManager,
     chat_filter: Option<ChatPlatform>,
     twitch_channel_draft: String,
     twitch_username_draft: String,
     twitch_oauth_draft: String,
-    tiktok_username_draft: String,
     tiktok_bridge_draft: String,
+    youtube_channel_draft: String,
+    kick_channel_draft: String,
+    show_tikfinity_confirm_modal: bool,
     activities: Vec<UnifiedActivityEvent>,
     chat_messages: Vec<UnifiedChatMessage>,
     chat_draft: String,
@@ -433,13 +435,18 @@ impl RustCastApp {
             .as_ref()
             .map(|c| c.twitch_username.clone())
             .unwrap_or_default();
-        let tiktok_username_draft = saved_cfg
-            .as_ref()
-            .map(|c| c.tiktok_handle.clone())
-            .unwrap_or_default();
         let tiktok_bridge_draft = saved_cfg
             .as_ref()
             .map(|c| c.tiktok_ws_relay.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TIKFINITY_WS_URL.to_owned());
+        let youtube_channel_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.youtube_channel.clone())
+            .unwrap_or_default();
+        let kick_channel_draft = saved_cfg
+            .as_ref()
+            .map(|c| c.kick_channel.clone())
             .unwrap_or_default();
 
         let (web_overlay_tx, web_overlay_rx) = mpsc::channel();
@@ -511,8 +518,10 @@ impl RustCastApp {
             twitch_channel_draft,
             twitch_username_draft,
             twitch_oauth_draft: String::new(),
-            tiktok_username_draft,
             tiktok_bridge_draft,
+            youtube_channel_draft,
+            kick_channel_draft,
+            show_tikfinity_confirm_modal: false,
             activities: vec![
                 UnifiedActivityEvent {
                     platform: ChatPlatform::System,
@@ -525,7 +534,7 @@ impl RustCastApp {
                     platform: ChatPlatform::System,
                     kind: ActivityKind::System,
                     user: "Chat".to_owned(),
-                    action: "Click Link to connect Twitch / TikTok".to_owned(),
+                    action: "Click Link to connect Twitch, TikTok, YT, or Kick".to_owned(),
                     age: "now".to_owned(),
                 },
             ],
@@ -534,7 +543,7 @@ impl RustCastApp {
                 author: "VantaCast".to_owned(),
                 author_rgb: [34, 211, 238],
                 badges: Vec::new(),
-                body: "Unified Twitch + TikTok live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
+                body: "Unified Twitch + TikTok + YouTube + Kick live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
             }],
             chat_draft: String::new(),
             alert_until: None,
@@ -553,17 +562,11 @@ impl RustCastApp {
                     None,
                 );
             }
-            if !app.tiktok_username_draft.trim().is_empty()
-                || !app.tiktok_bridge_draft.trim().is_empty()
-            {
-                let handle = if app.tiktok_username_draft.trim().is_empty() {
-                    "tiktok"
-                } else {
-                    app.tiktok_username_draft.trim()
-                };
-                let _ = app
-                    .chat_manager
-                    .connect_tiktok(handle, Some(&app.tiktok_bridge_draft));
+            if !app.youtube_channel_draft.trim().is_empty() {
+                let _ = app.chat_manager.connect_youtube(&app.youtube_channel_draft);
+            }
+            if !app.kick_channel_draft.trim().is_empty() {
+                let _ = app.chat_manager.connect_kick(&app.kick_channel_draft);
             }
         }
 
@@ -615,8 +618,9 @@ impl RustCastApp {
                 .collect(),
             twitch_channel: self.twitch_channel_draft.clone(),
             twitch_username: self.twitch_username_draft.clone(),
-            tiktok_handle: self.tiktok_username_draft.clone(),
             tiktok_ws_relay: self.tiktok_bridge_draft.clone(),
+            youtube_channel: self.youtube_channel_draft.clone(),
+            kick_channel: self.kick_channel_draft.clone(),
             auto_connect_chat: self.auto_connect_chat,
         };
         cfg.save_to(&StudioConfig::default_path())
@@ -1853,21 +1857,17 @@ impl RustCastApp {
 
                 ui.add_space(10.0);
 
-                // Unified Live Chat Header (Twitch + TikTok logos & status dots + Link button)
-                let tw_state = self.chat_manager.twitch_status();
-                let tt_state = self.chat_manager.tiktok_status();
-                let tw_col = match tw_state {
+                // Unified Live Chat Header (Twitch + TikTok + YouTube + Kick logos & status dots + Link button)
+                let state_color = |s: &PlatformConnectionState| match s {
                     PlatformConnectionState::Connected(_) => theme::OK,
                     PlatformConnectionState::Connecting => theme::WARN,
                     PlatformConnectionState::Error(_) => theme::LIVE,
                     PlatformConnectionState::Disconnected => theme::MUTED,
                 };
-                let tt_col = match tt_state {
-                    PlatformConnectionState::Connected(_) => theme::OK,
-                    PlatformConnectionState::Connecting => theme::WARN,
-                    PlatformConnectionState::Error(_) => theme::LIVE,
-                    PlatformConnectionState::Disconnected => theme::MUTED,
-                };
+                let tw_col = state_color(&self.chat_manager.twitch_status());
+                let tt_col = state_color(&self.chat_manager.tiktok_status());
+                let yt_col = state_color(&self.chat_manager.youtube_status());
+                let kk_col = state_color(&self.chat_manager.kick_status());
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1877,25 +1877,30 @@ impl RustCastApp {
                             .color(theme::MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         if ui
                             .small_button("Link")
-                            .on_hover_text("Connect Twitch and TikTok live chat")
+                            .on_hover_text("Connect Twitch, TikTok, YouTube, and Kick live chat")
                             .clicked()
                         {
                             self.settings_tab = SettingsTab::LiveChat;
                             self.show_settings_modal = true;
                         }
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 14.0);
-                        icons::status_dot(ui, 2.8, tt_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 14.0);
-                        icons::status_dot(ui, 2.8, tw_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 13.0);
+                        icons::status_dot(ui, 2.5, kk_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 13.0);
+                        icons::status_dot(ui, 2.5, yt_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 13.0);
+                        icons::status_dot(ui, 2.5, tt_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 13.0);
+                        icons::status_dot(ui, 2.5, tw_col);
                     });
                 });
 
-                // Platform filter pills: All | Twitch | TikTok
+                // Platform filter pills: All | TW | TT | YT | Kick
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if widgets::filter_pill(ui, "All", self.chat_filter.is_none(), theme::ACCENT)
                         .clicked()
                     {
@@ -1903,7 +1908,7 @@ impl RustCastApp {
                     }
                     if widgets::filter_pill(
                         ui,
-                        "Twitch",
+                        "TW",
                         self.chat_filter == Some(ChatPlatform::Twitch),
                         theme::TWITCH,
                     )
@@ -1913,13 +1918,33 @@ impl RustCastApp {
                     }
                     if widgets::filter_pill(
                         ui,
-                        "TikTok",
+                        "TT",
                         self.chat_filter == Some(ChatPlatform::TikTok),
                         theme::TIKTOK,
                     )
                     .clicked()
                     {
                         self.chat_filter = Some(ChatPlatform::TikTok);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "YT",
+                        self.chat_filter == Some(ChatPlatform::YouTube),
+                        theme::YOUTUBE,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::YouTube);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "Kick",
+                        self.chat_filter == Some(ChatPlatform::Kick),
+                        theme::KICK,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::Kick);
                     }
                 });
                 ui.separator();
@@ -3257,7 +3282,11 @@ impl RustCastApp {
                         });
                     }
                     SettingsTab::LiveChat => {
-                        // Twitch IRC Card
+                        egui::ScrollArea::vertical()
+                            .id_salt("live_chat_settings_scroll")
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                        // 1. Twitch IRC Card
                         let tw_status = self.chat_manager.twitch_status();
                         let tw_connected = !matches!(tw_status, PlatformConnectionState::Disconnected);
                         egui::Frame::new()
@@ -3330,9 +3359,113 @@ impl RustCastApp {
                                 );
                             });
 
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
 
-                        // TikTok Live Card
+                        // 2. YouTube Live Chat Card (Zero-Login InnerTube)
+                        let yt_status = self.chat_manager.youtube_status();
+                        let yt_connected = !matches!(yt_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::YOUTUBE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 18.0);
+                                    ui.label(
+                                        RichText::new("YouTube Live Chat (Zero-Login)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel / URL:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.youtube_channel_draft)
+                                            .hint_text("@LofiGirl or youtube.com/watch?v=...")
+                                            .desired_width(230.0),
+                                    );
+                                    if yt_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_youtube();
+                                            toast_msg = Some("Disconnected YouTube chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect YouTube").clicked() {
+                                        match self.chat_manager.connect_youtube(&self.youtube_channel_draft) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to YouTube live chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", yt_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(7.0);
+
+                        // 3. Kick Live Chat Card (Zero-Login)
+                        let kk_status = self.chat_manager.kick_status();
+                        let kk_connected = !matches!(kk_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::KICK))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 18.0);
+                                    ui.label(
+                                        RichText::new("Kick Live Chat (Zero-Login)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.kick_channel_draft)
+                                            .hint_text("e.g. xqc or kick.com/yourname")
+                                            .desired_width(230.0),
+                                    );
+                                    if kk_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_kick();
+                                            toast_msg = Some("Disconnected Kick chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect Kick").clicked() {
+                                        match self.chat_manager.connect_kick(&self.kick_channel_draft) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to Kick live chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", kk_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(7.0);
+
+                        // 4. TikTok Live Card — Clean 1-Click TikFinity Connect (Warning shown in popup modal!)
                         let tt_status = self.chat_manager.tiktok_status();
                         let tt_connected = !matches!(tt_status, PlatformConnectionState::Disconnected);
                         egui::Frame::new()
@@ -3344,7 +3477,7 @@ impl RustCastApp {
                                 ui.horizontal(|ui| {
                                     icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 18.0);
                                     ui.label(
-                                        RichText::new("TikTok Live Chat & Events")
+                                        RichText::new("TikTok Live Chat (1-Click TikFinity Relay)")
                                             .strong()
                                             .size(12.5)
                                             .color(theme::INK),
@@ -3352,36 +3485,9 @@ impl RustCastApp {
                                 });
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("@Handle:").size(12.0).color(theme::MUTED));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.tiktok_username_draft)
-                                            .hint_text("@yourhandle")
-                                            .desired_width(220.0),
-                                    );
-                                    if tt_connected {
-                                        if ui.button("Disconnect").clicked() {
-                                            self.chat_manager.disconnect_tiktok();
-                                            toast_msg = Some("Disconnected TikTok Live".to_owned());
-                                        }
-                                    } else if ui.button("Connect TikTok").clicked() {
-                                        match self.chat_manager.connect_tiktok(
-                                            &self.tiktok_username_draft,
-                                            Some(&self.tiktok_bridge_draft),
-                                        ) {
-                                            Ok(()) => {
-                                                toast_msg = Some("Connecting to TikTok Live...".to_owned());
-                                            }
-                                            Err(err) => {
-                                                toast_msg = Some(err.to_string());
-                                            }
-                                        }
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("WS Relay:")
-                                            .size(11.0)
+                                        RichText::new("Relay:")
+                                            .size(11.5)
                                             .color(theme::MUTED),
                                     );
                                     ui.add(
@@ -3389,56 +3495,15 @@ impl RustCastApp {
                                             .hint_text("ws://127.0.0.1:21213/")
                                             .desired_width(210.0),
                                     );
-                                    if ui
-                                        .button("1-Click Link TikFinity")
-                                        .on_hover_text(
-                                            "Auto-fill ws://127.0.0.1:21213/ and connect to running TikFinity",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.tiktok_bridge_draft =
-                                            "ws://127.0.0.1:21213/".to_owned();
-                                        let handle = if self.tiktok_username_draft.trim().is_empty()
-                                        {
-                                            "tiktok"
-                                        } else {
-                                            self.tiktok_username_draft.trim()
-                                        };
-                                        match self.chat_manager.connect_tiktok(
-                                            handle,
-                                            Some(&self.tiktok_bridge_draft),
-                                        ) {
-                                            Ok(()) => {
-                                                toast_msg = Some(
-                                                    "Linking to TikFinity on ws://127.0.0.1:21213/..."
-                                                        .to_owned(),
-                                                );
-                                            }
-                                            Err(err) => {
-                                                toast_msg = Some(err.to_string());
-                                            }
+                                    if tt_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_tiktok();
+                                            toast_msg = Some("Disconnected TikTok relay".to_owned());
                                         }
+                                    } else if ui.button("1-Click Connect TikTok").clicked() {
+                                        self.show_tikfinity_confirm_modal = true;
                                     }
                                 });
-                                ui.add_space(5.0);
-                                egui::Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
-                                    .stroke(Stroke::new(1.0, theme::WARN))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(
-                                                    "PERFORMANCE NOTICE: TikTok blocks direct unauthenticated chat (HTTP 403), so live TikTok chat requires TikFinity running externally (~150-300 MB RAM, ~1% CPU). Keep TikFinity minimized to tray with Hardware Acceleration OFF for ~0 ms in-game input delay.",
-                                                )
-                                                .size(10.5)
-                                                .color(theme::WARN),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!("Status: {:?}", tt_status))
                                         .monospace()
@@ -3450,12 +3515,12 @@ impl RustCastApp {
                         ui.add_space(6.0);
                         ui.checkbox(
                             &mut self.auto_connect_chat,
-                            "Auto-connect saved Twitch / TikFinity chat when app launches",
+                            "Auto-connect saved Twitch / YouTube / Kick chat when app launches",
                         );
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         if ui
-                            .button("Preview Merged Twitch + TikTok Chat & Badges")
+                            .button("Preview Merged 4-Platform Chat & Badges")
                             .clicked()
                         {
                             self.push_chat_message(UnifiedChatMessage {
@@ -3463,7 +3528,21 @@ impl RustCastApp {
                                 author: "NightMod".to_owned(),
                                 author_rgb: [169, 112, 255],
                                 badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
-                                body: "Twitch chat with real Glitch logo, Mod sword, and Sub star!".to_owned(),
+                                body: "Twitch chat with Glitch logo, Mod sword, and Sub star!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::YouTube,
+                                author: "LofiFan".to_owned(),
+                                author_rgb: [255, 86, 86],
+                                badges: vec![ChatBadge::Subscriber],
+                                body: "YouTube Live coming in crisp!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::Kick,
+                                author: "KickClutch".to_owned(),
+                                author_rgb: [83, 252, 24],
+                                badges: vec![ChatBadge::Vip],
+                                body: "Kick chat merged right alongside Twitch & YT!".to_owned(),
                             });
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::TikTok,
@@ -3472,23 +3551,10 @@ impl RustCastApp {
                                 badges: Vec::new(),
                                 body: "Watching from TikTok Live, zero lag!".to_owned(),
                             });
-                            self.push_activity(UnifiedActivityEvent {
-                                platform: ChatPlatform::Twitch,
-                                kind: ActivityKind::Sub,
-                                user: "Kairo".to_owned(),
-                                action: "subscribed at Tier 1 (6 months)".to_owned(),
-                                age: "now".to_owned(),
-                            });
-                            self.push_activity(UnifiedActivityEvent {
-                                platform: ChatPlatform::TikTok,
-                                kind: ActivityKind::TikTokGift,
-                                user: "Rex".to_owned(),
-                                action: "sent Rose on TikTok".to_owned(),
-                                age: "now".to_owned(),
-                            });
                             toast_msg =
-                                Some("Added sample Twitch + TikTok chat & events".to_owned());
+                                Some("Added sample Twitch + YT + Kick + TikTok chat".to_owned());
                         }
+                            });
                     }
                     SettingsTab::HotkeysStorage => {
                         let mut hk_on = self.hotkeys.is_enabled();
@@ -3571,6 +3637,83 @@ impl RustCastApp {
             self.toast(msg);
         }
         self.show_settings_modal = open;
+    }
+
+    /// Clean popup confirmation dialog explaining TikFinity external performance impact before connecting.
+    fn draw_tikfinity_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_tikfinity_confirm_modal {
+            return;
+        }
+
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Window::new("TikTok Live — Performance Notice")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(430.0, 180.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 20.0);
+                    ui.label(
+                        RichText::new("External TikFinity Relay Required")
+                            .strong()
+                            .size(13.5)
+                            .color(theme::WARN),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "TikTok does not offer a public chat API, so VantaCast connects to TikFinity running locally (~150–300 MB RAM, ~1% CPU).\n\nFor ~0 ms in-game input delay: keep TikFinity minimized to the tray with Hardware Acceleration OFF and TikFinity overlays disabled.",
+                        )
+                        .size(12.0)
+                        .color(theme::INK),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Confirm & Connect")
+                                        .strong()
+                                        .color(Color32::from_rgb(5, 7, 10)),
+                                )
+                                .fill(theme::ACCENT),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if confirm {
+            self.show_tikfinity_confirm_modal = false;
+            if self.tiktok_bridge_draft.trim().is_empty() {
+                self.tiktok_bridge_draft = DEFAULT_TIKFINITY_WS_URL.to_owned();
+            }
+            match self
+                .chat_manager
+                .connect_tiktok_relay(&self.tiktok_bridge_draft)
+            {
+                Ok(()) => self.toast("Linking to TikFinity on local WebSocket..."),
+                Err(err) => self.toast(err.to_string()),
+            }
+        } else if cancel {
+            self.show_tikfinity_confirm_modal = false;
+        }
     }
 
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
@@ -3996,6 +4139,7 @@ impl eframe::App for RustCastApp {
         self.draw_viewport(ui);
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
+        self.draw_tikfinity_confirm_modal(ui.ctx());
 
         // Frame-paced repaints: NEVER busy-spin uncapped on Mailbox/unlocked swapchains!
         if !self.gaming_mode {

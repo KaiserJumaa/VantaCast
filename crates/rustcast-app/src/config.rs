@@ -90,8 +90,12 @@ pub struct StudioConfig {
     pub stream_targets: Vec<SavedStreamTarget>,
     pub twitch_channel: String,
     pub twitch_username: String,
-    pub tiktok_handle: String,
+    #[serde(default)]
     pub tiktok_ws_relay: String,
+    #[serde(default)]
+    pub youtube_channel: String,
+    #[serde(default)]
+    pub kick_channel: String,
     pub auto_connect_chat: bool,
 }
 
@@ -182,8 +186,9 @@ mod tests {
             }],
             twitch_channel: "shroud".to_owned(),
             twitch_username: String::new(),
-            tiktok_handle: "costacheu".to_owned(),
             tiktok_ws_relay: "ws://127.0.0.1:21213/".to_owned(),
+            youtube_channel: "@LofiGirl".to_owned(),
+            kick_channel: "xqc".to_owned(),
             auto_connect_chat: true,
         };
 

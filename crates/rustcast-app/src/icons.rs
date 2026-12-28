@@ -323,13 +323,15 @@ pub fn paint_kick_logo(p: &Painter, rect: Rect) {
     p.line_segment([Pos2::new(x(0.32), y(0.50)), Pos2::new(x(0.72), y(0.78))], stroke);
 }
 
-/// Allocates and paints a crisp platform logo (`Twitch`, `TikTok`, or `System`) in chat/activity.
+/// Allocates and paints a crisp platform logo (`Twitch`, `TikTok`, `YouTube`, `Kick`, or `System`).
 pub fn draw_chat_platform_logo(ui: &mut egui::Ui, platform: ChatPlatform, size: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter();
     match platform {
         ChatPlatform::Twitch => paint_twitch_logo(p, rect),
         ChatPlatform::TikTok => paint_tiktok_logo(p, rect),
+        ChatPlatform::YouTube => paint_youtube_logo(p, rect),
+        ChatPlatform::Kick => paint_kick_logo(p, rect),
         ChatPlatform::System => {
             p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 28, 38));
             paint(p, rect.shrink(2.0), IconKind::Bolt, Color32::from_rgb(34, 211, 238));

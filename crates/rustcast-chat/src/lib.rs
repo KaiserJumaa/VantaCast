@@ -1,12 +1,9 @@
-//! Unified multi-platform live chat & activity feed (Twitch + TikTok) in pure Rust.
-//!
-//! Designed for zero game/UI overhead:
-//! - Background threads own TLS WebSocket/HTTP connections.
-//! - UI polls `UnifiedChatManager::drain_events()` without blocking or allocating when idle.
-//! - Zero emojis: platform tags (`TW` / `TT`) and role pills (`MOD` / `SUB` / `VIP`) are plain text.
+//! Unified multi-platform live chat & activity feed (Twitch + TikTok + YouTube + Kick) in pure Rust.
 
+pub mod kick;
 pub mod tiktok;
 pub mod twitch;
+pub mod youtube;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,12 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use thiserror::Error;
 
-pub use tiktok::{normalize_tiktok_username, parse_tiktok_bridge_json};
+pub use kick::{clean_kick_emotes, normalize_kick_channel, parse_kick_messages_json};
+pub use tiktok::{
+    DEFAULT_TIKFINITY_WS_URL, normalize_tiktok_relay_url, parse_tiktok_bridge_json,
+};
 pub use twitch::{TwitchParsedLine, normalize_twitch_channel, parse_twitch_irc_line};
+pub use youtube::{YouTubeTarget, normalize_youtube_target, parse_youtube_chat_response};
 
 #[derive(Debug, Error)]
 pub enum ChatError {
-    #[error("invalid channel or username: {0}")]
+    #[error("invalid channel or target: {0}")]
     InvalidTarget(String),
 
     #[error("connection failed: {0}")]
@@ -31,28 +32,24 @@ pub enum ChatError {
 pub enum ChatPlatform {
     Twitch,
     TikTok,
+    YouTube,
+    Kick,
     System,
 }
 
 impl ChatPlatform {
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Twitch => "TW",
-            Self::TikTok => "TT",
-            Self::System => "SYS",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Twitch => "Twitch",
             Self::TikTok => "TikTok",
+            Self::YouTube => "YouTube",
+            Self::Kick => "Kick",
             Self::System => "System",
         }
     }
 }
 
-/// Visual role badge carried on a live chat message (rendered as authentic Twitch/TikTok icons).
+/// Visual role badge carried on a live chat message (rendered as authentic platform icons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatBadge {
     Broadcaster,
@@ -64,7 +61,7 @@ pub enum ChatBadge {
     Bits,
 }
 
-/// Visual event category for Activity Feed cards (Sub, Gift Sub, Bits, Raid, TikTok Gift, Follow).
+/// Visual event category for Activity Feed cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityKind {
     Sub,
@@ -77,7 +74,7 @@ pub enum ActivityKind {
     System,
 }
 
-/// One chat message normalized across Twitch and TikTok.
+/// One chat message normalized across Twitch, TikTok, YouTube, and Kick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedChatMessage {
     pub platform: ChatPlatform,
@@ -87,7 +84,7 @@ pub struct UnifiedChatMessage {
     pub body: String,
 }
 
-/// One creator activity feed event (sub, raid, follow, gift, live status).
+/// One creator activity feed event (sub, raid, follow, gift, Super Chat, live status).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedActivityEvent {
     pub platform: ChatPlatform,
@@ -122,16 +119,20 @@ struct WorkerSlot {
     handle: JoinHandle<()>,
 }
 
-/// Coordinates independent Twitch and TikTok chat connectors and merges their events.
+/// Coordinates independent Twitch, TikTok (TikFinity), YouTube, and Kick chat connectors.
 pub struct UnifiedChatManager {
     event_tx: Sender<ChatEvent>,
     event_rx: Receiver<ChatEvent>,
     twitch_status: Arc<Mutex<PlatformConnectionState>>,
     tiktok_status: Arc<Mutex<PlatformConnectionState>>,
+    youtube_status: Arc<Mutex<PlatformConnectionState>>,
+    kick_status: Arc<Mutex<PlatformConnectionState>>,
     twitch_worker: Option<WorkerSlot>,
     twitch_outbound_tx: Option<Sender<String>>,
     twitch_can_send: bool,
     tiktok_worker: Option<WorkerSlot>,
+    youtube_worker: Option<WorkerSlot>,
+    kick_worker: Option<WorkerSlot>,
 }
 
 impl Default for UnifiedChatManager {
@@ -148,15 +149,17 @@ impl UnifiedChatManager {
             event_rx,
             twitch_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             tiktok_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
+            youtube_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
+            kick_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             twitch_worker: None,
             twitch_outbound_tx: None,
             twitch_can_send: false,
             tiktok_worker: None,
+            youtube_worker: None,
+            kick_worker: None,
         }
     }
 
-    /// Connects to a Twitch channel over TLS IRC WebSocket (`wss://irc-ws.chat.twitch.tv:443`).
-    /// If `oauth_token` is `None` or empty, connects in zero-login read-only (`justinfan`) mode.
     pub fn connect_twitch(
         &mut self,
         channel: &str,
@@ -200,7 +203,6 @@ impl UnifiedChatManager {
         Ok(())
     }
 
-    /// Disconnects the active Twitch chat worker if running.
     pub fn disconnect_twitch(&mut self) {
         self.twitch_outbound_tx.take();
         self.twitch_can_send = false;
@@ -216,7 +218,6 @@ impl UnifiedChatManager {
         );
     }
 
-    /// Sends a message to the connected Twitch channel (requires OAuth token + username).
     pub fn send_twitch_message(&self, body: &str) -> Result<(), ChatError> {
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -224,7 +225,7 @@ impl UnifiedChatManager {
         }
         if !self.twitch_can_send {
             return Err(ChatError::Connection(
-                "Twitch is in read-only mode (add your Twitch username + OAuth token in Settings to send)".to_owned(),
+                "Twitch is in read-only mode (add Twitch username + OAuth token in Settings to send)".to_owned(),
             ));
         }
         if let Some(tx) = &self.twitch_outbound_tx {
@@ -240,34 +241,21 @@ impl UnifiedChatManager {
         self.twitch_can_send && self.twitch_worker.is_some()
     }
 
-    /// Connects to a TikTok Live room (`@username`) and optional local/custom WebSocket bridge.
-    pub fn connect_tiktok(
-        &mut self,
-        username: &str,
-        bridge_ws_url: Option<&str>,
-    ) -> Result<(), ChatError> {
+    /// 1-click TikTok Live chat connection via TikFinity local WebSocket relay (`ws://127.0.0.1:21213/`).
+    pub fn connect_tiktok_relay(&mut self, relay_ws_url: &str) -> Result<(), ChatError> {
         self.disconnect_tiktok();
-
-        let normalized = normalize_tiktok_username(username)?;
-        let bridge = bridge_ws_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
+        let ws_url = normalize_tiktok_relay_url(relay_ws_url)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let handle = tiktok::spawn_tiktok_worker(
-            normalized,
-            bridge,
+            ws_url,
             self.event_tx.clone(),
             Arc::clone(&self.tiktok_status),
             Arc::clone(&stop_flag),
         )?;
-
         self.tiktok_worker = Some(WorkerSlot { stop_flag, handle });
         Ok(())
     }
 
-    /// Disconnects the active TikTok live chat worker if running.
     pub fn disconnect_tiktok(&mut self) {
         if let Some(slot) = self.tiktok_worker.take() {
             slot.stop_flag.store(true, Ordering::Release);
@@ -281,7 +269,64 @@ impl UnifiedChatManager {
         );
     }
 
-    /// Drains all waiting unified chat/activity/status events without blocking.
+    /// Connects to a YouTube Live stream chat (accepts `@handle`, live URL, or video ID).
+    pub fn connect_youtube(&mut self, target_input: &str) -> Result<(), ChatError> {
+        self.disconnect_youtube();
+        let target = normalize_youtube_target(target_input)?;
+        let label = target_input.trim().to_owned();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = youtube::spawn_youtube_worker(
+            label,
+            target,
+            self.event_tx.clone(),
+            Arc::clone(&self.youtube_status),
+            Arc::clone(&stop_flag),
+        )?;
+        self.youtube_worker = Some(WorkerSlot { stop_flag, handle });
+        Ok(())
+    }
+
+    pub fn disconnect_youtube(&mut self) {
+        if let Some(slot) = self.youtube_worker.take() {
+            slot.stop_flag.store(true, Ordering::Release);
+            let _ = slot.handle.join();
+        }
+        set_status(
+            &self.youtube_status,
+            &self.event_tx,
+            ChatPlatform::YouTube,
+            PlatformConnectionState::Disconnected,
+        );
+    }
+
+    /// Connects to a Kick channel's live chat (accepts channel slug or `kick.com/slug`).
+    pub fn connect_kick(&mut self, channel_input: &str) -> Result<(), ChatError> {
+        self.disconnect_kick();
+        let slug = normalize_kick_channel(channel_input)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = kick::spawn_kick_worker(
+            slug,
+            self.event_tx.clone(),
+            Arc::clone(&self.kick_status),
+            Arc::clone(&stop_flag),
+        )?;
+        self.kick_worker = Some(WorkerSlot { stop_flag, handle });
+        Ok(())
+    }
+
+    pub fn disconnect_kick(&mut self) {
+        if let Some(slot) = self.kick_worker.take() {
+            slot.stop_flag.store(true, Ordering::Release);
+            let _ = slot.handle.join();
+        }
+        set_status(
+            &self.kick_status,
+            &self.event_tx,
+            ChatPlatform::Kick,
+            PlatformConnectionState::Disconnected,
+        );
+    }
+
     pub fn drain_events(&self) -> Vec<ChatEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
@@ -303,15 +348,33 @@ impl UnifiedChatManager {
             .map(|g| g.clone())
             .unwrap_or(PlatformConnectionState::Disconnected)
     }
+
+    pub fn youtube_status(&self) -> PlatformConnectionState {
+        self.youtube_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PlatformConnectionState::Disconnected)
+    }
+
+    pub fn kick_status(&self) -> PlatformConnectionState {
+        self.kick_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PlatformConnectionState::Disconnected)
+    }
 }
 
 impl Drop for UnifiedChatManager {
     fn drop(&mut self) {
-        if let Some(slot) = self.twitch_worker.take() {
-            slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
-        }
-        if let Some(slot) = self.tiktok_worker.take() {
+        for slot in [
+            self.twitch_worker.take(),
+            self.tiktok_worker.take(),
+            self.youtube_worker.take(),
+            self.kick_worker.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             slot.stop_flag.store(true, Ordering::Release);
             let _ = slot.handle.join();
         }
