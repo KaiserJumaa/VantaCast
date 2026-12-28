@@ -97,6 +97,7 @@ pub struct RustCastApp {
     canvas_readback: Option<CanvasReadback>,
     readback_scratch: Vec<u8>,
     canvas_preset: CanvasPreset,
+    canvas_dirty: bool,
 
     // Hardware Recording, Save Last 30s Clip & Multi-Stream RTMP/RTMPS
     master_clock: MasterClock,
@@ -453,6 +454,7 @@ impl RustCastApp {
             canvas_readback,
             readback_scratch: Vec::new(),
             canvas_preset,
+            canvas_dirty: true,
             master_clock,
             hw_encoder_name,
             recordings_dir,
@@ -1075,11 +1077,13 @@ impl RustCastApp {
             }
         }
         self.metrics.reset();
+        self.canvas_dirty = true;
     }
 
     /// Ensures only capture-backed layers in the active scene have running WGC sessions,
     /// and syncs background Web Extension / Browser Source URL workers.
     fn sync_scene_captures(&mut self) {
+        self.canvas_dirty = true;
         self.sync_scene_web_overlays();
         if !self.capturing_enabled {
             return;
@@ -1240,6 +1244,7 @@ impl RustCastApp {
         };
 
         // Drain newest frame from every active capture layer directly into its GPU texture
+        let mut any_frame_updated = false;
         let mut finished_ids = Vec::new();
         for (&layer_id, cap) in &self.active_captures {
             if !cap.session.is_running() {
@@ -1258,6 +1263,7 @@ impl RustCastApp {
                     &frame.rgba,
                 );
                 cap.consumer.recycle_buffer(frame.rgba);
+                any_frame_updated = true;
             }
         }
 
@@ -1266,6 +1272,7 @@ impl RustCastApp {
                 cap.session.stop();
             }
             comp.remove_layer_texture(id);
+            any_frame_updated = true;
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
         }
 
@@ -1279,11 +1286,15 @@ impl RustCastApp {
                 web_frame.height,
                 &web_frame.rgba,
             );
+            any_frame_updated = true;
         }
 
-        // Composite the active scene onto the GPU canvas texture in a single wgpu pass
-        if let Some(scene) = self.scenes.get(self.active_scene) {
-            comp.render_scene(&state.device, &state.queue, scene);
+        // Composite onto GPU canvas ONLY when a frame arrived, a layer/scene changed, or output is active
+        if any_frame_updated || self.canvas_dirty || self.dragging_layer || output_active {
+            if let Some(scene) = self.scenes.get(self.active_scene) {
+                comp.render_scene(&state.device, &state.queue, scene);
+            }
+            self.canvas_dirty = false;
         }
 
         // Non-blocking double-buffered GPU readback when recording or replay buffer is active
@@ -3643,30 +3654,42 @@ impl RustCastApp {
                                         .clamp(0.2, 5.0);
                                         layer.transform.width = scale;
                                         layer.transform.height = (scale * ratio).clamp(0.08, 1.5);
+                                        self.canvas_dirty = true;
                                     }
 
                                     ui.label(
                                         RichText::new("Radius").size(11.5).color(theme::MUTED),
                                     );
-                                    ui.add(
-                                        egui::DragValue::new(&mut layer.transform.corner_radius)
-                                            .speed(0.005)
-                                            .range(0.0..=0.35)
-                                            .fixed_decimals(2),
-                                    );
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut layer.transform.corner_radius)
+                                                .speed(0.005)
+                                                .range(0.0..=0.35)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.canvas_dirty = true;
+                                    }
 
                                     ui.label(
                                         RichText::new("Opacity").size(11.5).color(theme::MUTED),
                                     );
-                                    ui.add(
-                                        egui::DragValue::new(&mut layer.transform.opacity)
-                                            .speed(0.02)
-                                            .range(0.05..=1.0)
-                                            .fixed_decimals(2),
-                                    );
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut layer.transform.opacity)
+                                                .speed(0.02)
+                                                .range(0.05..=1.0)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.canvas_dirty = true;
+                                    }
 
                                     if ui.small_button("Fit Full").clicked() {
                                         layer.transform = LayerTransform::fullscreen();
+                                        self.canvas_dirty = true;
                                     }
                                 });
 
@@ -3725,6 +3748,7 @@ impl RustCastApp {
                     } else {
                         scene.move_layer_down(idx);
                     }
+                    self.canvas_dirty = true;
                 }
 
                 // Use remaining rect BELOW the layer bar so the canvas NEVER overlaps it!
@@ -3973,20 +3997,23 @@ impl eframe::App for RustCastApp {
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
 
+        // Frame-paced repaints: NEVER busy-spin uncapped on Mailbox/unlocked swapchains!
         if !self.gaming_mode {
             if self.is_capturing()
                 || self.is_output_active()
-                || self.alert_until.is_some()
-                || self.status_toast.is_some()
                 || self.dragging_layer
                 || self.thumb_rx.is_some()
             {
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(33));
+                // Gentle 20 Hz UI tick when idle (smooth VU audio meters + <1% CPU)
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
         } else if self.is_output_active() || self.thumb_rx.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else {
+            // Gaming Mode idle: wake every 250ms only to catch hotkeys/chat (~0.0% CPU/GPU)
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
     }
 }
