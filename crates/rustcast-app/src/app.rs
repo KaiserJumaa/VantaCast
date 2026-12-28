@@ -184,6 +184,7 @@ pub struct RustCastApp {
     stream_audio_sink_landscape: Option<u64>,
     stream_session_vertical: Option<MultiStreamSession>,
     stream_audio_sink_vertical: Option<u64>,
+    last_stream_target_states: HashMap<u64, TargetState>,
     show_stream_keys: bool,
     next_target_id: u64,
 
@@ -637,6 +638,7 @@ impl RustCastApp {
             stream_audio_sink_landscape: None,
             stream_session_vertical: None,
             stream_audio_sink_vertical: None,
+            last_stream_target_states: HashMap::new(),
             show_stream_keys: false,
             next_target_id,
             show_settings_modal: false,
@@ -1258,6 +1260,7 @@ impl RustCastApp {
             stopped = true;
         }
         if stopped {
+            self.last_stream_target_states.clear();
             self.toast("Stream ended");
             self.push_activity(UnifiedActivityEvent {
                 platform: ChatPlatform::System,
@@ -1281,6 +1284,75 @@ impl RustCastApp {
         if self.chat_messages.len() > 250 {
             let drain = self.chat_messages.len() - 250;
             self.chat_messages.drain(0..drain);
+        }
+    }
+
+    /// Monitors every active RTMP stream target and alerts immediately on disconnects, stalls,
+    /// key rejections, or live recovery so VantaCast never falsely reports a dropped stream as LIVE.
+    fn monitor_stream_health(&mut self) {
+        if !self.is_streaming() {
+            self.last_stream_target_states.clear();
+            return;
+        }
+
+        let mut snapshots = Vec::new();
+        for sess in [
+            self.stream_session_landscape.as_ref(),
+            self.stream_session_vertical.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            snapshots.extend(sess.stats().targets);
+        }
+
+        for t in snapshots {
+            let prev = self.last_stream_target_states.get(&t.id).cloned();
+            if prev.as_ref() == Some(&t.state) {
+                continue;
+            }
+            let chat_plat = match t.platform {
+                StreamPlatform::Twitch => ChatPlatform::Twitch,
+                StreamPlatform::TikTok => ChatPlatform::TikTok,
+                StreamPlatform::YouTube => ChatPlatform::YouTube,
+                StreamPlatform::Kick => ChatPlatform::Kick,
+                StreamPlatform::Custom => ChatPlatform::System,
+            };
+            match &t.state {
+                TargetState::Live => {
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: chat_plat,
+                        kind: ActivityKind::System,
+                        user: t.name.clone(),
+                        action: "Stream LIVE — video keyframes flowing".to_owned(),
+                        age: "now".to_owned(),
+                    });
+                }
+                TargetState::Reconnecting(reason) => {
+                    let msg = format!("{} disconnected ({reason}) — retrying...", t.name);
+                    self.toast(msg.clone());
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: chat_plat,
+                        kind: ActivityKind::System,
+                        user: t.name.clone(),
+                        action: format!("Disconnected: {reason}"),
+                        age: "now".to_owned(),
+                    });
+                }
+                TargetState::Error(reason) => {
+                    let msg = format!("{} stream error: {reason}", t.name);
+                    self.toast(msg.clone());
+                    self.push_activity(UnifiedActivityEvent {
+                        platform: chat_plat,
+                        kind: ActivityKind::System,
+                        user: t.name.clone(),
+                        action: format!("Error: {reason}"),
+                        age: "now".to_owned(),
+                    });
+                }
+                _ => {}
+            }
+            self.last_stream_target_states.insert(t.id, t.state);
         }
     }
 
@@ -1948,6 +2020,7 @@ impl RustCastApp {
 
                     if self.is_streaming() {
                         let mut live_n = 0usize;
+                        let mut reconn_n = 0usize;
                         let mut total_n = 0usize;
                         let mut secs_total = 0u32;
                         for sess in [
@@ -1960,11 +2033,15 @@ impl RustCastApp {
                             let st = sess.stats();
                             secs_total = secs_total.max(st.elapsed_secs as u32);
                             total_n += st.targets.len();
-                            live_n += st
-                                .targets
-                                .iter()
-                                .filter(|t| t.state == TargetState::Live)
-                                .count();
+                            for t in &st.targets {
+                                match t.state {
+                                    TargetState::Live => live_n += 1,
+                                    TargetState::Reconnecting(_) | TargetState::Error(_) => {
+                                        reconn_n += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         let dual_tag = if self.stream_session_landscape.is_some()
                             && self.stream_session_vertical.is_some()
@@ -1973,25 +2050,54 @@ impl RustCastApp {
                         } else {
                             ""
                         };
-                        let pill_text = if live_n > 0 {
-                            format!(
-                                "{}LIVE {}/{} · {:02}:{:02}",
-                                dual_tag,
-                                live_n,
-                                total_n,
-                                secs_total / 60,
-                                secs_total % 60
+                        let (pill_text, pill_col) = if live_n > 0 && reconn_n == 0 {
+                            (
+                                format!(
+                                    "{}LIVE {}/{} · {:02}:{:02}",
+                                    dual_tag,
+                                    live_n,
+                                    total_n,
+                                    secs_total / 60,
+                                    secs_total % 60
+                                ),
+                                theme::LIVE,
+                            )
+                        } else if live_n > 0 {
+                            (
+                                format!(
+                                    "{}LIVE {}/{} ({} DROP) · {:02}:{:02}",
+                                    dual_tag,
+                                    live_n,
+                                    total_n,
+                                    reconn_n,
+                                    secs_total / 60,
+                                    secs_total % 60
+                                ),
+                                theme::WARN,
+                            )
+                        } else if reconn_n > 0 {
+                            (
+                                format!(
+                                    "RECONNECTING ({}/{}) · {:02}:{:02}",
+                                    reconn_n,
+                                    total_n,
+                                    secs_total / 60,
+                                    secs_total % 60
+                                ),
+                                theme::WARN,
                             )
                         } else {
-                            format!(
-                                "{}CONNECTING ({}) · {:02}:{:02}",
-                                dual_tag,
-                                total_n,
-                                secs_total / 60,
-                                secs_total % 60
+                            (
+                                format!(
+                                    "{}CONNECTING ({}) · {:02}:{:02}",
+                                    dual_tag,
+                                    total_n,
+                                    secs_total / 60,
+                                    secs_total % 60
+                                ),
+                                theme::WARN,
                             )
                         };
-                        let pill_col = if live_n > 0 { theme::LIVE } else { theme::WARN };
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(
                                 pill_col.r(),
@@ -7326,6 +7432,7 @@ impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.process_global_hotkeys();
         self.poll_and_composite();
+        self.monitor_stream_health();
         self.drain_chat_events();
 
         let now = Instant::now();

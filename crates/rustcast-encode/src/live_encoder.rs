@@ -6,22 +6,29 @@ use crate::convert::pack_u64;
 use crate::h264::is_keyframe_annex_b;
 use crate::mf_writer::Mp4EncoderConfig;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaEventGenerator, IMFSample, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_LOW_LATENCY,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFTEnumEx,
-    MFT_CATEGORY_AUDIO_ENCODER,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFMediaEventGenerator, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
+    MFMediaType_Video, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFTEnumEx,
+    MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVEncCommonRateControlMode_CBR,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
 use windows::core::Interface;
 
 /// A single compressed H.264 Annex-B access unit ready for multi-target RTMP fan-out.
@@ -42,10 +49,14 @@ pub struct EncodedAudioPacket {
 /// Live H.264 packet encoder backed by Windows Media Foundation MFT.
 pub struct LiveH264Encoder {
     mft: IMFTransform,
+    codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
     encoder_name: String,
     provides_samples: bool,
     output_buf_size: u32,
+    pending_input_requests: usize,
+    gop_frames: u64,
+    frames_submitted: u64,
     mf_started: bool,
 }
 
@@ -210,6 +221,29 @@ impl LiveH264Encoder {
                 .map_err(|e| EncodeError::MediaFoundation(format!("SetInputType({name}): {e}")))?;
         }
 
+        // Configure ICodecAPI for Twitch/YouTube/TikTok broadcast compliance:
+        // CBR rate control, strict 2-second keyframe GOP, ZERO B-frames (DTS == PTS), low latency.
+        let gop_frames = (config.fps.max(1) as u64) * 2;
+        let codec_api = mft.cast::<ICodecAPI>().ok();
+        if let Some(api) = &codec_api {
+            unsafe {
+                let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
+
+                let br = VARIANT::from(config.video_bitrate_bps);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &br);
+
+                let gop = VARIANT::from(gop_frames as u32);
+                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+
+                let no_b = VARIANT::from(0u32);
+                let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &no_b);
+
+                let low_lat = VARIANT::from(true);
+                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
+            }
+        }
+
         let stream_info = unsafe { mft.GetOutputStreamInfo(0) }
             .map_err(|e| EncodeError::MediaFoundation(format!("GetOutputStreamInfo: {e}")))?;
         let provides_samples =
@@ -225,10 +259,14 @@ impl LiveH264Encoder {
 
         Ok(Self {
             mft,
+            codec_api,
             event_gen,
             encoder_name: name.to_owned(),
             provides_samples,
             output_buf_size,
+            pending_input_requests: 0,
+            gop_frames,
+            frames_submitted: 0,
             mf_started: true,
         })
     }
@@ -237,52 +275,124 @@ impl LiveH264Encoder {
         &self.encoder_name
     }
 
+    /// Requests the encoder to emit an IDR keyframe on the next encoded frame.
+    pub fn request_keyframe(&mut self) {
+        if let Some(api) = &self.codec_api {
+            let force = VARIANT::from(1u32);
+            unsafe {
+                let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force);
+            }
+        }
+    }
+
     /// Encodes one NV12 video frame and returns any completed H.264 Annex-B packets.
+    ///
+    /// Properly preserves every `METransformNeedInput` token across frames so asynchronous
+    /// hardware MFTs (NVIDIA NVENC / AMD AMF / Intel QSV) never deadlock after frame 1.
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
         pts_us: u64,
         duration_us: u64,
     ) -> Result<Vec<EncodedVideoPacket>, EncodeError> {
+        // Guarantee a strict 2-second IDR keyframe even on drivers that ignore GOPSize
+        if self.frames_submitted == 0 || self.frames_submitted.is_multiple_of(self.gop_frames) {
+            self.request_keyframe();
+        }
+        self.frames_submitted += 1;
+
         let sample = create_sample(nv12, pts_us, duration_us)?;
         let mut out_packets = Vec::new();
 
         if let Some(ev_gen) = &self.event_gen {
-            // Asynchronous hardware MFT event loop
-            let mut input_sent = false;
-            for _ in 0..16 {
-                let event = unsafe {
-                    ev_gen.GetEvent(windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
+            // 1. Non-blocking drain of any already-queued MFT events (never drop NeedInput tokens!)
+            loop {
+                match unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        let ev_type = unsafe { event.GetType() }.unwrap_or(0);
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            self.pending_input_requests += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32
+                            && let Some((out_pts, bytes)) = pull_mft_output(
+                                &self.mft,
+                                self.provides_samples,
+                                self.output_buf_size,
+                            )?
+                        {
+                            let is_keyframe = is_keyframe_annex_b(&bytes);
+                            out_packets.push(EncodedVideoPacket {
+                                pts_us: out_pts,
+                                is_keyframe,
+                                annex_b: bytes,
+                            });
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(e) => {
+                        return Err(EncodeError::MediaFoundation(format!(
+                            "GetEvent(NO_WAIT): {e}"
+                        )));
+                    }
                 }
-                .map_err(|e| EncodeError::MediaFoundation(format!("GetEvent: {e}")))?;
+            }
+
+            // 2. If no input slot is available yet, wait until the MFT asks for input
+            let mut wait_guard = 0usize;
+            while self.pending_input_requests == 0 && wait_guard < 32 {
+                wait_guard += 1;
+                let event = unsafe { ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
+                    .map_err(|e| EncodeError::MediaFoundation(format!("GetEvent: {e}")))?;
                 let ev_type = unsafe { event.GetType() }
                     .map_err(|e| EncodeError::MediaFoundation(format!("GetType: {e}")))?;
-
                 if ev_type == METransformNeedInput.0 as u32 {
-                    if !input_sent {
-                        unsafe {
-                            self.mft
-                                .ProcessInput(0, &sample, 0)
-                                .map_err(|e| EncodeError::MediaFoundation(format!("ProcessInput: {e}")))?;
-                        }
-                        input_sent = true;
-                    } else {
-                        break;
-                    }
-                } else if ev_type == METransformHaveOutput.0 as u32 {
-                    if let Some((out_pts, bytes)) =
+                    self.pending_input_requests += 1;
+                } else if ev_type == METransformHaveOutput.0 as u32
+                    && let Some((out_pts, bytes)) =
                         pull_mft_output(&self.mft, self.provides_samples, self.output_buf_size)?
-                    {
-                        let is_keyframe = is_keyframe_annex_b(&bytes);
-                        out_packets.push(EncodedVideoPacket {
-                            pts_us: out_pts,
-                            is_keyframe,
-                            annex_b: bytes,
-                        });
+                {
+                    let is_keyframe = is_keyframe_annex_b(&bytes);
+                    out_packets.push(EncodedVideoPacket {
+                        pts_us: out_pts,
+                        is_keyframe,
+                        annex_b: bytes,
+                    });
+                }
+            }
+
+            // 3. Consume exactly ONE NeedInput token and submit our frame
+            if self.pending_input_requests > 0 {
+                self.pending_input_requests -= 1;
+                unsafe {
+                    self.mft
+                        .ProcessInput(0, &sample, 0)
+                        .map_err(|e| EncodeError::MediaFoundation(format!("ProcessInput: {e}")))?;
+                }
+            }
+
+            // 4. Non-blocking drain of newly produced outputs (preserving any extra NeedInput tokens!)
+            loop {
+                match unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        let ev_type = unsafe { event.GetType() }.unwrap_or(0);
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            self.pending_input_requests += 1;
+                        } else if ev_type == METransformHaveOutput.0 as u32
+                            && let Some((out_pts, bytes)) = pull_mft_output(
+                                &self.mft,
+                                self.provides_samples,
+                                self.output_buf_size,
+                            )?
+                        {
+                            let is_keyframe = is_keyframe_annex_b(&bytes);
+                            out_packets.push(EncodedVideoPacket {
+                                pts_us: out_pts,
+                                is_keyframe,
+                                annex_b: bytes,
+                            });
+                        }
                     }
-                    if input_sent {
-                        break;
-                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(_) => break,
                 }
             }
         } else {
@@ -594,27 +704,32 @@ mod tests {
     use crate::h264::extract_sps_pps;
 
     #[test]
-    fn live_h264_encoder_emits_sps_pps_and_keyframe_packets() {
+    fn live_h264_encoder_sustains_150_frames_with_regular_2s_keyframes_and_no_deadlock() {
         let cfg = Mp4EncoderConfig::high_quality(320, 180, 30);
         let mut enc = LiveH264Encoder::create(cfg).expect("H.264 live MFT should initialize");
         println!("Live H.264 MFT active: {}", enc.encoder_name());
 
-        let rgba = vec![120u8; 320 * 180 * 4];
         let mut nv12 = Vec::new();
-        rgba_to_nv12(&rgba, 320, 180, &mut nv12).unwrap();
-
         let mut packets = Vec::new();
-        for i in 0..15u64 {
+        for i in 0..150u64 {
+            let luma = ((i * 7) % 200 + 30) as u8;
+            let rgba = vec![luma; 320 * 180 * 4];
+            rgba_to_nv12(&rgba, 320, 180, &mut nv12).unwrap();
             let emitted = enc
                 .encode_nv12(&nv12, i * 33_333, 33_333)
                 .expect("encode frame");
             packets.extend(emitted);
         }
 
-        assert!(!packets.is_empty(), "expected encoded H.264 packets");
         assert!(
-            packets.iter().any(|p| p.is_keyframe),
-            "expected at least one IDR keyframe"
+            packets.len() >= 130,
+            "expected continuous stream without async MFT deadlock, got {} packets",
+            packets.len()
+        );
+        let keyframes = packets.iter().filter(|p| p.is_keyframe).count();
+        assert!(
+            keyframes >= 2,
+            "expected periodic 2-second IDR keyframes over 5s (150 frames @ 30fps), got {keyframes}"
         );
         assert!(
             packets.iter().any(|p| extract_sps_pps(&p.annex_b).is_some()),
