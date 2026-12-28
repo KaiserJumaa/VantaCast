@@ -32,6 +32,8 @@ rml_rtmp = "0.8.0"
 native-tls = "0.2.18"
 bytes = "1.12.2"
 tungstenite = { version = "0.30.0", features = ["native-tls"] }
+piratetok-live-rs = "0.5.0"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [profile.dev]
 opt-level = 1

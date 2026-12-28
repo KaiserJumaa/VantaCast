@@ -1,19 +1,16 @@
-//! Lightweight TikTok Live (`@username`) room status & real-time chat/event bridge connector.
+//! Real-time TikTok Live chat, gifts, follows, and subs connector in pure Rust.
 //!
-//! Supports two modes:
-//! 1. **Direct TikTok Live Check:** Probes TikTok Live's public room info over native TLS to detect
-//!    whether `@username` is currently live and displays live status in the Creator Rail.
-//! 2. **Optional Real-Time WebSocket Relay (e.g. TikFinity / local TikTok-Live-Connector WS):**
-//!    When a `ws://` or `wss://` bridge URL is provided in Settings, streams real-time TikTok
-//!    comments, gifts, and follows directly into the unified `TT` chat feed with zero emojis.
+//! Powered directly by `piratetok-live-rs` (native TikTok Webcast protobuf WebSocket,
+//! zero login / zero external bridge needed), plus optional custom `ws://` bridge support.
 
 use crate::{
     ActivityKind, ChatError, ChatEvent, ChatPlatform, PlatformConnectionState,
     UnifiedActivityEvent, UnifiedChatMessage, set_status,
 };
-use native_tls::TlsConnector;
-use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use piratetok_live_rs::TikTokLive;
+use piratetok_live_rs::structs::TikTokLiveEvent;
+use std::io;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -57,8 +54,8 @@ pub fn normalize_tiktok_username(input: &str) -> Result<String, ChatError> {
     Ok(clean)
 }
 
-/// Parses a JSON event line from a TikTok Live WebSocket relay (TikFinity / TikTok-Live-Connector)
-/// into a `ChatEvent::Message` or `ChatEvent::Activity` without needing a heavy JSON crate.
+/// Parses a JSON event line from an optional TikTok Live WebSocket relay (TikFinity / local bridge)
+/// into a `ChatEvent::Message` or `ChatEvent::Activity`.
 pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
     let event_type = extract_json_string(payload, "event")
         .or_else(|| extract_json_string(payload, "type"))
@@ -117,7 +114,6 @@ pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
     }
 }
 
-/// Minimal zero-dependency extractor for simple `"key":"value"` JSON string fields.
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let start_key = json.find(&needle)?;
@@ -158,10 +154,217 @@ pub(crate) fn spawn_tiktok_worker(
             if let Some(ws_url) = bridge_ws_url {
                 run_tiktok_ws_bridge(username, ws_url, event_tx, status_slot, stop_flag);
             } else {
-                run_tiktok_direct_monitor(username, event_tx, status_slot, stop_flag);
+                run_tiktok_native_live(username, event_tx, status_slot, stop_flag);
             }
         })
         .map_err(|e| ChatError::Connection(e.to_string()))
+}
+
+fn run_tiktok_native_live(
+    username: String,
+    event_tx: Sender<ChatEvent>,
+    status_slot: Arc<Mutex<PlatformConnectionState>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            set_status(
+                &status_slot,
+                &event_tx,
+                ChatPlatform::TikTok,
+                PlatformConnectionState::Error(format!("runtime error: {err}")),
+            );
+            return;
+        }
+    };
+
+    rt.block_on(async move {
+        while !stop_flag.load(Ordering::Acquire) {
+            set_status(
+                &status_slot,
+                &event_tx,
+                ChatPlatform::TikTok,
+                PlatformConnectionState::Connecting,
+            );
+
+            match TikTokLive::builder(&username).connect().await {
+                Ok(mut stream) => {
+                    set_status(
+                        &status_slot,
+                        &event_tx,
+                        ChatPlatform::TikTok,
+                        PlatformConnectionState::Connected(format!("@{username} · Live")),
+                    );
+
+                    loop {
+                        if stop_flag.load(Ordering::Acquire) {
+                            return;
+                        }
+
+                        // Poll with short timeout so Disconnect exits immediately
+                        match tokio::time::timeout(
+                            Duration::from_millis(250),
+                            stream.next_event(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(event)) => match event {
+                                TikTokLiveEvent::Connected { .. } => {
+                                    set_status(
+                                        &status_slot,
+                                        &event_tx,
+                                        ChatPlatform::TikTok,
+                                        PlatformConnectionState::Connected(format!(
+                                            "@{username} · Live"
+                                        )),
+                                    );
+                                }
+                                TikTokLiveEvent::Chat(msg) => {
+                                    let body = msg.comment.trim().to_owned();
+                                    if !body.is_empty() {
+                                        let author = msg
+                                            .user
+                                            .as_ref()
+                                            .map(|u| {
+                                                if u.nickname.trim().is_empty() {
+                                                    u.unique_id.clone()
+                                                } else {
+                                                    u.nickname.clone()
+                                                }
+                                            })
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "TikTok Viewer".to_owned());
+                                        let _ = event_tx.send(ChatEvent::Message(
+                                            UnifiedChatMessage {
+                                                platform: ChatPlatform::TikTok,
+                                                author,
+                                                author_rgb: DEFAULT_TIKTOK_RGB,
+                                                badges: Vec::new(),
+                                                body,
+                                            },
+                                        ));
+                                    }
+                                }
+                                TikTokLiveEvent::Gift(gift) => {
+                                    if !gift.is_combo_gift() || gift.is_streak_over() {
+                                        let user = gift
+                                            .user
+                                            .as_ref()
+                                            .map(|u| u.nickname.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "TikTok Viewer".to_owned());
+                                        let gift_name = gift
+                                            .gift_details
+                                            .as_ref()
+                                            .map(|d| d.gift_name.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "a Gift".to_owned());
+                                        let count = gift.repeat_count.max(1);
+                                        let action = if count > 1 {
+                                            format!("sent {gift_name} x{count}")
+                                        } else {
+                                            format!("sent {gift_name}")
+                                        };
+                                        let _ = event_tx.send(ChatEvent::Activity(
+                                            UnifiedActivityEvent {
+                                                platform: ChatPlatform::TikTok,
+                                                kind: ActivityKind::TikTokGift,
+                                                user,
+                                                action,
+                                                age: "now".to_owned(),
+                                            },
+                                        ));
+                                    }
+                                }
+                                TikTokLiveEvent::Follow(social) => {
+                                    let user = social
+                                        .user
+                                        .as_ref()
+                                        .map(|u| u.nickname.clone())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "TikTok Viewer".to_owned());
+                                    let _ = event_tx.send(ChatEvent::Activity(
+                                        UnifiedActivityEvent {
+                                            platform: ChatPlatform::TikTok,
+                                            kind: ActivityKind::Follow,
+                                            user,
+                                            action: "followed on TikTok".to_owned(),
+                                            age: "now".to_owned(),
+                                        },
+                                    ));
+                                }
+                                TikTokLiveEvent::SubNotify(_)
+                                | TikTokLiveEvent::SubscriptionNotify(_) => {
+                                    let _ = event_tx.send(ChatEvent::Activity(
+                                        UnifiedActivityEvent {
+                                            platform: ChatPlatform::TikTok,
+                                            kind: ActivityKind::Sub,
+                                            user: format!("@{username}"),
+                                            action: "New TikTok LIVE Subscriber".to_owned(),
+                                            age: "now".to_owned(),
+                                        },
+                                    ));
+                                }
+                                TikTokLiveEvent::Disconnected
+                                | TikTokLiveEvent::LiveEnded(_) => {
+                                    set_status(
+                                        &status_slot,
+                                        &event_tx,
+                                        ChatPlatform::TikTok,
+                                        PlatformConnectionState::Error(format!(
+                                            "@{username} stream ended"
+                                        )),
+                                    );
+                                    break;
+                                }
+                                _ => {}
+                            },
+                            Ok(Err(err)) => {
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    tracing::warn!(%err, "TikTok live stream error");
+                                    set_status(
+                                        &status_slot,
+                                        &event_tx,
+                                        ChatPlatform::TikTok,
+                                        PlatformConnectionState::Error(err.to_string()),
+                                    );
+                                }
+                                break;
+                            }
+                            Err(_) => {
+                                // Normal 250ms poll timeout; keep listening
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let msg = err.to_string();
+                    tracing::warn!(%msg, "TikTok connect attempt failed");
+                    set_status(
+                        &status_slot,
+                        &event_tx,
+                        ChatPlatform::TikTok,
+                        PlatformConnectionState::Error(msg),
+                    );
+                }
+            }
+
+            // Wait 8 seconds before retrying cleanly
+            for _ in 0..80 {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
 }
 
 fn run_tiktok_ws_bridge(
@@ -239,116 +442,6 @@ fn run_tiktok_ws_bridge(
 
         sleep_interruptible(Duration::from_secs(4), &stop_flag);
     }
-}
-
-fn run_tiktok_direct_monitor(
-    username: String,
-    event_tx: Sender<ChatEvent>,
-    status_slot: Arc<Mutex<PlatformConnectionState>>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let mut announced_live = false;
-
-    while !stop_flag.load(Ordering::Acquire) {
-        set_status(
-            &status_slot,
-            &event_tx,
-            ChatPlatform::TikTok,
-            PlatformConnectionState::Connecting,
-        );
-
-        match check_tiktok_room_live(&username) {
-            Ok(Some(room_id)) => {
-                set_status(
-                    &status_slot,
-                    &event_tx,
-                    ChatPlatform::TikTok,
-                    PlatformConnectionState::Connected(format!("@{username} · Live")),
-                );
-                if !announced_live {
-                    announced_live = true;
-                    let _ = event_tx.send(ChatEvent::Activity(UnifiedActivityEvent {
-                        platform: ChatPlatform::TikTok,
-                        kind: ActivityKind::System,
-                        user: format!("@{username}"),
-                        action: format!("TikTok Live room {room_id} detected"),
-                        age: "now".to_owned(),
-                    }));
-                }
-            }
-            Ok(None) => {
-                announced_live = false;
-                set_status(
-                    &status_slot,
-                    &event_tx,
-                    ChatPlatform::TikTok,
-                    PlatformConnectionState::Connected(format!("@{username} · Offline")),
-                );
-            }
-            Err(err) => {
-                if stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                set_status(
-                    &status_slot,
-                    &event_tx,
-                    ChatPlatform::TikTok,
-                    PlatformConnectionState::Error(err),
-                );
-            }
-        }
-
-        // Poll room status gently every 15 seconds (0% CPU/GPU impact)
-        sleep_interruptible(Duration::from_secs(15), &stop_flag);
-    }
-}
-
-fn check_tiktok_room_live(username: &str) -> Result<Option<String>, String> {
-    let addr = "www.tiktok.com:443"
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS error: {e}"))?
-        .next()
-        .ok_or_else(|| "unable to resolve www.tiktok.com".to_owned())?;
-
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("connect error: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let connector = TlsConnector::new().map_err(|e| format!("TLS error: {e}"))?;
-    let mut tls = connector
-        .connect("www.tiktok.com", tcp)
-        .map_err(|e| format!("TLS handshake: {e}"))?;
-
-    let req = format!(
-        "GET /api-live/user/room/?aid=1988&sourceType=54&uniqueId={username} HTTP/1.1\r\n\
-         Host: www.tiktok.com\r\n\
-         User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n\
-         Accept: application/json\r\n\
-         Connection: close\r\n\r\n"
-    );
-    tls.write_all(req.as_bytes())
-        .map_err(|e| format!("request write: {e}"))?;
-
-    let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 2048];
-    while buf.len() < 32_768 {
-        match tls.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
-        }
-    }
-
-    let text = String::from_utf8_lossy(&buf);
-    // TikTok returns `"roomId":"123456..."` and `"status":2` when actively live
-    if let Some(room_id) = extract_json_string(&text, "roomId")
-        && !room_id.is_empty()
-        && room_id != "0"
-    {
-        return Ok(Some(room_id));
-    }
-    Ok(None)
 }
 
 fn set_ws_read_timeout(stream: &MaybeTlsStream<TcpStream>, timeout: Option<Duration>) {

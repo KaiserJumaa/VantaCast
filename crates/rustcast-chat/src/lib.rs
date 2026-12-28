@@ -324,8 +324,17 @@ pub(crate) fn set_status(
     platform: ChatPlatform,
     state: PlatformConnectionState,
 ) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = state.clone();
+    let changed = if let Ok(mut guard) = slot.lock() {
+        if *guard == state {
+            false
+        } else {
+            *guard = state.clone();
+            true
+        }
+    } else {
+        true
+    };
+    if changed {
+        let _ = tx.send(ChatEvent::Status { platform, state });
     }
-    let _ = tx.send(ChatEvent::Status { platform, state });
 }

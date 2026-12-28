@@ -621,13 +621,21 @@ impl RustCastApp {
                 ChatEvent::Activity(act) => self.push_activity(act),
                 ChatEvent::Status { platform, state } => {
                     if let PlatformConnectionState::Connected(detail) = state {
-                        self.push_activity(UnifiedActivityEvent {
-                            platform,
-                            kind: ActivityKind::System,
-                            user: platform.label().to_owned(),
-                            action: format!("Connected ({detail})"),
-                            age: "now".to_owned(),
-                        });
+                        let action = format!("Connected ({detail})");
+                        let duplicate = self
+                            .activities
+                            .first()
+                            .map(|a| a.platform == platform && a.action == action)
+                            .unwrap_or(false);
+                        if !duplicate {
+                            self.push_activity(UnifiedActivityEvent {
+                                platform,
+                                kind: ActivityKind::System,
+                                user: platform.label().to_owned(),
+                                action,
+                                age: "now".to_owned(),
+                            });
+                        }
                     }
                 }
             }
@@ -803,8 +811,24 @@ impl RustCastApp {
         self.stop_recording();
         self.stop_replay_buffer_discard();
         self.capturing_enabled = false;
-        for (_, cap) in self.active_captures.drain() {
+        for (layer_id, cap) in self.active_captures.drain() {
             cap.session.stop();
+            if let Some(comp) = &mut self.compositor {
+                comp.remove_layer_texture(layer_id);
+            }
+        }
+        // Clear any remaining stale Display/Window capture textures across scenes
+        if let Some(comp) = &mut self.compositor {
+            for scene in &self.scenes {
+                for layer in &scene.layers {
+                    if matches!(
+                        layer.kind,
+                        LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. }
+                    ) {
+                        comp.remove_layer_texture(layer.id);
+                    }
+                }
+            }
         }
         self.metrics.reset();
     }
@@ -843,6 +867,9 @@ impl RustCastApp {
         for id in stale {
             if let Some(cap) = self.active_captures.remove(&id) {
                 cap.session.stop();
+            }
+            if let Some(comp) = &mut self.compositor {
+                comp.remove_layer_texture(id);
             }
         }
 
@@ -994,6 +1021,7 @@ impl RustCastApp {
             if let Some(cap) = self.active_captures.remove(&id) {
                 cap.session.stop();
             }
+            comp.remove_layer_texture(id);
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
         }
 
