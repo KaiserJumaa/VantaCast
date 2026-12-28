@@ -6,6 +6,7 @@
 //! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
 use crate::config::{SavedAudioTrack, SavedStreamTarget, StudioConfig};
+use crate::connect;
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
 use crate::icons::{self, IconKind};
 use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
@@ -75,6 +76,29 @@ enum SettingsTab {
     MultiStream,
     LiveChat,
     HotkeysStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastConnectTab {
+    QuickChat,
+    StreamKeys,
+}
+
+impl FastConnectTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::QuickChat => 0,
+            Self::StreamKeys => 1,
+        }
+    }
+
+    const fn from_index(idx: usize) -> Self {
+        if idx == 1 {
+            Self::StreamKeys
+        } else {
+            Self::QuickChat
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +266,12 @@ pub struct RustCastApp {
     framing_popover_anchor: Pos2,
     framing_popover_spring: Spring1D,
     framing_fit_spring: Spring1D,
+    show_fast_connect_popover: bool,
+    fast_connect_tab: FastConnectTab,
+    fast_connect_anchor: Pos2,
+    fast_connect_spring: Spring1D,
+    fast_connect_tab_spring: Spring1D,
+    fast_connect_just_opened: bool,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -691,6 +721,12 @@ impl RustCastApp {
             framing_popover_anchor: Pos2::new(260.0, 90.0),
             framing_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             framing_fit_spring: Spring1D::new(0.0, SpringConfig::snappy()),
+            show_fast_connect_popover: false,
+            fast_connect_tab: FastConnectTab::QuickChat,
+            fast_connect_anchor: Pos2::new(520.0, 46.0),
+            fast_connect_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            fast_connect_tab_spring: Spring1D::new(0.0, SpringConfig::snappy()),
+            fast_connect_just_opened: false,
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -1056,9 +1092,8 @@ impl RustCastApp {
             .collect();
 
         if enabled_ready.is_empty() {
-            self.settings_tab = SettingsTab::MultiStream;
-            self.show_settings_modal = true;
-            self.toast("Add a Stream Key for at least one enabled platform in Settings");
+            self.open_fast_connect(FastConnectTab::StreamKeys, None);
+            self.toast("Click 'Get Key ->' to open your platform settings, then click 'Paste Key'");
             return;
         }
 
@@ -1759,6 +1794,24 @@ impl RustCastApp {
         }
     }
 
+    fn open_fast_connect(&mut self, tab: FastConnectTab, anchor: Option<Pos2>) {
+        if let Some(pos) = anchor {
+            self.fast_connect_anchor = pos;
+        }
+        self.fast_connect_tab = tab;
+        self.fast_connect_tab_spring
+            .set_target(tab.index() as f32, self.reduced_motion);
+        self.show_fast_connect_popover = true;
+        self.fast_connect_just_opened = true;
+        self.fast_connect_spring.set_target(1.0, self.reduced_motion);
+    }
+
+    fn close_fast_connect(&mut self) {
+        self.show_fast_connect_popover = false;
+        self.fast_connect_just_opened = false;
+        self.fast_connect_spring.set_target(0.0, self.reduced_motion);
+    }
+
     fn has_active_animations(&self) -> bool {
         !self.viewport_mode_spring.is_settled()
             || !self.canvas_aspect_spring.is_settled()
@@ -1770,6 +1823,8 @@ impl RustCastApp {
             || !self.output_fps_spring.is_settled()
             || !self.framing_popover_spring.is_settled()
             || !self.framing_fit_spring.is_settled()
+            || !self.fast_connect_spring.is_settled()
+            || !self.fast_connect_tab_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -2068,6 +2123,50 @@ impl RustCastApp {
                             if self.show_output_popover { 1.0 } else { 0.0 },
                             self.reduced_motion,
                         );
+                    }
+
+                    // 1-Click Fast Connect Channel button (Twitch / TikTok / YouTube / Kick)
+                    ui.add_space(2.0);
+                    let any_chat_live = matches!(
+                        self.chat_manager.twitch_status(),
+                        PlatformConnectionState::Connected(_)
+                    ) || matches!(
+                        self.chat_manager.youtube_status(),
+                        PlatformConnectionState::Connected(_)
+                    ) || matches!(
+                        self.chat_manager.kick_status(),
+                        PlatformConnectionState::Connected(_)
+                    ) || matches!(
+                        self.chat_manager.tiktok_status(),
+                        PlatformConnectionState::Connected(_)
+                    );
+                    let connect_btn = widgets::top_pill_button(
+                        ui,
+                        IconKind::Globe,
+                        "Connect Channel",
+                        if self.show_fast_connect_popover {
+                            Some(theme::ACCENT)
+                        } else if any_chat_live {
+                            Some(theme::OK)
+                        } else {
+                            Some(theme::TWITCH)
+                        },
+                    )
+                    .on_hover_text(
+                        "Fast-connect Twitch, TikTok, YouTube & Kick chat (zero auth code) or jump straight to Stream Key settings",
+                    );
+                    if connect_btn.clicked() {
+                        if self.show_fast_connect_popover {
+                            self.close_fast_connect();
+                        } else {
+                            self.open_fast_connect(
+                                FastConnectTab::QuickChat,
+                                Some(Pos2::new(
+                                    connect_btn.rect.left(),
+                                    connect_btn.rect.bottom() + 6.0,
+                                )),
+                            );
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2379,13 +2478,19 @@ impl RustCastApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
-                        if ui
+                        let link_btn = ui
                             .small_button("Link")
-                            .on_hover_text("Connect Twitch, TikTok, YouTube, and Kick live chat")
-                            .clicked()
-                        {
-                            self.settings_tab = SettingsTab::LiveChat;
-                            self.show_settings_modal = true;
+                            .on_hover_text(
+                                "Fast-connect Twitch, TikTok, YouTube, or Kick live chat",
+                            );
+                        if link_btn.clicked() {
+                            self.open_fast_connect(
+                                FastConnectTab::QuickChat,
+                                Some(Pos2::new(
+                                    (link_btn.rect.left() - 360.0).max(16.0),
+                                    link_btn.rect.bottom() + 6.0,
+                                )),
+                            );
                         }
                         icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 13.0);
                         icons::status_dot(ui, 2.5, kk_col);
@@ -4206,13 +4311,65 @@ impl RustCastApp {
                                                         .size(11.0)
                                                         .color(theme::MUTED),
                                                 );
+                                                let has_dash =
+                                                    connect::platform_stream_key_url(target.platform)
+                                                        .is_some();
+                                                let btn_reserve = if has_dash { 150.0 } else { 62.0 };
                                                 ui.add_enabled(
                                                     !is_live,
                                                     egui::TextEdit::singleline(&mut target.stream_key)
                                                         .password(!self.show_stream_keys)
                                                         .hint_text("Paste platform stream key...")
-                                                        .desired_width(ui.available_width()),
+                                                        .desired_width(
+                                                            (ui.available_width() - btn_reserve)
+                                                                .max(120.0),
+                                                        ),
                                                 );
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_live,
+                                                        egui::Button::new("Paste"),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Paste stream key from clipboard and enable platform",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(clip) = connect::read_clipboard_text()
+                                                    {
+                                                        target.stream_key = clip;
+                                                        target.enabled = true;
+                                                        toast_msg = Some(format!(
+                                                            "Pasted {} stream key & enabled",
+                                                            target.name
+                                                        ));
+                                                    } else {
+                                                        toast_msg = Some(
+                                                            "Clipboard is empty — copy your key first"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(url) =
+                                                    connect::platform_stream_key_url(target.platform)
+                                                    && ui
+                                                        .button("Get Key ->")
+                                                        .on_hover_text(format!(
+                                                            "Open {} Stream Key settings in your browser",
+                                                            target.name
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    match connect::open_url_in_browser(url) {
+                                                        Ok(()) => {
+                                                            toast_msg = Some(format!(
+                                                                "Opened {} stream settings — copy key & click Paste",
+                                                                target.name
+                                                            ));
+                                                        }
+                                                        Err(e) => toast_msg = Some(e),
+                                                    }
+                                                }
                                             });
                                         });
                                     ui.add_space(5.0);
@@ -4306,21 +4463,54 @@ impl RustCastApp {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Optional Reply Login:")
+                                        RichText::new("Optional Reply:")
                                             .size(11.0)
                                             .color(theme::MUTED),
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.twitch_username_draft)
-                                            .hint_text("Twitch username")
-                                            .desired_width(130.0),
+                                            .hint_text("Twitch user")
+                                            .desired_width(105.0),
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.twitch_oauth_draft)
                                             .password(true)
                                             .hint_text("oauth:token (optional)")
-                                            .desired_width(180.0),
+                                            .desired_width(135.0),
                                     );
+                                    if ui
+                                        .small_button("Paste")
+                                        .on_hover_text("Paste Twitch oauth token from clipboard")
+                                        .clicked()
+                                    {
+                                        if let Some(tok) = connect::read_clipboard_text() {
+                                            self.twitch_oauth_draft = tok;
+                                            toast_msg =
+                                                Some("Pasted Twitch chat auth token".to_owned());
+                                        } else {
+                                            toast_msg =
+                                                Some("Clipboard is empty".to_owned());
+                                        }
+                                    }
+                                    if ui
+                                        .small_button("Get Auth ->")
+                                        .on_hover_text(
+                                            "Open Twitch chat OAuth page in browser (only needed if you want to send messages from VantaCast)",
+                                        )
+                                        .clicked()
+                                    {
+                                        match connect::open_url_in_browser(
+                                            connect::TWITCH_CHAT_OAUTH_URL,
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some(
+                                                    "Opened Twitch OAuth page — copy token & click Paste"
+                                                        .to_owned(),
+                                                );
+                                            }
+                                            Err(e) => toast_msg = Some(e),
+                                        }
+                                    }
                                 });
                                 ui.label(
                                     RichText::new(format!("Status: {:?}", tw_status))
@@ -5393,6 +5583,640 @@ impl RustCastApp {
             });
     }
 
+    /// Anchored 1-click Fast Connect Channel popover (Quick Chat with zero auth code +
+    /// direct Stream Key dashboard shortcuts + 1-click clipboard Paste).
+    fn draw_fast_connect_popover(&mut self, ctx: &egui::Context) {
+        let anim_t = self.fast_connect_spring.value.clamp(0.0, 1.0);
+        if !self.show_fast_connect_popover && anim_t <= 0.01 {
+            return;
+        }
+        let interactive = self.show_fast_connect_popover && !self.show_tikfinity_confirm_modal;
+        if interactive && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_fast_connect();
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("fast_connect_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(vp.min)
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 6, 10, (110.0 * anim_t) as u8),
+                );
+                if interactive && resp.clicked() {
+                    dismiss = true;
+                }
+            });
+
+        if dismiss {
+            self.close_fast_connect();
+            return;
+        }
+
+        let pop_w = 430.0f32.min(vp.width() - 24.0);
+        let slide_y = if self.reduced_motion {
+            0.0
+        } else {
+            (1.0 - anim_t) * -10.0
+        };
+        let pos_x = self
+            .fast_connect_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pos_y = (self.fast_connect_anchor.y + slide_y)
+            .clamp(vp.top() + 10.0, (vp.bottom() - 440.0).max(vp.top() + 10.0));
+
+        let mut toast_msg: Option<String> = None;
+        let mut save_needed = false;
+        let mut jump_to_settings: Option<SettingsTab> = None;
+
+        egui::Area::new(egui::Id::unique("fast_connect_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .interactable(interactive)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(anim_t);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::TWITCH))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * anim_t) as u8),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        let inner_w = pop_w - 28.0;
+                        ui.set_width(inner_w);
+
+                        // Header
+                        ui.horizontal(|ui| {
+                            icons::draw(ui, IconKind::Bolt, 15.0, theme::TWITCH);
+                            ui.label(
+                                RichText::new("Fast Connect Channels")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        self.close_fast_connect();
+                                    }
+                                    if ui
+                                        .small_button("Full Settings")
+                                        .on_hover_text("Open full VantaCast Studio Settings")
+                                        .clicked()
+                                    {
+                                        jump_to_settings = Some(match self.fast_connect_tab {
+                                            FastConnectTab::QuickChat => SettingsTab::LiveChat,
+                                            FastConnectTab::StreamKeys => SettingsTab::MultiStream,
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        // Spring segmented mode tabs: Quick Chat | Stream Keys
+                        if let Some(idx) = widgets::segmented_control(
+                            ui,
+                            "fast_connect_tabs",
+                            None,
+                            &["Quick Chat (No Auth)", "Stream Keys (Go Live)"],
+                            self.fast_connect_tab.index(),
+                            self.fast_connect_tab_spring.value,
+                            30.0,
+                            (inner_w - 10.0) * 0.5,
+                        ) {
+                            self.fast_connect_tab = FastConnectTab::from_index(idx);
+                            self.fast_connect_tab_spring
+                                .set_target(idx as f32, self.reduced_motion);
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        match self.fast_connect_tab {
+                            FastConnectTab::QuickChat => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Type your channel name and hit Enter — zero login or auth code needed to read Twitch, YouTube & Kick live chat.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+
+                                // 1. Twitch Instant Chat
+                                let tw_status = self.chat_manager.twitch_status();
+                                let tw_connected =
+                                    !matches!(tw_status, PlatformConnectionState::Disconnected);
+                                egui::Frame::new()
+                                    .fill(theme::ELEVATED)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if tw_connected {
+                                            theme::TWITCH
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            icons::draw_chat_platform_logo(
+                                                ui,
+                                                ChatPlatform::Twitch,
+                                                18.0,
+                                            );
+                                            let tw_edit = ui.add_sized(
+                                                egui::vec2((inner_w - 128.0).max(150.0), 28.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.twitch_channel_draft,
+                                                )
+                                                .hint_text("Twitch channel (e.g. yourname)"),
+                                            );
+                                            if self.fast_connect_just_opened {
+                                                tw_edit.request_focus();
+                                                self.fast_connect_just_opened = false;
+                                            }
+                                            let hit_enter = tw_edit.lost_focus()
+                                                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if tw_connected && !hit_enter {
+                                                if ui
+                                                    .add_sized(
+                                                        egui::vec2(82.0, 28.0),
+                                                        egui::Button::new("Disconnect"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.chat_manager.disconnect_twitch();
+                                                    toast_msg =
+                                                        Some("Disconnected Twitch chat".to_owned());
+                                                }
+                                            } else if ui
+                                                .add_sized(
+                                                    egui::vec2(82.0, 28.0),
+                                                    egui::Button::new(
+                                                        RichText::new("Connect")
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(theme::TWITCH),
+                                                )
+                                                .clicked()
+                                                || hit_enter
+                                            {
+                                                match self.chat_manager.connect_twitch(
+                                                    &self.twitch_channel_draft,
+                                                    Some(&self.twitch_username_draft),
+                                                    Some(&self.twitch_oauth_draft),
+                                                ) {
+                                                    Ok(()) => {
+                                                        save_needed = true;
+                                                        toast_msg = Some(
+                                                            "Connecting Twitch live chat..."
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e.to_string()),
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Reply login (optional):")
+                                                    .size(10.5)
+                                                    .color(theme::MUTED),
+                                            );
+                                            if ui
+                                                .small_button("Get Twitch Auth ->")
+                                                .on_hover_text(
+                                                    "Opens Twitch chat OAuth page in browser (only needed to send replies from VantaCast)",
+                                                )
+                                                .clicked()
+                                            {
+                                                match connect::open_url_in_browser(
+                                                    connect::TWITCH_CHAT_OAUTH_URL,
+                                                ) {
+                                                    Ok(()) => {
+                                                        toast_msg = Some(
+                                                            "Opened Twitch OAuth — copy token & click Paste Token"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e),
+                                                }
+                                            }
+                                            if ui
+                                                .small_button("Paste Token")
+                                                .on_hover_text(
+                                                    "Paste oauth:token from clipboard & reconnect Twitch",
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(tok) = connect::read_clipboard_text() {
+                                                    self.twitch_oauth_draft = tok;
+                                                    if self.twitch_username_draft.trim().is_empty() {
+                                                        self.twitch_username_draft =
+                                                            self.twitch_channel_draft.clone();
+                                                    }
+                                                    if !self.twitch_channel_draft.trim().is_empty() {
+                                                        let _ = self.chat_manager.connect_twitch(
+                                                            &self.twitch_channel_draft,
+                                                            Some(&self.twitch_username_draft),
+                                                            Some(&self.twitch_oauth_draft),
+                                                        );
+                                                    }
+                                                    toast_msg = Some(
+                                                        "Pasted Twitch OAuth token & linked reply login"
+                                                            .to_owned(),
+                                                    );
+                                                } else {
+                                                    toast_msg = Some(
+                                                        "Clipboard empty — click Get Twitch Auth -> first"
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(6.0);
+
+                                // 2. YouTube Instant Chat
+                                let yt_connected = !matches!(
+                                    self.chat_manager.youtube_status(),
+                                    PlatformConnectionState::Disconnected
+                                );
+                                egui::Frame::new()
+                                    .fill(theme::ELEVATED)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if yt_connected {
+                                            theme::YOUTUBE
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            icons::draw_chat_platform_logo(
+                                                ui,
+                                                ChatPlatform::YouTube,
+                                                18.0,
+                                            );
+                                            let yt_edit = ui.add_sized(
+                                                egui::vec2((inner_w - 128.0).max(150.0), 28.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.youtube_channel_draft,
+                                                )
+                                                .hint_text("YouTube @handle or live URL"),
+                                            );
+                                            let hit_enter = yt_edit.lost_focus()
+                                                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if yt_connected && !hit_enter {
+                                                if ui
+                                                    .add_sized(
+                                                        egui::vec2(82.0, 28.0),
+                                                        egui::Button::new("Disconnect"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.chat_manager.disconnect_youtube();
+                                                    toast_msg = Some(
+                                                        "Disconnected YouTube chat".to_owned(),
+                                                    );
+                                                }
+                                            } else if ui
+                                                .add_sized(
+                                                    egui::vec2(82.0, 28.0),
+                                                    egui::Button::new("Connect"),
+                                                )
+                                                .clicked()
+                                                || hit_enter
+                                            {
+                                                match self
+                                                    .chat_manager
+                                                    .connect_youtube(&self.youtube_channel_draft)
+                                                {
+                                                    Ok(()) => {
+                                                        save_needed = true;
+                                                        toast_msg = Some(
+                                                            "Connecting YouTube live chat..."
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e.to_string()),
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(6.0);
+
+                                // 3. Kick Instant Chat
+                                let kk_connected = !matches!(
+                                    self.chat_manager.kick_status(),
+                                    PlatformConnectionState::Disconnected
+                                );
+                                egui::Frame::new()
+                                    .fill(theme::ELEVATED)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if kk_connected {
+                                            theme::KICK
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            icons::draw_chat_platform_logo(
+                                                ui,
+                                                ChatPlatform::Kick,
+                                                18.0,
+                                            );
+                                            let kk_edit = ui.add_sized(
+                                                egui::vec2((inner_w - 128.0).max(150.0), 28.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.kick_channel_draft,
+                                                )
+                                                .hint_text("Kick channel (e.g. yourname)"),
+                                            );
+                                            let hit_enter = kk_edit.lost_focus()
+                                                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if kk_connected && !hit_enter {
+                                                if ui
+                                                    .add_sized(
+                                                        egui::vec2(82.0, 28.0),
+                                                        egui::Button::new("Disconnect"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.chat_manager.disconnect_kick();
+                                                    toast_msg =
+                                                        Some("Disconnected Kick chat".to_owned());
+                                                }
+                                            } else if ui
+                                                .add_sized(
+                                                    egui::vec2(82.0, 28.0),
+                                                    egui::Button::new("Connect"),
+                                                )
+                                                .clicked()
+                                                || hit_enter
+                                            {
+                                                match self
+                                                    .chat_manager
+                                                    .connect_kick(&self.kick_channel_draft)
+                                                {
+                                                    Ok(()) => {
+                                                        save_needed = true;
+                                                        toast_msg = Some(
+                                                            "Connecting Kick live chat...".to_owned(),
+                                                        );
+                                                    }
+                                                    Err(e) => toast_msg = Some(e.to_string()),
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(6.0);
+
+                                // 4. TikTok 1-Click TikFinity Relay
+                                let tt_connected = !matches!(
+                                    self.chat_manager.tiktok_status(),
+                                    PlatformConnectionState::Disconnected
+                                );
+                                egui::Frame::new()
+                                    .fill(theme::ELEVATED)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if tt_connected {
+                                            theme::TIKTOK
+                                        } else {
+                                            theme::LINE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            icons::draw_chat_platform_logo(
+                                                ui,
+                                                ChatPlatform::TikTok,
+                                                18.0,
+                                            );
+                                            ui.label(
+                                                RichText::new("TikTok Live (TikFinity Relay)")
+                                                    .size(12.0)
+                                                    .color(theme::INK),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if tt_connected {
+                                                        if ui
+                                                            .add_sized(
+                                                                egui::vec2(82.0, 26.0),
+                                                                egui::Button::new("Disconnect"),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.chat_manager.disconnect_tiktok();
+                                                            toast_msg = Some(
+                                                                "Disconnected TikTok relay"
+                                                                    .to_owned(),
+                                                            );
+                                                        }
+                                                    } else if ui
+                                                        .add_sized(
+                                                            egui::vec2(108.0, 26.0),
+                                                            egui::Button::new("Connect TikTok"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.show_tikfinity_confirm_modal = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                            FastConnectTab::StreamKeys => {
+                                self.fast_connect_just_opened = false;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Click 'Get Key ->' to jump straight to your platform's Stream Key page, copy it, then click 'Paste Key'.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(8.0);
+
+                                let is_live = self.is_streaming();
+                                for target in self.stream_targets.iter_mut().take(4) {
+                                    let has_key = !target.stream_key.trim().is_empty();
+                                    let plat_col = stream_platform_color(target.platform);
+                                    egui::Frame::new()
+                                        .fill(theme::ELEVATED)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if target.enabled && has_key {
+                                                plat_col
+                                            } else {
+                                                theme::LINE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::Checkbox::without_text(
+                                                        &mut target.enabled,
+                                                    ),
+                                                );
+                                                icons::draw_stream_platform_logo(
+                                                    ui,
+                                                    target.platform,
+                                                    18.0,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&target.name)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(theme::INK),
+                                                );
+                                                ui.label(
+                                                    RichText::new(target.canvas.short_label())
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(if target.canvas
+                                                            == CanvasTarget::Vertical
+                                                        {
+                                                            theme::TIKTOK
+                                                        } else {
+                                                            theme::TWITCH
+                                                        }),
+                                                );
+                                                if has_key {
+                                                    ui.label(
+                                                        RichText::new("READY")
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(10.0)
+                                                            .color(theme::OK),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if let Some(url) =
+                                                            connect::platform_stream_key_url(
+                                                                target.platform,
+                                                            )
+                                                            && ui
+                                                                .small_button("Get Key ->")
+                                                                .on_hover_text(format!(
+                                                                    "Open {} Stream Key dashboard directly",
+                                                                    target.name
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            match connect::open_url_in_browser(url)
+                                                            {
+                                                                Ok(()) => {
+                                                                    toast_msg = Some(format!(
+                                                                        "Opened {} stream settings — copy key & click Paste Key",
+                                                                        target.name
+                                                                    ));
+                                                                }
+                                                                Err(e) => toast_msg = Some(e),
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_live,
+                                                                egui::Button::new(
+                                                                    RichText::new("Paste Key")
+                                                                        .size(11.0)
+                                                                        .color(theme::ACCENT),
+                                                                )
+                                                                .small(),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Paste stream key from clipboard, enable platform, and save",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            if let Some(clip) =
+                                                                connect::read_clipboard_text()
+                                                            {
+                                                                target.stream_key = clip;
+                                                                target.enabled = true;
+                                                                save_needed = true;
+                                                                toast_msg = Some(format!(
+                                                                    "Saved {} stream key & enabled!",
+                                                                    target.name
+                                                                ));
+                                                            } else {
+                                                                toast_msg = Some(
+                                                                    "Clipboard empty — click Get Key -> and copy your stream key"
+                                                                        .to_owned(),
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if save_needed {
+            let _ = self.save_studio_config();
+        }
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+        if let Some(tab) = jump_to_settings {
+            self.close_fast_connect();
+            self.settings_tab = tab;
+            self.show_settings_modal = true;
+        }
+    }
+
     fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(
@@ -5826,6 +6650,8 @@ impl eframe::App for RustCastApp {
         self.output_fps_spring.step(dt_secs, rm);
         self.framing_popover_spring.step(dt_secs, rm);
         self.framing_fit_spring.step(dt_secs, rm);
+        self.fast_connect_spring.step(dt_secs, rm);
+        self.fast_connect_tab_spring.step(dt_secs, rm);
         if !self.gaming_mode
             && let Some(mixer) = &self.audio_mixer
         {
@@ -5845,6 +6671,7 @@ impl eframe::App for RustCastApp {
         self.draw_viewport(ui);
         self.draw_output_popover(ui.ctx());
         self.draw_framing_popover(ui.ctx());
+        self.draw_fast_connect_popover(ui.ctx());
         self.draw_add_source_modal(ui.ctx());
         self.draw_settings_modal(ui.ctx());
         self.draw_tikfinity_confirm_modal(ui.ctx());

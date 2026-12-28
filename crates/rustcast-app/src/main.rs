@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod connect;
 mod hotkeys;
 mod icons;
 mod layout;
