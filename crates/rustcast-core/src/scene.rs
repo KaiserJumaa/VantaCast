@@ -70,6 +70,7 @@ pub enum LayerKind {
     WindowCapture { hwnd: isize, title: String },
     ImageOverlay { path: String },
     SolidColor { rgba: [f32; 4] },
+    WebOverlay { url: String, width: u32, height: u32, refresh_secs: u32 },
 }
 
 /// A single composited visual layer inside a [`Scene`].

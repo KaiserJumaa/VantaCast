@@ -6,8 +6,8 @@
 //! - IRCv3 tags (`display-name`, `color`, `badges`) & `USERNOTICE` subs/raids -> Activity Feed
 
 use crate::{
-    ChatError, ChatEvent, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent,
-    UnifiedChatMessage, set_status,
+    ActivityKind, ChatBadge, ChatError, ChatEvent, ChatPlatform, PlatformConnectionState,
+    UnifiedActivityEvent, UnifiedChatMessage, set_status,
 };
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,6 +100,8 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
     let mut badges = Vec::new();
     let mut system_msg = None;
     let mut login = None;
+    let mut msg_id = None;
+    let mut bits_amount: Option<u32> = None;
 
     if !tags_str.is_empty() {
         for pair in tags_str.split(';') {
@@ -107,6 +109,8 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                 match k {
                     "display-name" if !v.is_empty() => display_name = Some(unescape_irc_tag(v)),
                     "login" if !v.is_empty() => login = Some(v.to_owned()),
+                    "msg-id" if !v.is_empty() => msg_id = Some(v),
+                    "bits" if !v.is_empty() => bits_amount = v.parse::<u32>().ok(),
                     "color" => {
                         if let Some(rgb) = parse_hex_rgb(v) {
                             color_rgb = rgb;
@@ -115,12 +119,20 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                     "badges" if !v.is_empty() => {
                         for b in v.split(',') {
                             if let Some((name, _)) = b.split_once('/') {
-                                match name {
-                                    "broadcaster" => badges.push("HOST".to_owned()),
-                                    "moderator" => badges.push("MOD".to_owned()),
-                                    "vip" => badges.push("VIP".to_owned()),
-                                    "subscriber" | "founder" => badges.push("SUB".to_owned()),
-                                    _ => {}
+                                let badge = match name {
+                                    "broadcaster" => Some(ChatBadge::Broadcaster),
+                                    "moderator" => Some(ChatBadge::Moderator),
+                                    "vip" => Some(ChatBadge::Vip),
+                                    "founder" => Some(ChatBadge::Founder),
+                                    "subscriber" => Some(ChatBadge::Subscriber),
+                                    "premium" => Some(ChatBadge::Prime),
+                                    "bits" | "bits-leader" => Some(ChatBadge::Bits),
+                                    _ => None,
+                                };
+                                if let Some(b) = badge
+                                    && !badges.contains(&b)
+                                {
+                                    badges.push(b);
                                 }
                             }
                         }
@@ -150,6 +162,11 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                 .or_else(|| prefix_nick.map(str::to_owned))
                 .unwrap_or_else(|| "Viewer".to_owned());
 
+            // If this PRIVMSG contains Bits (Cheer), ensure the Bits badge is displayed
+            if bits_amount.unwrap_or(0) > 0 && !badges.contains(&ChatBadge::Bits) {
+                badges.push(ChatBadge::Bits);
+            }
+
             // Handle `/me` action messages cleanly
             let clean_body = body
                 .strip_prefix("\x01ACTION ")
@@ -175,8 +192,17 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                 .map(|rest| rest.trim_start().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(raw_action);
+            let kind = match msg_id.unwrap_or("") {
+                "subgift" | "submysterygift" | "anonsubgift" | "giftpaidupgrade" => {
+                    ActivityKind::GiftSub
+                }
+                "raid" => ActivityKind::Raid,
+                "bitsbadgetier" => ActivityKind::Bits,
+                _ => ActivityKind::Sub,
+            };
             TwitchParsedLine::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::Twitch,
+                kind,
                 user,
                 action,
                 age: "now".to_owned(),
@@ -437,7 +463,7 @@ mod tests {
                 platform: ChatPlatform::Twitch,
                 author: "NightMod".to_owned(),
                 author_rgb: [0x1E, 0x90, 0xFF],
-                badges: vec!["MOD".to_owned(), "SUB".to_owned()],
+                badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
                 body: "Zero input delay feels insane!".to_owned(),
             })
         );
@@ -450,11 +476,12 @@ mod tests {
             TwitchParsedLine::Ping(":tmi.twitch.tv".to_owned())
         );
 
-        let sub_line = "@display-name=Kairo;system-msg=Kairo\\ssubscribed\\sat\\sTier\\s1. :tmi.twitch.tv USERNOTICE #rustcast";
+        let sub_line = "@display-name=Kairo;msg-id=subgift;system-msg=Kairo\\ssubscribed\\sat\\sTier\\s1. :tmi.twitch.tv USERNOTICE #rustcast";
         assert_eq!(
             parse_twitch_irc_line(sub_line),
             TwitchParsedLine::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::Twitch,
+                kind: ActivityKind::GiftSub,
                 user: "Kairo".to_owned(),
                 action: "subscribed at Tier 1.".to_owned(),
                 age: "now".to_owned(),

@@ -8,6 +8,7 @@ members = [
     "crates/rustcast-encode",
     "crates/rustcast-output",
     "crates/rustcast-chat",
+    "crates/rustcast-extensions",
     "crates/rustcast-app",
 ]
 

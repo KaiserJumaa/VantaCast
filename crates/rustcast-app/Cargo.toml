@@ -12,6 +12,7 @@ rustcast-chat = { path = "../rustcast-chat" }
 rustcast-compositor = { path = "../rustcast-compositor" }
 rustcast-core = { path = "../rustcast-core" }
 rustcast-encode = { path = "../rustcast-encode" }
+rustcast-extensions = { path = "../rustcast-extensions" }
 rustcast-output = { path = "../rustcast-output" }
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -8,8 +8,8 @@
 //!    comments, gifts, and follows directly into the unified `TT` chat feed with zero emojis.
 
 use crate::{
-    ChatError, ChatEvent, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent,
-    UnifiedChatMessage, set_status,
+    ActivityKind, ChatError, ChatEvent, ChatPlatform, PlatformConnectionState,
+    UnifiedActivityEvent, UnifiedChatMessage, set_status,
 };
 use native_tls::TlsConnector;
 use std::io::{self, Read, Write};
@@ -93,6 +93,7 @@ pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
                 .unwrap_or_else(|| "a Gift".to_owned());
             Some(ChatEvent::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::TikTok,
+                kind: ActivityKind::TikTokGift,
                 user,
                 action: format!("sent {gift} on TikTok"),
                 age: "now".to_owned(),
@@ -100,12 +101,14 @@ pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
         }
         "follow" => Some(ChatEvent::Activity(UnifiedActivityEvent {
             platform: ChatPlatform::TikTok,
+            kind: ActivityKind::Follow,
             user,
             action: "followed on TikTok".to_owned(),
             age: "now".to_owned(),
         })),
         "like" => Some(ChatEvent::Activity(UnifiedActivityEvent {
             platform: ChatPlatform::TikTok,
+            kind: ActivityKind::TikTokLike,
             user,
             action: "liked the TikTok Live".to_owned(),
             age: "now".to_owned(),
@@ -266,6 +269,7 @@ fn run_tiktok_direct_monitor(
                     announced_live = true;
                     let _ = event_tx.send(ChatEvent::Activity(UnifiedActivityEvent {
                         platform: ChatPlatform::TikTok,
+                        kind: ActivityKind::System,
                         user: format!("@{username}"),
                         action: format!("TikTok Live room {room_id} detected"),
                         age: "now".to_owned(),
@@ -403,6 +407,7 @@ mod tests {
             parse_tiktok_bridge_json(gift_json),
             Some(ChatEvent::Activity(UnifiedActivityEvent {
                 platform: ChatPlatform::TikTok,
+                kind: ActivityKind::TikTokGift,
                 user: "Rex".to_owned(),
                 action: "sent Rose on TikTok".to_owned(),
                 age: "now".to_owned(),

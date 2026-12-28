@@ -3133,6 +3133,7 @@ dependencies = [
  "rustcast-compositor",
  "rustcast-core",
  "rustcast-encode",
+ "rustcast-extensions",
  "rustcast-output",
  "tracing",
  "tracing-subscriber",
@@ -3191,6 +3192,14 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.24",
  "windows",
+]
+
+[[package]]
+name = "rustcast-extensions"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

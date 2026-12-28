@@ -642,29 +642,7 @@ pub fn studio_button(
     resp
 }
 
-/// Compact crisp platform pill badge (`TW` purple, `TT` crimson, `SYS` slate) — zero emojis.
-pub fn platform_badge(ui: &mut egui::Ui, code: &str, color: Color32) {
-    let w = (code.len() as f32 * 6.5 + 10.0).max(22.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), fill);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, color),
-        StrokeKind::Inside,
-    );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        code,
-        FontId::monospace(9.5),
-        color,
-    );
-}
-
-/// Compact filter pill button (`All`, `TW`, `TT`) for unified chat filtering.
+/// Compact filter pill button (`All`, `Twitch`, `TikTok`) for unified chat filtering.
 pub fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, active_color: Color32) -> Response {
     let w = (label.len() as f32 * 6.8 + 14.0).max(30.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::click());

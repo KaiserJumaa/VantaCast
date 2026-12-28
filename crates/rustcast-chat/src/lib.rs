@@ -52,13 +52,38 @@ impl ChatPlatform {
     }
 }
 
+/// Visual role badge carried on a live chat message (rendered as authentic Twitch/TikTok icons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChatBadge {
+    Broadcaster,
+    Moderator,
+    Vip,
+    Subscriber,
+    Founder,
+    Prime,
+    Bits,
+}
+
+/// Visual event category for Activity Feed cards (Sub, Gift Sub, Bits, Raid, TikTok Gift, Follow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActivityKind {
+    Sub,
+    GiftSub,
+    Bits,
+    Raid,
+    Follow,
+    TikTokGift,
+    TikTokLike,
+    System,
+}
+
 /// One chat message normalized across Twitch and TikTok.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedChatMessage {
     pub platform: ChatPlatform,
     pub author: String,
     pub author_rgb: [u8; 3],
-    pub badges: Vec<String>,
+    pub badges: Vec<ChatBadge>,
     pub body: String,
 }
 
@@ -66,6 +91,7 @@ pub struct UnifiedChatMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedActivityEvent {
     pub platform: ChatPlatform,
+    pub kind: ActivityKind,
     pub user: String,
     pub action: String,
     pub age: String,

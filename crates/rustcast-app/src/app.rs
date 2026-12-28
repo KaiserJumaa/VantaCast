@@ -22,8 +22,8 @@ use rustcast_capture::{
     capture_window_thumbnail, list_monitors, list_windows,
 };
 use rustcast_chat::{
-    ChatEvent, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent, UnifiedChatManager,
-    UnifiedChatMessage,
+    ActivityKind, ChatBadge, ChatEvent, ChatPlatform, PlatformConnectionState,
+    UnifiedActivityEvent, UnifiedChatManager, UnifiedChatMessage,
 };
 use rustcast_compositor::{CanvasReadback, GpuCompositor};
 use rustcast_core::{
@@ -31,13 +31,16 @@ use rustcast_core::{
     LayerTransform, MasterClock, PipelineMetrics, Scene,
 };
 use rustcast_encode::{Mp4EncoderConfig, detect_hardware_h264_encoder};
+use rustcast_extensions::{
+    WebOverlayFrame, WebOverlayWorker, launch_live_overlay_window, validate_overlay_url,
+};
 use rustcast_output::{
     MultiStreamSession, RecordingSession, StreamPlatform, StreamTarget, TargetState,
     make_timestamped_mp4_path,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,14 +70,6 @@ struct AudioTrackUi {
 enum SettingsTab {
     MultiStream,
     LiveChat,
-}
-
-fn platform_color(platform: ChatPlatform) -> Color32 {
-    match platform {
-        ChatPlatform::Twitch => theme::TWITCH,
-        ChatPlatform::TikTok => theme::TIKTOK,
-        ChatPlatform::System => theme::MUTED,
-    }
 }
 
 fn stream_platform_color(platform: StreamPlatform) -> Color32 {
@@ -137,11 +132,19 @@ pub struct RustCastApp {
     dragging_layer: bool,
     next_id: u64,
 
-    // Add Source modal/popup state + async visual preview thumbnails
+    // Add Source modal/popup state + async visual preview thumbnails + Web Extension URL importer
     show_add_source_modal: bool,
     image_path_draft: String,
+    ext_name_draft: String,
+    ext_url_draft: String,
+    ext_width_draft: u32,
+    ext_height_draft: u32,
+    ext_refresh_draft: u32,
     source_thumbs: HashMap<ThumbKey, TextureHandle>,
     thumb_rx: Option<Receiver<(ThumbKey, ThumbnailImage)>>,
+    web_overlay_workers: HashMap<u64, WebOverlayWorker>,
+    web_overlay_tx: Sender<WebOverlayFrame>,
+    web_overlay_rx: Receiver<WebOverlayFrame>,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -311,6 +314,8 @@ impl RustCastApp {
             },
         ];
 
+        let (web_overlay_tx, web_overlay_rx) = mpsc::channel();
+
         Self {
             monitors,
             windows,
@@ -383,8 +388,16 @@ impl RustCastApp {
             next_id: 100,
             show_add_source_modal: false,
             image_path_draft: String::new(),
+            ext_name_draft: "Valorant Rank Overlay".to_owned(),
+            ext_url_draft: String::new(),
+            ext_width_draft: 520,
+            ext_height_draft: 160,
+            ext_refresh_draft: 15,
             source_thumbs: HashMap::new(),
             thumb_rx: None,
+            web_overlay_workers: HashMap::new(),
+            web_overlay_tx,
+            web_overlay_rx,
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -403,14 +416,16 @@ impl RustCastApp {
             activities: vec![
                 UnifiedActivityEvent {
                     platform: ChatPlatform::System,
+                    kind: ActivityKind::System,
                     user: "Engine".to_owned(),
                     action: "Hardware GPU compositor ready".to_owned(),
                     age: "now".to_owned(),
                 },
                 UnifiedActivityEvent {
                     platform: ChatPlatform::System,
+                    kind: ActivityKind::System,
                     user: "Chat".to_owned(),
-                    action: "Open Settings to link Twitch / TikTok".to_owned(),
+                    action: "Click Link to connect Twitch / TikTok".to_owned(),
                     age: "now".to_owned(),
                 },
             ],
@@ -419,7 +434,7 @@ impl RustCastApp {
                 author: "RustCast".to_owned(),
                 author_rgb: [34, 211, 238],
                 badges: Vec::new(),
-                body: "Unified Twitch (TW) + TikTok (TT) chat ready. Click Connect or Settings -> Live Chat to join any live channel.".to_owned(),
+                body: "Unified Twitch + TikTok live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
             }],
             chat_draft: String::new(),
             alert_until: None,
@@ -546,6 +561,7 @@ impl RustCastApp {
                 ));
                 self.push_activity(UnifiedActivityEvent {
                     platform: ChatPlatform::System,
+                    kind: ActivityKind::System,
                     user: "Stream".to_owned(),
                     action: format!(
                         "Went live to {} platform{} (single hardware encode)",
@@ -575,6 +591,7 @@ impl RustCastApp {
             self.toast("Stream ended");
             self.push_activity(UnifiedActivityEvent {
                 platform: ChatPlatform::System,
+                kind: ActivityKind::System,
                 user: "Stream".to_owned(),
                 action: "Broadcast stopped".to_owned(),
                 age: "now".to_owned(),
@@ -606,6 +623,7 @@ impl RustCastApp {
                     if let PlatformConnectionState::Connected(detail) = state {
                         self.push_activity(UnifiedActivityEvent {
                             platform,
+                            kind: ActivityKind::System,
                             user: platform.label().to_owned(),
                             action: format!("Connected ({detail})"),
                             age: "now".to_owned(),
@@ -669,6 +687,7 @@ impl RustCastApp {
                     self.toast(format!("Saved recording: {}", name));
                     self.push_activity(UnifiedActivityEvent {
                         platform: ChatPlatform::System,
+                        kind: ActivityKind::System,
                         user: "Recorder".to_owned(),
                         action: format!("Saved {}", name),
                         age: "now".to_owned(),
@@ -739,6 +758,7 @@ impl RustCastApp {
                     self.toast(format!("Saved clip: {}", name));
                     self.push_activity(UnifiedActivityEvent {
                         platform: ChatPlatform::System,
+                        kind: ActivityKind::System,
                         user: "Clip".to_owned(),
                         action: format!("Saved {}", name),
                         age: "now".to_owned(),
@@ -789,8 +809,10 @@ impl RustCastApp {
         self.metrics.reset();
     }
 
-    /// Ensures only capture-backed layers in the active scene have running WGC sessions.
+    /// Ensures only capture-backed layers in the active scene have running WGC sessions,
+    /// and syncs background Web Extension / Browser Source URL workers.
     fn sync_scene_captures(&mut self) {
+        self.sync_scene_web_overlays();
         if !self.capturing_enabled {
             return;
         }
@@ -858,6 +880,68 @@ impl RustCastApp {
         }
     }
 
+    /// Starts/stops background Web Extension URL workers for visible `WebOverlay` layers in the active scene.
+    fn sync_scene_web_overlays(&mut self) {
+        let Some(scene) = self.scenes.get(self.active_scene) else {
+            return;
+        };
+
+        let needed: Vec<(u64, String, u32, u32, u32)> = scene
+            .layers
+            .iter()
+            .filter_map(|l| {
+                if !l.visible {
+                    return None;
+                }
+                if let LayerKind::WebOverlay {
+                    url,
+                    width,
+                    height,
+                    refresh_secs,
+                } = &l.kind
+                {
+                    Some((l.id, url.clone(), *width, *height, *refresh_secs))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let needed_ids: Vec<u64> = needed.iter().map(|(id, ..)| *id).collect();
+        let stale: Vec<u64> = self
+            .web_overlay_workers
+            .keys()
+            .copied()
+            .filter(|id| !needed_ids.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(w) = self.web_overlay_workers.remove(&id) {
+                w.stop();
+            }
+        }
+
+        for (id, url, width, height, refresh_secs) in needed {
+            if self.web_overlay_workers.contains_key(&id) {
+                continue;
+            }
+            match WebOverlayWorker::start(
+                id,
+                url,
+                width,
+                height,
+                refresh_secs,
+                self.web_overlay_tx.clone(),
+            ) {
+                Ok(worker) => {
+                    self.web_overlay_workers.insert(id, worker);
+                }
+                Err(err) => {
+                    self.capture_error = Some(format!("Web extension overlay error: {err}"));
+                }
+            }
+        }
+    }
+
     fn set_gaming_mode(&mut self, enabled: bool) {
         self.gaming_mode = enabled;
         // Only pause capture staging when not actively recording or buffering replay.
@@ -911,6 +995,18 @@ impl RustCastApp {
                 cap.session.stop();
             }
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
+        }
+
+        // Drain newly rendered Web Extension / Browser Source frames straight into GPU textures
+        while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
+            comp.upload_layer_rgba(
+                &state.device,
+                &state.queue,
+                web_frame.layer_id,
+                web_frame.width,
+                web_frame.height,
+                &web_frame.rgba,
+            );
         }
 
         // Composite the active scene onto the GPU canvas texture in a single wgpu pass
@@ -1414,8 +1510,9 @@ impl RustCastApp {
                             self.alert_until = Some(Instant::now() + Duration::from_secs(3));
                             self.push_activity(UnifiedActivityEvent {
                                 platform: ChatPlatform::Twitch,
+                                kind: ActivityKind::GiftSub,
                                 user: "TestViewer".to_owned(),
-                                action: "triggered alert".to_owned(),
+                                action: "gifted 5 Tier 1 Subs!".to_owned(),
                                 age: "now".to_owned(),
                             });
                         }
@@ -1434,11 +1531,10 @@ impl RustCastApp {
                             ui.set_max_width(card_inner_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                widgets::platform_badge(
-                                    ui,
-                                    ev.platform.badge(),
-                                    platform_color(ev.platform),
-                                );
+                                icons::draw_chat_platform_logo(ui, ev.platform, 15.0);
+                                if ev.kind != ActivityKind::System {
+                                    icons::draw_activity_kind_icon(ui, ev.kind, 15.0);
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&ev.user)
@@ -1473,17 +1569,17 @@ impl RustCastApp {
 
                 ui.add_space(10.0);
 
-                // Unified Live Chat Header (Twitch + TikTok connection status & quick Link button)
+                // Unified Live Chat Header (Twitch + TikTok logos & status dots + Link button)
                 let tw_state = self.chat_manager.twitch_status();
                 let tt_state = self.chat_manager.tiktok_status();
                 let tw_col = match tw_state {
-                    PlatformConnectionState::Connected(_) => theme::TWITCH,
+                    PlatformConnectionState::Connected(_) => theme::OK,
                     PlatformConnectionState::Connecting => theme::WARN,
                     PlatformConnectionState::Error(_) => theme::LIVE,
                     PlatformConnectionState::Disconnected => theme::MUTED,
                 };
                 let tt_col = match tt_state {
-                    PlatformConnectionState::Connected(_) => theme::TIKTOK,
+                    PlatformConnectionState::Connected(_) => theme::OK,
                     PlatformConnectionState::Connecting => theme::WARN,
                     PlatformConnectionState::Error(_) => theme::LIVE,
                     PlatformConnectionState::Disconnected => theme::MUTED,
@@ -1505,14 +1601,14 @@ impl RustCastApp {
                             self.settings_tab = SettingsTab::LiveChat;
                             self.show_settings_modal = true;
                         }
-                        ui.label(RichText::new("TT").monospace().size(10.0).color(tt_col));
-                        icons::status_dot(ui, 3.0, tt_col);
-                        ui.label(RichText::new("TW").monospace().size(10.0).color(tw_col));
-                        icons::status_dot(ui, 3.0, tw_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 14.0);
+                        icons::status_dot(ui, 2.8, tt_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 14.0);
+                        icons::status_dot(ui, 2.8, tw_col);
                     });
                 });
 
-                // Platform filter pills: All | TW | TT
+                // Platform filter pills: All | Twitch | TikTok
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -1523,7 +1619,7 @@ impl RustCastApp {
                     }
                     if widgets::filter_pill(
                         ui,
-                        "TW",
+                        "Twitch",
                         self.chat_filter == Some(ChatPlatform::Twitch),
                         theme::TWITCH,
                     )
@@ -1533,7 +1629,7 @@ impl RustCastApp {
                     }
                     if widgets::filter_pill(
                         ui,
-                        "TT",
+                        "TikTok",
                         self.chat_filter == Some(ChatPlatform::TikTok),
                         theme::TIKTOK,
                     )
@@ -1575,14 +1671,10 @@ impl RustCastApp {
                                     }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.set_max_width(content_w);
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        widgets::platform_badge(
-                                            ui,
-                                            msg.platform.badge(),
-                                            platform_color(msg.platform),
-                                        );
-                                        for badge in &msg.badges {
-                                            widgets::platform_badge(ui, badge, theme::ACCENT);
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        icons::draw_chat_platform_logo(ui, msg.platform, 15.0);
+                                        for &badge in &msg.badges {
+                                            icons::draw_chat_badge_icon(ui, badge, 15.0);
                                         }
                                         let author_col = Color32::from_rgb(
                                             msg.author_rgb[0],
@@ -1637,7 +1729,7 @@ impl RustCastApp {
                                         self.twitch_username_draft.trim().to_owned()
                                     },
                                     author_rgb: [16, 185, 129],
-                                    badges: vec!["HOST".to_owned()],
+                                    badges: vec![ChatBadge::Broadcaster],
                                     body,
                                 });
                             }
@@ -1836,6 +1928,9 @@ impl RustCastApp {
                                                     }
                                                     LayerKind::ImageOverlay { .. } => {
                                                         IconKind::Image
+                                                    }
+                                                    LayerKind::WebOverlay { .. } => {
+                                                        IconKind::Globe
                                                     }
                                                     LayerKind::SolidColor { .. } => IconKind::Bolt,
                                                 };
@@ -2468,6 +2563,110 @@ impl RustCastApp {
                             }
                         }
 
+                        // Browser Source / External Extension URL (Valorant Rank Overlay, StreamElements, Tracker.gg)
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(
+                                "IMPORT EXTENSION / BROWSER OVERLAY (VALORANT TRACKER, STREAMELEMENTS, URL)",
+                            )
+                            .strong()
+                            .size(11.0)
+                            .color(theme::ACCENT),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Paste any OBS / StreamElements / Valorant Rank Overlay URL — renders with transparent background.",
+                            )
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Name").size(11.5).color(theme::MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ext_name_draft)
+                                    .hint_text("Valorant Rank Overlay")
+                                    .desired_width(180.0),
+                            );
+                            ui.label(RichText::new("Refresh").size(11.5).color(theme::MUTED));
+                            for &(secs, lbl) in &[(10u32, "10s"), (15, "15s"), (30, "30s")] {
+                                if widgets::filter_pill(
+                                    ui,
+                                    lbl,
+                                    self.ext_refresh_draft == secs,
+                                    theme::ACCENT,
+                                )
+                                .clicked()
+                                {
+                                    self.ext_refresh_draft = secs;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Size").size(11.5).color(theme::MUTED));
+                            for &(w, h, lbl) in &[
+                                (520u32, 160u32, "Rank Pill (520x160)"),
+                                (640, 360, "Widget (640x360)"),
+                                (1280, 720, "Full (1280x720)"),
+                            ] {
+                                let active =
+                                    self.ext_width_draft == w && self.ext_height_draft == h;
+                                if widgets::filter_pill(ui, lbl, active, theme::ACCENT).clicked() {
+                                    self.ext_width_draft = w;
+                                    self.ext_height_draft = h;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ext_url_draft)
+                                    .hint_text("https://... (paste OBS Browser Source / StreamElements URL)")
+                                    .desired_width((ui.available_width() - 126.0).max(200.0)),
+                            );
+                            if ui.button("Import & Connect").clicked() {
+                                match validate_overlay_url(&self.ext_url_draft) {
+                                    Ok(valid_url) => {
+                                        let id = alloc();
+                                        let name = if self.ext_name_draft.trim().is_empty() {
+                                            "Web Extension".to_owned()
+                                        } else {
+                                            self.ext_name_draft.trim().to_owned()
+                                        };
+                                        let canvas = self.canvas_preset.dimensions();
+                                        let nw = (self.ext_width_draft as f32 / canvas[0] as f32)
+                                            .clamp(0.15, 1.0);
+                                        let nh = (self.ext_height_draft as f32 / canvas[1] as f32)
+                                            .clamp(0.08, 1.0);
+                                        added_layer = Some(Layer {
+                                            id,
+                                            name,
+                                            kind: LayerKind::WebOverlay {
+                                                url: valid_url,
+                                                width: self.ext_width_draft,
+                                                height: self.ext_height_draft,
+                                                refresh_secs: self.ext_refresh_draft,
+                                            },
+                                            transform: LayerTransform {
+                                                x: 0.03,
+                                                y: 0.04,
+                                                width: nw,
+                                                height: nh,
+                                                opacity: 1.0,
+                                                corner_radius: 0.0,
+                                            },
+                                            visible: true,
+                                            locked: false,
+                                        });
+                                        self.ext_url_draft.clear();
+                                    }
+                                    Err(err) => {
+                                        self.capture_error = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        });
+
                         // Image Overlay + Backdrop
                         ui.add_space(8.0);
                         ui.separator();
@@ -2673,10 +2872,10 @@ impl RustCastApp {
                                                     !is_live,
                                                     egui::Checkbox::without_text(&mut target.enabled),
                                                 );
-                                                widgets::platform_badge(
+                                                icons::draw_stream_platform_logo(
                                                     ui,
-                                                    target.platform.short_code(),
-                                                    stream_platform_color(target.platform),
+                                                    target.platform,
+                                                    18.0,
                                                 );
                                                 ui.label(
                                                     RichText::new(&target.name)
@@ -2774,7 +2973,7 @@ impl RustCastApp {
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    widgets::platform_badge(ui, "TW", theme::TWITCH);
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 18.0);
                                     ui.label(
                                         RichText::new("Twitch Live Chat (Zero-Login Read-Only or OAuth)")
                                             .strong()
@@ -2849,7 +3048,7 @@ impl RustCastApp {
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    widgets::platform_badge(ui, "TT", theme::TIKTOK);
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 18.0);
                                     ui.label(
                                         RichText::new("TikTok Live Chat & Events")
                                             .strong()
@@ -2907,15 +3106,15 @@ impl RustCastApp {
 
                         ui.add_space(8.0);
                         if ui
-                            .button("Preview Merged TW + TT Chat Messages")
+                            .button("Preview Merged Twitch + TikTok Chat & Badges")
                             .clicked()
                         {
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::Twitch,
                                 author: "NightMod".to_owned(),
                                 author_rgb: [169, 112, 255],
-                                badges: vec!["MOD".to_owned()],
-                                body: "Twitch chat coming through clean!".to_owned(),
+                                badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
+                                body: "Twitch chat with real Glitch logo, Mod sword, and Sub star!".to_owned(),
                             });
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::TikTok,
@@ -2925,12 +3124,21 @@ impl RustCastApp {
                                 body: "Watching from TikTok Live, zero lag!".to_owned(),
                             });
                             self.push_activity(UnifiedActivityEvent {
+                                platform: ChatPlatform::Twitch,
+                                kind: ActivityKind::Sub,
+                                user: "Kairo".to_owned(),
+                                action: "subscribed at Tier 1 (6 months)".to_owned(),
+                                age: "now".to_owned(),
+                            });
+                            self.push_activity(UnifiedActivityEvent {
                                 platform: ChatPlatform::TikTok,
+                                kind: ActivityKind::TikTokGift,
                                 user: "Rex".to_owned(),
                                 action: "sent Rose on TikTok".to_owned(),
                                 age: "now".to_owned(),
                             });
-                            toast_msg = Some("Added sample TW + TT messages to Live Chat".to_owned());
+                            toast_msg =
+                                Some("Added sample Twitch + TikTok chat & events".to_owned());
                         }
                     }
                 }
@@ -2964,6 +3172,8 @@ impl RustCastApp {
 
                 // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas
                 let mut z_action: Option<(usize, bool)> = None;
+                let mut refresh_web_id: Option<u64> = None;
+                let mut open_web_window: Option<(String, u32, u32)> = None;
                 if let Some(sel_id) = self.selected_layer_id
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
                     && let Some((idx, layer)) =
@@ -3054,9 +3264,46 @@ impl RustCastApp {
                                 if ui.small_button("Send Back").clicked() {
                                     z_action = Some((idx, false));
                                 }
+                                if let LayerKind::WebOverlay {
+                                    url, width, height, ..
+                                } = &layer.kind
+                                {
+                                    if ui
+                                        .small_button("Refresh")
+                                        .on_hover_text("Re-sync this web extension overlay now")
+                                        .clicked()
+                                    {
+                                        refresh_web_id = Some(layer.id);
+                                    }
+                                    if ui
+                                        .small_button("Live Window")
+                                        .on_hover_text(
+                                            "Open borderless 60 FPS overlay window for animated widgets",
+                                        )
+                                        .clicked()
+                                    {
+                                        open_web_window = Some((url.clone(), *width, *height));
+                                    }
+                                }
                             });
                         });
                     ui.add_space(8.0);
+                }
+                if let Some(id) = refresh_web_id
+                    && let Some(worker) = self.web_overlay_workers.get(&id)
+                {
+                    worker.trigger_refresh();
+                    self.toast("Refreshing web extension overlay...");
+                }
+                if let Some((url, w, h)) = open_web_window {
+                    match launch_live_overlay_window(&url, w, h) {
+                        Ok(()) => {
+                            self.toast("Opened live overlay window (capture via + Add Source)");
+                        }
+                        Err(err) => {
+                            self.capture_error = Some(err.to_string());
+                        }
+                    }
                 }
                 if let Some((idx, up)) = z_action
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
@@ -3329,6 +3576,9 @@ impl eframe::App for RustCastApp {
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        for (_, w) in self.web_overlay_workers.drain() {
+            w.stop();
+        }
         self.stop_stream();
         self.stop_recording();
         self.stop_replay_buffer_discard();

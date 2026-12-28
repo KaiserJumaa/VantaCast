@@ -40,12 +40,13 @@ impl LayerUniform {
             LayerKind::SolidColor { rgba } => (*rgba, 0.0),
             LayerKind::DisplayCapture { .. }
             | LayerKind::WindowCapture { .. }
-            | LayerKind::ImageOverlay { .. } => {
+            | LayerKind::ImageOverlay { .. }
+            | LayerKind::WebOverlay { .. } => {
                 if has_texture {
                     ([1.0, 1.0, 1.0, 1.0], 1.0)
                 } else {
                     // Subtle obsidian placeholder card before first frame arrives
-                    ([0.07, 0.09, 0.13, 1.0], 0.0)
+                    ([0.07, 0.09, 0.13, 0.72], 0.0)
                 }
             }
         };
