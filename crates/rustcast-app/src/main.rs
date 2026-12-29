@@ -12,6 +12,7 @@ mod layout;
 mod motion;
 mod privacy;
 mod theme;
+mod updater;
 mod widgets;
 
 use app::RustCastApp;
@@ -34,6 +35,7 @@ fn install_panic_logger() {
 
 fn main() -> eframe::Result {
     install_panic_logger();
+    updater::cleanup_old_binary();
     tracing_subscriber::fmt::init();
 
     let options = eframe::NativeOptions {

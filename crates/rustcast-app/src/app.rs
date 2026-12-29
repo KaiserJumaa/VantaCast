@@ -259,6 +259,7 @@ pub struct RustCastApp {
     bg_watcher_stop: Arc<AtomicBool>,
     bg_watcher_handle: Option<thread::JoinHandle<()>>,
     show_creator_rail: bool,
+    updater: crate::updater::UpdateController,
 
     // OBS-style Scenes & Layers
     scenes: Vec<Scene>,
@@ -782,6 +783,7 @@ impl RustCastApp {
             bg_watcher_stop: Arc::new(AtomicBool::new(false)),
             bg_watcher_handle: None,
             show_creator_rail,
+            updater: crate::updater::UpdateController::new(),
             undo_history: UndoHistory::new(StudioSnapshot {
                 scenes: scenes.clone(),
                 active_scene,
@@ -4432,6 +4434,16 @@ impl eframe::App for RustCastApp {
             self.master_meter = smooth_meter(self.master_meter, master_target, dt_secs);
         }
 
+        let (upd_toast, upd_relaunch) = self.updater.poll();
+        if let Some(msg) = upd_toast {
+            self.toast(msg);
+        }
+        if upd_relaunch {
+            let _ = self.save_studio_config();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
         // When hidden behind a fullscreen game on 1 monitor (`eff_gaming && !app_is_foreground`),
         // skip drawing the heavy multi-dock UI completely so VantaCast uses ~0% UI GPU!
         if eff_gaming && !self.app_is_foreground {
@@ -4522,6 +4534,7 @@ impl eframe::App for RustCastApp {
                 || self.alert_queue.is_active()
                 || self.thumb_rx.is_some()
                 || self.has_active_animations()
+                || self.updater.is_busy()
             {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             } else {

@@ -4,8 +4,9 @@
 //! telemetry, `Game Mode`, `Rail`) fits comfortably even at `1280x720` and `1440x1080` while LIVE
 //! — zero clipping, zero stacked redundant status pills, zero arrows, zero emojis.
 
-use super::{FastConnectTab, RustCastApp, ViewportMode};
+use super::{FastConnectTab, RustCastApp, SettingsTab, ViewportMode};
 use crate::icons::{self, IconKind};
+use crate::updater::UpdateState;
 use crate::{theme, widgets};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use rustcast_capture::list_windows;
@@ -361,7 +362,7 @@ impl RustCastApp {
         }
     }
 
-    pub(super) fn draw_status_bar(&self, ui: &mut egui::Ui) {
+    pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status_bar")
             .frame(
                 egui::Frame::new()
@@ -466,6 +467,75 @@ impl RustCastApp {
                     ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        // On-demand Updater pill (zero background polling while in-game)
+                        let (upd_label, upd_accent, upd_enabled) = match &self.updater.state {
+                            UpdateState::Idle => ("Check Updates".to_owned(), None, true),
+                            UpdateState::Checking => ("Checking...".to_owned(), None, false),
+                            UpdateState::UpToDate { .. } => {
+                                ("Up to Date".to_owned(), Some(theme::OK), true)
+                            }
+                            UpdateState::Available { release, .. } => (
+                                format!("Update Ready ({})", release.tag_name),
+                                Some(theme::ACCENT),
+                                true,
+                            ),
+                            UpdateState::Downloading {
+                                downloaded_bytes,
+                                total_bytes,
+                                ..
+                            } => {
+                                let pct = if *total_bytes > 0 {
+                                    ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                                        .clamp(0.0, 100.0) as u32
+                                } else {
+                                    0
+                                };
+                                (format!("Updating {}%", pct), Some(theme::ACCENT), false)
+                            }
+                            UpdateState::Restarting { .. } => {
+                                ("Restarting...".to_owned(), Some(theme::OK), false)
+                            }
+                            UpdateState::Error(_) => {
+                                ("Retry Update".to_owned(), Some(theme::WARN), true)
+                            }
+                        };
+                        let upd_fill = match upd_accent {
+                            Some(col) => Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
+                            None => theme::ELEVATED,
+                        };
+                        let upd_stroke = upd_accent.unwrap_or(theme::LINE);
+                        let upd_text_col = if upd_accent == Some(theme::ACCENT) {
+                            Color32::WHITE
+                        } else {
+                            theme::INK
+                        };
+                        let upd_resp = ui
+                            .add_enabled(
+                                upd_enabled,
+                                egui::Button::new(
+                                    RichText::new(upd_label)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(upd_text_col),
+                                )
+                                .fill(upd_fill)
+                                .stroke(Stroke::new(1.0, upd_stroke))
+                                .corner_radius(CornerRadius::same(10)),
+                            )
+                            .on_hover_text(
+                                "Check GitHub Releases for a newer VantaCast build (zero background polling)",
+                            );
+                        if upd_resp.clicked() {
+                            if matches!(self.updater.state, UpdateState::Available { .. }) {
+                                self.settings_tab = SettingsTab::HotkeysStorage;
+                                self.show_settings_modal = true;
+                            } else {
+                                self.updater.start_check();
+                            }
+                        }
+
                         let ldim = self.landscape_res.dimensions();
                         let vdim = self.vertical_res.dimensions();
                         let res_text = match self.effective_viewport_mode() {

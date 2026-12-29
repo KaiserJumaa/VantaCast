@@ -7,6 +7,7 @@ use crate::connect;
 use crate::hotkeys::HOTKEY_BINDINGS;
 use crate::icons;
 use crate::theme;
+use crate::updater::{RELEASES_PAGE_URL, UpdateState};
 use crate::widgets;
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use rustcast_chat::{
@@ -60,7 +61,7 @@ impl RustCastApp {
                     }
                     if widgets::filter_pill(
                         ui,
-                        "Hotkeys & Storage",
+                        "Hotkeys & Updates",
                         self.settings_tab == SettingsTab::HotkeysStorage,
                         theme::OK,
                     )
@@ -705,6 +706,203 @@ impl RustCastApp {
                                     .spawn();
                             }
                         });
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("APP UPDATES (GITHUB RELEASES)")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        let mut trigger_check = false;
+                        let mut trigger_install: Option<crate::updater::ReleaseInfo> = None;
+                        let mut open_release_url: Option<String> = None;
+
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Installed: VantaCast v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::INK),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Open Release Page").clicked() {
+                                                let url = match &self.updater.state {
+                                                    UpdateState::Available { release, .. }
+                                                    | UpdateState::Downloading { release, .. } => {
+                                                        release.html_url.clone()
+                                                    }
+                                                    _ => RELEASES_PAGE_URL.to_owned(),
+                                                };
+                                                open_release_url = Some(url);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                match &self.updater.state {
+                                    UpdateState::Idle => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Checks GitHub Releases only when clicked (0% background overhead in-game).",
+                                            )
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                        if ui.button("Check for Updates").clicked() {
+                                            trigger_check = true;
+                                        }
+                                    }
+                                    UpdateState::Checking => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Checking GitHub Releases...")
+                                                    .size(11.5)
+                                                    .color(theme::INK),
+                                            );
+                                        });
+                                    }
+                                    UpdateState::UpToDate {
+                                        tag,
+                                        local_sha_short,
+                                    } => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Up to date with {tag} (build {local_sha_short})."
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::OK),
+                                        );
+                                        ui.add_space(6.0);
+                                        if ui.button("Check Again").clicked() {
+                                            trigger_check = true;
+                                        }
+                                    }
+                                    UpdateState::Available {
+                                        release,
+                                        local_sha_short,
+                                    } => {
+                                        let mb = release.asset_size as f64 / (1024.0 * 1024.0);
+                                        let remote_short: String = release
+                                            .asset_sha256
+                                            .as_deref()
+                                            .unwrap_or("latest")
+                                            .chars()
+                                            .take(8)
+                                            .collect();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "New build ready: {} ({:.1} MB, build {}, current {})",
+                                                release.tag_name, mb, remote_short, local_sha_short
+                                            ))
+                                            .strong()
+                                            .size(11.5)
+                                            .color(theme::ACCENT),
+                                        );
+                                        ui.add_space(6.0);
+                                        let output_busy = self.is_output_active();
+                                        ui.horizontal(|ui| {
+                                            let install_btn = ui.add_enabled(
+                                                !output_busy,
+                                                egui::Button::new(
+                                                    RichText::new("Download & Install")
+                                                        .strong()
+                                                        .color(theme::INK_ON_WHITE),
+                                                )
+                                                .fill(theme::ACCENT),
+                                            );
+                                            if install_btn.clicked() {
+                                                trigger_install = Some(release.clone());
+                                            }
+                                            if ui.button("Check Again").clicked() {
+                                                trigger_check = true;
+                                            }
+                                            if output_busy {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Stop live stream or recording before installing.",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(theme::WARN),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    UpdateState::Downloading {
+                                        release,
+                                        downloaded_bytes,
+                                        total_bytes,
+                                    } => {
+                                        let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                        let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                                        let frac = if *total_bytes > 0 {
+                                            (*downloaded_bytes as f32 / *total_bytes as f32)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Downloading {} ({:.1} / {:.1} MB)...",
+                                                release.tag_name, dl_mb, tot_mb
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::INK),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(frac)
+                                                .show_percentage()
+                                                .desired_height(14.0),
+                                        );
+                                    }
+                                    UpdateState::Restarting { tag } => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Installed {tag} cleanly. Restarting VantaCast..."
+                                            ))
+                                            .size(11.5)
+                                            .color(theme::OK),
+                                        );
+                                    }
+                                    UpdateState::Error(err) => {
+                                        ui.label(
+                                            RichText::new(format!("Update error: {err}"))
+                                                .size(11.5)
+                                                .color(theme::WARN),
+                                        );
+                                        ui.add_space(6.0);
+                                        if ui.button("Try Again").clicked() {
+                                            trigger_check = true;
+                                        }
+                                    }
+                                }
+                            });
+
+                        if trigger_check {
+                            self.updater.start_check();
+                        }
+                        if let Some(rel) = trigger_install {
+                            self.updater.start_download_and_install(rel);
+                        }
+                        if let Some(url) = open_release_url {
+                            let _ = connect::open_url_in_browser(&url);
+                        }
                     }
                 }
             });
