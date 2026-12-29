@@ -6,4 +6,7 @@ license.workspace = true
 
 [dependencies]
 image.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tungstenite.workspace = true
+windows = { version = "0.62", features = ["Win32_System_Registry"] }

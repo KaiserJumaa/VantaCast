@@ -306,6 +306,10 @@ pub struct RustCastApp {
     web_overlay_rx: Receiver<WebOverlayFrame>,
     /// Shared flag that pauses periodic headless Chromium refreshes while tabbed into a game.
     web_overlay_game_paused: Arc<AtomicBool>,
+    /// Atomic wake flag set when any WebOverlay frame finishes rendering during 0.00 Hz sleep.
+    web_overlay_pending: Arc<AtomicBool>,
+    /// Per-layer loading / error status shown inside placeholder boxes before first frame arrives.
+    web_overlay_status: HashMap<u64, String>,
     /// Cached decoded RGBA pixels for ImageOverlay & WebOverlay layers (uploaded once to GPU-Direct VRAM).
     overlay_pixel_cache: HashMap<u64, GpuOverlayUpload>,
 
@@ -835,6 +839,8 @@ impl RustCastApp {
             web_overlay_tx,
             web_overlay_rx,
             web_overlay_game_paused: Arc::new(AtomicBool::new(false)),
+            web_overlay_pending: Arc::new(AtomicBool::new(false)),
+            web_overlay_status: HashMap::new(),
             overlay_pixel_cache: HashMap::new(),
             reduced_motion: saved_cfg
                 .as_ref()
@@ -976,6 +982,7 @@ impl RustCastApp {
             let sleep_flag = Arc::clone(&app.bg_zero_hz_sleep);
             let stop_flag = Arc::clone(&app.bg_watcher_stop);
             let chat_pending = app.chat_manager.pending_events_flag();
+            let web_pending = Arc::clone(&app.web_overlay_pending);
             let wake_ctx = cc.egui_ctx.clone();
             app.bg_watcher_handle = thread::Builder::new()
                 .name("rustcast-bg-wake".to_owned())
@@ -985,7 +992,8 @@ impl RustCastApp {
                         thread::sleep(Duration::from_millis(160));
                         if sleep_flag.load(Ordering::Acquire)
                             && (is_current_process_foreground()
-                                || chat_pending.load(Ordering::Acquire))
+                                || chat_pending.load(Ordering::Acquire)
+                                || web_pending.load(Ordering::Acquire))
                         {
                             sleep_flag.store(false, Ordering::Release);
                             wake_ctx.request_repaint();
@@ -2900,11 +2908,15 @@ impl RustCastApp {
                 refresh_secs,
                 self.web_overlay_tx.clone(),
                 Arc::clone(&self.web_overlay_game_paused),
+                Arc::clone(&self.web_overlay_pending),
             ) {
                 Ok(worker) => {
                     self.web_overlay_workers.insert(id, worker);
+                    self.web_overlay_status
+                        .insert(id, "Loading overlay...".to_owned());
                 }
                 Err(err) => {
+                    self.web_overlay_status.insert(id, err.to_string());
                     self.set_capture_notice(format!("Web extension overlay error: {err}"), true);
                 }
             }
@@ -3009,16 +3021,20 @@ impl RustCastApp {
         }
 
         // Always drain rare WebOverlay renders so GPU-Direct VRAM overlays update even in Gaming Mode
+        self.web_overlay_pending.store(false, Ordering::Release);
         let mut web_err_toast: Option<String> = None;
         let mut any_frame_updated = false;
         while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
             if let Some(err) = web_frame.error {
+                self.web_overlay_status
+                    .insert(web_frame.layer_id, err.clone());
                 web_err_toast = Some(err);
                 continue;
             }
             if web_frame.width == 0 || web_frame.height == 0 || web_frame.rgba.is_empty() {
                 continue;
             }
+            self.web_overlay_status.remove(&web_frame.layer_id);
             if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
                 comp.upload_layer_rgba(
                     &state.device,
@@ -3038,6 +3054,10 @@ impl RustCastApp {
             self.push_overlay_to_gpu_streams(&upload);
             self.overlay_pixel_cache.insert(upload.layer_id, upload);
             any_frame_updated = true;
+            self.canvas_dirty = true;
+        }
+        if any_frame_updated && self.is_streaming() {
+            self.sync_gpu_direct_streams();
         }
         if let Some(err) = web_err_toast {
             self.status_toast = Some((err, Instant::now()));
@@ -4019,6 +4039,45 @@ impl RustCastApp {
                         );
                     }
                 }
+            }
+        }
+
+        // Show clear preview-only status inside unrendered WebOverlay boxes (never silent black shadow!)
+        if let Some(scene) = self.scenes.get(self.active_scene) {
+            let p = ui.painter();
+            for layer in &scene.layers {
+                if !layer.visible_for(target)
+                    || !matches!(layer.kind, LayerKind::WebOverlay { .. })
+                    || self.overlay_pixel_cache.contains_key(&layer.id)
+                {
+                    continue;
+                }
+                let t = layer.transform_for(target);
+                let r = Rect::from_min_size(
+                    Pos2::new(
+                        canvas_rect.left() + t.x * canvas_rect.width(),
+                        canvas_rect.top() + t.y * canvas_rect.height(),
+                    ),
+                    egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
+                );
+                let msg = self
+                    .web_overlay_status
+                    .get(&layer.id)
+                    .map(String::as_str)
+                    .unwrap_or("Loading overlay...");
+                let is_err = msg != "Loading overlay...";
+                let short_msg: String = if msg.len() > 54 {
+                    format!("{}...", &msg[..51])
+                } else {
+                    msg.to_owned()
+                };
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    short_msg,
+                    egui::FontId::proportional(11.5),
+                    if is_err { theme::WARN } else { theme::MUTED },
+                );
             }
         }
 
