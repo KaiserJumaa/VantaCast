@@ -9,7 +9,10 @@ pub mod mf_writer;
 pub mod sample_pool;
 
 pub use convert::{f32_pcm_to_i16_le, pack_u64, rgba_to_nv12};
-pub use gpu_direct::{GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect};
+pub use gpu_direct::{
+    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect,
+    is_foreground_window_matching,
+};
 pub use h264::{
     annex_b_to_avcc, annex_b_to_avcc_into, build_aac_audio_specific_config,
     build_avc_decoder_config, extract_sps_pps, is_keyframe_annex_b, parse_annex_b_nals,

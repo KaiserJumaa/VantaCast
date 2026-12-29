@@ -117,6 +117,10 @@ impl SavedStreamTarget {
     }
 }
 
+fn default_privacy_game() -> String {
+    "VALORANT".to_owned()
+}
+
 fn default_stream_language() -> String {
     "English".to_owned()
 }
@@ -327,6 +331,10 @@ pub struct StudioConfig {
     pub auto_gaming_mode: bool,
     #[serde(default)]
     pub chat_hud: ChatHudConfig,
+    #[serde(default)]
+    pub privacy_shield_enabled: bool,
+    #[serde(default = "default_privacy_game")]
+    pub privacy_shield_game: String,
 }
 
 impl StudioConfig {
@@ -443,6 +451,8 @@ mod tests {
             reduced_motion: false,
             auto_gaming_mode: true,
             chat_hud: ChatHudConfig::default(),
+            privacy_shield_enabled: true,
+            privacy_shield_game: "VALORANT".to_owned(),
         };
 
         let tmp = std::env::temp_dir().join("rustcast_config_test.json");

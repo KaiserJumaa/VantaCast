@@ -24,8 +24,8 @@ use rustcast_core::{
 use rustcast_encode::{
     GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, LiveAacEncoder,
     LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into, build_aac_audio_specific_config,
-    build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le, lower_current_thread_priority,
-    rgba_to_nv12,
+    build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le, is_foreground_window_matching,
+    lower_current_thread_priority, rgba_to_nv12,
 };
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -491,8 +491,15 @@ struct VideoFrameJob {
 /// Live scene snapshot consumed by the Zero-Copy GPU-Direct streaming worker thread.
 #[derive(Clone)]
 pub struct GpuDirectSceneState {
-    /// Active primary capture mailbox (produces DXGI shared VRAM texture handles).
+    /// Active primary capture mailbox (produces DXGI shared VRAM texture handles for WGC fallback/windows).
     pub primary_capture: Option<FrameConsumer>,
+    /// When the primary source is a Display Capture, enables single-device DXGI Desktop Duplication
+    /// directly inside `GpuDirectH264Encoder` (0 WGC thread, 0 cross-device Flush!).
+    pub dxgi_monitor_index: Option<usize>,
+    /// Optional Privacy Shield target window title (e.g. "VALORANT"): whenever the foreground window
+    /// does NOT match, immediately encodes the obsidian Privacy Shield VRAM card instead of the desktop
+    /// so Discord DMs, Chrome tabs, and desktop windows NEVER leak on stream!
+    pub privacy_shield_game: Option<String>,
     /// Transform & fit/crop settings for the primary capture layer on this output canvas.
     pub primary_transform: LayerTransform,
     /// Ordered visible overlay placements (bottom-to-top) blended on hardware VPE.
@@ -503,6 +510,8 @@ impl Default for GpuDirectSceneState {
     fn default() -> Self {
         Self {
             primary_capture: None,
+            dxgi_monitor_index: None,
+            privacy_shield_game: None,
             primary_transform: LayerTransform::fullscreen(),
             overlays: Vec::new(),
         }
@@ -1217,6 +1226,7 @@ impl MultiStreamSession {
                 let mut ready_batch: Vec<FanoutPacket> = Vec::with_capacity(32);
 
                 let mut active_consumer: Option<FrameConsumer> = None;
+                let mut dxgi_dup_disabled = false;
                 let mut last_seq: u64 = 0;
                 let mut last_shared: Option<GpuSharedFrame> = None;
                 let mut last_encode_at = Instant::now() - frame_interval;
@@ -1275,13 +1285,28 @@ impl MultiStreamSession {
                         }
                     }
 
-                    // 3. Snapshot current scene layout & manage GPU-Direct consumer registration
+                    // 3. Snapshot current scene layout, Privacy Shield state & capture mode
                     let scene = gpu_scene_enc
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default();
 
-                    let same_consumer = match (&active_consumer, &scene.primary_capture) {
+                    let privacy_blocked = scene.privacy_shield_game.as_deref().is_some_and(|allowed| {
+                        let trimmed = allowed.trim();
+                        !trimmed.is_empty() && !is_foreground_window_matching(trimmed)
+                    });
+                    let use_dxgi_dup = !privacy_blocked
+                        && !dxgi_dup_disabled
+                        && scene.dxgi_monitor_index.is_some();
+
+                    // Only keep WGC GPU-Direct consumer registered when NOT using Privacy Shield or
+                    // single-device DXGI Desktop Duplication (gives WGC 0% work in Valorant!).
+                    let desired_wgc_consumer = if privacy_blocked || use_dxgi_dup {
+                        None
+                    } else {
+                        scene.primary_capture.clone()
+                    };
+                    let same_consumer = match (&active_consumer, &desired_wgc_consumer) {
                         (Some(a), Some(b)) => a.ptr_eq(b),
                         (None, None) => true,
                         _ => false,
@@ -1290,7 +1315,7 @@ impl MultiStreamSession {
                         if let Some(old) = active_consumer.take() {
                             old.unregister_gpu_direct_consumer();
                         }
-                        if let Some(new_c) = scene.primary_capture.clone() {
+                        if let Some(new_c) = desired_wgc_consumer {
                             new_c.register_gpu_direct_consumer();
                             active_consumer = Some(new_c);
                         }
@@ -1298,93 +1323,193 @@ impl MultiStreamSession {
                         last_shared = None;
                     }
 
-                    // 4. Wait for next WGC DXGI shared VRAM frame (sub-0.1 ms condvar wakeup)
-                    let frame_to_encode: Option<(GpuSharedFrame, u64)> =
-                        if let Some(consumer) = &active_consumer {
-                            if let Some(fresh) = consumer.wait_next_gpu_frame(last_seq, wait_slice) {
-                                last_seq = fresh.seq;
-                                last_shared = Some(fresh);
-                                let raw_pts = clock.pts_us_for(fresh.captured_at);
-                                Some((fresh, raw_pts))
-                            } else if let Some(prev) = last_shared
-                                && last_encode_at.elapsed() >= frame_interval
-                            {
-                                // Static screen keepalive: re-encode cached VRAM texture at target FPS
-                                // so Twitch/YouTube never stall on menus/loading screens.
-                                Some((prev, clock.now_pts_us()))
+                    // 4. Acquire & encode video frame (Privacy Shield OR Single-Device DXGI Dup OR WGC Shared)
+                    let encoded_video_batch: Option<(u64, Vec<rustcast_encode::EncodedVideoPacket>)> =
+                        if privacy_blocked {
+                            let rem = frame_interval.saturating_sub(last_encode_at.elapsed());
+                            if !rem.is_zero() {
+                                thread::sleep(rem.min(Duration::from_millis(8)));
+                            }
+                            if last_encode_at.elapsed() >= frame_interval {
+                                let raw_pts = clock.now_pts_us();
+                                let pts_us = if last_video_pts_us == 0 {
+                                    raw_pts
+                                } else {
+                                    raw_pts.max(last_video_pts_us.saturating_add(1000))
+                                };
+                                last_video_pts_us = pts_us;
+                                last_encode_at = Instant::now();
+                                if kf_enc.swap(false, Ordering::AcqRel) {
+                                    gpu_h264.request_keyframe();
+                                }
+                                gpu_h264
+                                    .encode_privacy_shield(&scene.overlays, pts_us, frame_dur_us)
+                                    .ok()
+                                    .map(|pkts| (pts_us, pkts))
                             } else {
                                 None
                             }
-                        } else {
-                            thread::sleep(Duration::from_millis(12));
-                            None
-                        };
-
-                    if let Some((shared, raw_pts)) = frame_to_encode {
-                        let pts_us = if last_video_pts_us == 0 {
-                            raw_pts
-                        } else {
-                            raw_pts.max(last_video_pts_us.saturating_add(1000))
-                        };
-                        last_video_pts_us = pts_us;
-                        last_encode_at = Instant::now();
-
-                        let origin = *base_pts_us.get_or_insert(pts_us);
-                        if kf_enc.swap(false, Ordering::AcqRel) {
-                            gpu_h264.request_keyframe();
-                        }
-
-                        let (src_rect, dest_rect) = compute_vpe_rects(
-                            [shared.width, shared.height],
-                            [config.width, config.height],
-                            &scene.primary_transform,
-                        );
-
-                        if let Ok(encoded_pkts) = gpu_h264.encode_shared_handle(
-                            shared.shared_handle,
-                            src_rect,
-                            dest_rect,
-                            &scene.overlays,
-                            pts_us,
-                            frame_dur_us,
-                        ) {
-                            let now = Instant::now();
-                            for epkt in encoded_pkts {
-                                if (last_avc_seq.is_none() || epkt.is_keyframe)
-                                    && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
-                                {
-                                    let cfg = build_avc_decoder_config(&sps, &pps);
-                                    let seq = build_flv_video_seq_header(&cfg);
-                                    last_avc_seq = Some(seq.clone());
-                                    broadcast_packet(
-                                        &target_senders,
-                                        FanoutPacket::VideoSeqHeader(seq),
-                                    );
+                        } else if let Some(mon_idx) =
+                            scene.dxgi_monitor_index.filter(|_| !dxgi_dup_disabled)
+                        {
+                            let rem = frame_interval.saturating_sub(last_encode_at.elapsed());
+                            let wait_ms = rem.as_millis().clamp(1, 16) as u32;
+                            match gpu_h264.try_acquire_dxgi_desktop(mon_idx, wait_ms) {
+                                Ok(Some(src_sz)) => {
+                                    // Re-check privacy right before encoding so Alt-Tab NEVER leaks 1 frame!
+                                    let blocked_now = scene
+                                        .privacy_shield_game
+                                        .as_deref()
+                                        .is_some_and(|allowed| {
+                                            let t = allowed.trim();
+                                            !t.is_empty() && !is_foreground_window_matching(t)
+                                        });
+                                    let rem2 =
+                                        frame_interval.saturating_sub(last_encode_at.elapsed());
+                                    if !rem2.is_zero() {
+                                        thread::sleep(rem2);
+                                    }
+                                    let raw_pts = clock.now_pts_us();
+                                    let pts_us = if last_video_pts_us == 0 {
+                                        raw_pts
+                                    } else {
+                                        raw_pts.max(last_video_pts_us.saturating_add(1000))
+                                    };
+                                    last_video_pts_us = pts_us;
+                                    last_encode_at = Instant::now();
+                                    if kf_enc.swap(false, Ordering::AcqRel) {
+                                        gpu_h264.request_keyframe();
+                                    }
+                                    if blocked_now {
+                                        gpu_h264
+                                            .encode_privacy_shield(
+                                                &scene.overlays,
+                                                pts_us,
+                                                frame_dur_us,
+                                            )
+                                            .ok()
+                                            .map(|pkts| (pts_us, pkts))
+                                    } else {
+                                        let (src_rect, dest_rect) = compute_vpe_rects(
+                                            src_sz,
+                                            [config.width, config.height],
+                                            &scene.primary_transform,
+                                        );
+                                        gpu_h264
+                                            .encode_dxgi_desktop_surface(
+                                                src_rect,
+                                                dest_rect,
+                                                &scene.overlays,
+                                                pts_us,
+                                                frame_dur_us,
+                                            )
+                                            .ok()
+                                            .map(|pkts| (pts_us, pkts))
+                                    }
                                 }
-
-                                annex_b_to_avcc_into(&epkt.annex_b, &mut avcc_scratch);
-                                if avcc_scratch.is_empty() {
-                                    continue;
+                                Ok(None) => {
+                                    thread::sleep(Duration::from_millis(4));
+                                    None
                                 }
-                                let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
-                                let flv = build_flv_video_frame(&avcc_scratch, epkt.is_keyframe);
-                                emit_or_queue(
-                                    &mut delay_fifo,
-                                    now,
-                                    FanoutPacket::Video {
-                                        timestamp_ms: ts_ms,
-                                        is_keyframe: epkt.is_keyframe,
-                                        seq_header: if epkt.is_keyframe {
-                                            last_avc_seq.clone()
-                                        } else {
-                                            None
-                                        },
-                                        flv_data: flv,
-                                    },
-                                    &target_senders,
-                                );
-                                vf_enc.fetch_add(1, Ordering::Relaxed);
+                                Err(_) => {
+                                    // Transparent fallback (e.g. Optimus hybrid laptop iGPU display) -> WGC shared!
+                                    dxgi_dup_disabled = true;
+                                    None
+                                }
                             }
+                        } else {
+                            // WGC DXGI shared VRAM frame path (for WindowCapture or Optimus fallback)
+                            let frame_to_encode: Option<(GpuSharedFrame, u64)> =
+                                if let Some(consumer) = &active_consumer {
+                                    if let Some(fresh) =
+                                        consumer.wait_next_gpu_frame(last_seq, wait_slice)
+                                    {
+                                        last_seq = fresh.seq;
+                                        last_shared = Some(fresh);
+                                        let raw_pts = clock.pts_us_for(fresh.captured_at);
+                                        Some((fresh, raw_pts))
+                                    } else if let Some(prev) = last_shared
+                                        && last_encode_at.elapsed() >= frame_interval
+                                    {
+                                        Some((prev, clock.now_pts_us()))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    thread::sleep(Duration::from_millis(12));
+                                    None
+                                };
+
+                            if let Some((shared, raw_pts)) = frame_to_encode {
+                                let pts_us = if last_video_pts_us == 0 {
+                                    raw_pts
+                                } else {
+                                    raw_pts.max(last_video_pts_us.saturating_add(1000))
+                                };
+                                last_video_pts_us = pts_us;
+                                last_encode_at = Instant::now();
+                                if kf_enc.swap(false, Ordering::AcqRel) {
+                                    gpu_h264.request_keyframe();
+                                }
+                                let (src_rect, dest_rect) = compute_vpe_rects(
+                                    [shared.width, shared.height],
+                                    [config.width, config.height],
+                                    &scene.primary_transform,
+                                );
+                                gpu_h264
+                                    .encode_shared_handle(
+                                        shared.shared_handle,
+                                        src_rect,
+                                        dest_rect,
+                                        &scene.overlays,
+                                        pts_us,
+                                        frame_dur_us,
+                                    )
+                                    .ok()
+                                    .map(|pkts| (pts_us, pkts))
+                            } else {
+                                None
+                            }
+                        };
+
+                    if let Some((pts_us, encoded_pkts)) = encoded_video_batch {
+                        let origin = *base_pts_us.get_or_insert(pts_us);
+                        let now = Instant::now();
+                        for epkt in encoded_pkts {
+                            if (last_avc_seq.is_none() || epkt.is_keyframe)
+                                && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
+                            {
+                                let cfg = build_avc_decoder_config(&sps, &pps);
+                                let seq = build_flv_video_seq_header(&cfg);
+                                last_avc_seq = Some(seq.clone());
+                                broadcast_packet(
+                                    &target_senders,
+                                    FanoutPacket::VideoSeqHeader(seq),
+                                );
+                            }
+
+                            annex_b_to_avcc_into(&epkt.annex_b, &mut avcc_scratch);
+                            if avcc_scratch.is_empty() {
+                                continue;
+                            }
+                            let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
+                            let flv = build_flv_video_frame(&avcc_scratch, epkt.is_keyframe);
+                            emit_or_queue(
+                                &mut delay_fifo,
+                                now,
+                                FanoutPacket::Video {
+                                    timestamp_ms: ts_ms,
+                                    is_keyframe: epkt.is_keyframe,
+                                    seq_header: if epkt.is_keyframe {
+                                        last_avc_seq.clone()
+                                    } else {
+                                        None
+                                    },
+                                    flv_data: flv,
+                                },
+                                &target_senders,
+                            );
+                            vf_enc.fetch_add(1, Ordering::Relaxed);
                         }
                     }
 

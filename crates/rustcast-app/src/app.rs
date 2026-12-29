@@ -319,6 +319,10 @@ pub struct RustCastApp {
     show_hud_popover: bool,
     hud_popover_anchor: Pos2,
     hud_popover_spring: Spring1D,
+    privacy_shield_enabled: bool,
+    privacy_shield_game: String,
+    show_privacy_popover: bool,
+    privacy_popover_anchor: Pos2,
     locked_reject_spring: Spring1D,
     toast_spring: Spring1D,
 
@@ -861,6 +865,17 @@ impl RustCastApp {
             show_hud_popover: false,
             hud_popover_anchor: Pos2::new(660.0, 46.0),
             hud_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            privacy_shield_enabled: saved_cfg
+                .as_ref()
+                .map(|c| c.privacy_shield_enabled)
+                .unwrap_or(false),
+            privacy_shield_game: saved_cfg
+                .as_ref()
+                .map(|c| c.privacy_shield_game.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "VALORANT".to_owned()),
+            show_privacy_popover: false,
+            privacy_popover_anchor: Pos2::new(760.0, 46.0),
             locked_reject_spring: Spring1D::new(0.0, SpringConfig::bounce()),
             toast_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             audio_mixer,
@@ -1078,6 +1093,8 @@ impl RustCastApp {
             reduced_motion: self.reduced_motion,
             auto_gaming_mode: self.auto_gaming_mode,
             chat_hud: self.chat_hud_cfg.clone(),
+            privacy_shield_enabled: self.privacy_shield_enabled,
+            privacy_shield_game: self.privacy_shield_game.clone(),
         };
         cfg.save_to(&StudioConfig::default_path())
     }
@@ -1409,6 +1426,7 @@ impl RustCastApp {
         };
 
         let mut primary_capture: Option<FrameConsumer> = None;
+        let mut dxgi_monitor_index: Option<usize> = None;
         let mut primary_transform = if target == CanvasTarget::Landscape {
             LayerTransform::fullscreen_stretch()
         } else {
@@ -1422,9 +1440,19 @@ impl RustCastApp {
             }
             let tf = layer.transform_for(target);
             match &layer.kind {
-                LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. } => {
+                LayerKind::DisplayCapture { monitor_index } => {
+                    // Use Single-Device DXGI Desktop Duplication directly inside GpuDirectH264Encoder
+                    // (0 WGC thread, 0 cross-device Flush!) with WGC fallback if needed.
+                    dxgi_monitor_index = Some(*monitor_index);
+                    primary_capture = self
+                        .active_captures
+                        .get(&layer.id)
+                        .map(|c| c.consumer.clone());
+                    primary_transform = tf;
+                }
+                LayerKind::WindowCapture { .. } => {
                     if let Some(cap) = self.active_captures.get(&layer.id) {
-                        // Prefer topmost visible capture source if multiple exist
+                        dxgi_monitor_index = None;
                         primary_capture = Some(cap.consumer.clone());
                         primary_transform = tf;
                     }
@@ -1451,8 +1479,18 @@ impl RustCastApp {
             }
         }
 
+        let privacy_shield_game = if self.privacy_shield_enabled
+            && !self.privacy_shield_game.trim().is_empty()
+        {
+            Some(self.privacy_shield_game.trim().to_owned())
+        } else {
+            None
+        };
+
         GpuDirectSceneState {
             primary_capture,
+            dxgi_monitor_index,
+            privacy_shield_game,
             primary_transform,
             overlays,
         }
@@ -3388,6 +3426,47 @@ impl RustCastApp {
                             if self.show_hud_popover { 1.0 } else { 0.0 },
                             self.reduced_motion,
                         );
+                        if self.show_hud_popover {
+                            self.show_privacy_popover = false;
+                        }
+                    }
+
+                    // Privacy Shield (Game-Only) for Primary Display: hides Discord/Chrome/Desktop on Alt-Tab!
+                    ui.add_space(2.0);
+                    let priv_lbl = if self.privacy_shield_enabled {
+                        "Privacy: On"
+                    } else {
+                        "Privacy"
+                    };
+                    let priv_btn = widgets::top_pill_button(
+                        ui,
+                        IconKind::Lock,
+                        priv_lbl,
+                        if self.privacy_shield_enabled {
+                            Some(theme::OK)
+                        } else if self.show_privacy_popover {
+                            Some(theme::ACCENT)
+                        } else {
+                            None
+                        },
+                    )
+                    .on_hover_text(
+                        "Privacy Shield (Game-Only): stream Primary Display at max FPS while automatically hiding Discord, Chrome, and desktop tabs when you Alt-Tab out of your game",
+                    );
+                    if priv_btn.clicked() {
+                        self.privacy_popover_anchor =
+                            Pos2::new(priv_btn.rect.left(), priv_btn.rect.bottom() + 6.0);
+                        self.show_privacy_popover = !self.show_privacy_popover;
+                        if self.show_privacy_popover {
+                            self.show_hud_popover = false;
+                            self.hud_popover_spring.set_target(0.0, self.reduced_motion);
+                            self.show_output_popover = false;
+                            self.output_popover_spring.set_target(0.0, self.reduced_motion);
+                            self.show_framing_popover = false;
+                            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
+                            self.close_fast_connect();
+                            self.windows = list_windows().unwrap_or_default();
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -9085,6 +9164,175 @@ impl RustCastApp {
         }
     }
 
+    /// Anchored popover for Privacy Shield (Game-Only) when using Primary Display capture.
+    fn draw_privacy_popover(&mut self, ctx: &egui::Context) {
+        if !self.show_privacy_popover {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_privacy_popover = false;
+            return;
+        }
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("privacy_popover_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(vp.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                );
+                if resp.clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            self.show_privacy_popover = false;
+            return;
+        }
+
+        let pop_w = 340.0f32.min(vp.width() - 24.0);
+        let pop_x = self
+            .privacy_popover_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pop_y = (self.privacy_popover_anchor.y).clamp(vp.top() + 36.0, vp.bottom() - 220.0);
+
+        let mut changed = false;
+        egui::Area::new(egui::Id::unique("privacy_popover_card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pop_x, pop_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+                        ui.horizontal(|ui| {
+                            icons::draw(ui, IconKind::Lock, 15.0, theme::INK);
+                            ui.label(
+                                RichText::new("Privacy Shield (Game-Only)")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        self.show_privacy_popover = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Use Primary Display for maximum FPS (single-device DXGI capture) while automatically hiding Discord, browser tabs, and desktop whenever you Alt-Tab out of your game.",
+                                )
+                                .size(11.0)
+                                .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+
+                        if widgets::studio_button(
+                            ui,
+                            if self.privacy_shield_enabled {
+                                "Privacy Shield: Enabled (Click to Turn Off)"
+                            } else {
+                                "Enable Privacy Shield (Game-Only)"
+                            },
+                            Some(IconKind::Lock),
+                            if self.privacy_shield_enabled {
+                                StudioButtonStyle::Primary
+                            } else {
+                                StudioButtonStyle::Subtle
+                            },
+                            30.0,
+                        )
+                        .clicked()
+                        {
+                            self.privacy_shield_enabled = !self.privacy_shield_enabled;
+                            changed = true;
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("ALLOWED GAME WINDOW TITLE")
+                                .strong()
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        let resp = ui.add_sized(
+                            egui::vec2(pop_w - 32.0, 28.0),
+                            egui::TextEdit::singleline(&mut self.privacy_shield_game)
+                                .hint_text("e.g. VALORANT"),
+                        );
+                        if resp.changed() {
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                            for &preset in &["VALORANT", "Counter-Strike 2", "Overwatch", "Apex Legends"] {
+                                let sel = self.privacy_shield_game.eq_ignore_ascii_case(preset);
+                                if widgets::filter_pill(ui, preset, sel, theme::ACCENT).clicked() {
+                                    self.privacy_shield_game = preset.to_owned();
+                                    self.privacy_shield_enabled = true;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if !self.windows.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("OPEN WINDOWS")
+                                    .strong()
+                                    .size(10.0)
+                                    .color(theme::MUTED),
+                            );
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for win in self.windows.iter().take(6) {
+                                    let t = win.title.trim();
+                                    if t.is_empty() {
+                                        continue;
+                                    }
+                                    let short: String = if t.chars().count() > 20 {
+                                        let mut s: String = t.chars().take(18).collect();
+                                        s.push_str("..");
+                                        s
+                                    } else {
+                                        t.to_owned()
+                                    };
+                                    let sel = self.privacy_shield_game.eq_ignore_ascii_case(t);
+                                    if widgets::filter_pill(ui, &short, sel, theme::OK).clicked() {
+                                        self.privacy_shield_game = t.to_owned();
+                                        self.privacy_shield_enabled = true;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+        if changed {
+            self.sync_gpu_direct_streams();
+            let _ = self.save_studio_config();
+        }
+    }
+
     /// Compact anchored popover for configuring the 1-monitor transparent click-through In-Game Chat HUD.
     fn draw_hud_popover(&mut self, ctx: &egui::Context) {
         let anim_t = self.hud_popover_spring.value.clamp(0.0, 1.0);
@@ -9962,6 +10210,7 @@ impl eframe::App for RustCastApp {
             self.draw_framing_popover(ui.ctx());
             self.draw_fast_connect_popover(ui.ctx());
             self.draw_hud_popover(ui.ctx());
+            self.draw_privacy_popover(ui.ctx());
             self.draw_go_live_modal(ui.ctx());
             self.draw_add_source_modal(ui.ctx());
             self.draw_settings_modal(ui.ctx());
