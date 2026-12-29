@@ -333,8 +333,8 @@ pub fn draw_chat_platform_logo(ui: &mut egui::Ui, platform: ChatPlatform, size: 
         ChatPlatform::YouTube => paint_youtube_logo(p, rect),
         ChatPlatform::Kick => paint_kick_logo(p, rect),
         ChatPlatform::System => {
-            p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 28, 38));
-            paint(p, rect.shrink(2.0), IconKind::Bolt, Color32::from_rgb(34, 211, 238));
+            p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(24, 24, 28));
+            paint(p, rect.shrink(2.0), IconKind::Bolt, Color32::from_rgb(245, 245, 247));
         }
     }
     resp.on_hover_text(platform.label());
@@ -350,8 +350,8 @@ pub fn draw_stream_platform_logo(ui: &mut egui::Ui, platform: StreamPlatform, si
         StreamPlatform::YouTube => paint_youtube_logo(p, rect),
         StreamPlatform::Kick => paint_kick_logo(p, rect),
         StreamPlatform::Custom => {
-            p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 28, 38));
-            paint(p, rect.shrink(2.0), IconKind::Globe, Color32::from_rgb(34, 211, 238));
+            p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(24, 24, 28));
+            paint(p, rect.shrink(2.0), IconKind::Globe, Color32::from_rgb(245, 245, 247));
         }
     }
     resp.on_hover_text(platform.label());
@@ -461,7 +461,7 @@ pub fn draw_activity_kind_icon(ui: &mut egui::Ui, kind: ActivityKind, size: f32)
         ActivityKind::Follow => (Color32::from_rgb(236, 72, 153), "New Follower"),
         ActivityKind::TikTokGift => (Color32::from_rgb(254, 44, 85), "TikTok Gift"),
         ActivityKind::TikTokLike => (Color32::from_rgb(244, 63, 94), "TikTok Like"),
-        ActivityKind::System => (Color32::from_rgb(30, 41, 59), "System"),
+        ActivityKind::System => (Color32::from_rgb(24, 24, 28), "System"),
     };
 
     p.rect_filled(rect, CornerRadius::same(4), bg);
@@ -512,7 +512,7 @@ pub fn draw_activity_kind_icon(ui: &mut egui::Ui, kind: ActivityKind, size: f32)
             ));
         }
         ActivityKind::System => {
-            paint(p, rect.shrink(2.0), IconKind::Bolt, Color32::from_rgb(34, 211, 238));
+            paint(p, rect.shrink(2.0), IconKind::Bolt, Color32::from_rgb(245, 245, 247));
         }
     }
 

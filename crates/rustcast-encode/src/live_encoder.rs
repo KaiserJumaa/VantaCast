@@ -5,6 +5,7 @@ use crate::EncodeError;
 use crate::convert::pack_u64;
 use crate::h264::is_keyframe_annex_b;
 use crate::mf_writer::Mp4EncoderConfig;
+use crate::sample_pool::MfSamplePool;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -55,6 +56,7 @@ pub struct LiveH264Encoder {
     provides_samples: bool,
     output_buf_size: u32,
     reusable_out_sample: Option<IMFSample>,
+    input_pool: MfSamplePool,
     pending_input_requests: usize,
     gop_frames: u64,
     frames_submitted: u64,
@@ -282,6 +284,7 @@ impl LiveH264Encoder {
             provides_samples,
             output_buf_size,
             reusable_out_sample,
+            input_pool: MfSamplePool::new(6),
             pending_input_requests: 0,
             gop_frames,
             frames_submitted: 0,
@@ -319,7 +322,11 @@ impl LiveH264Encoder {
         }
         self.frames_submitted += 1;
 
-        let sample = create_sample(nv12, pts_us, duration_us)?;
+        let sample = self.input_pool.acquire_filled(
+            nv12,
+            (pts_us as i64).saturating_mul(10),
+            (duration_us.max(1000) as i64).saturating_mul(10),
+        )?;
         let mut out_packets = Vec::new();
 
         if let Some(ev_gen) = &self.event_gen {
@@ -463,6 +470,7 @@ pub struct LiveAacEncoder {
     provides_samples: bool,
     output_buf_size: u32,
     reusable_out_sample: Option<IMFSample>,
+    input_pool: MfSamplePool,
     mf_started: bool,
 }
 
@@ -593,6 +601,7 @@ impl LiveAacEncoder {
                     provides_samples,
                     output_buf_size,
                     reusable_out_sample,
+                    input_pool: MfSamplePool::new(4),
                     mf_started: true,
                 })
             })();
@@ -613,7 +622,11 @@ impl LiveAacEncoder {
         if pcm_bytes.is_empty() {
             return Ok(Vec::new());
         }
-        let sample = create_sample(pcm_bytes, pts_us, duration_us)?;
+        let sample = self.input_pool.acquire_filled(
+            pcm_bytes,
+            (pts_us as i64).saturating_mul(10),
+            (duration_us.max(1000) as i64).saturating_mul(10),
+        )?;
         unsafe {
             self.mft
                 .ProcessInput(0, &sample, 0)
@@ -658,34 +671,6 @@ fn read_friendly_name(act: &IMFActivate) -> Option<String> {
     }
 }
 
-fn create_sample(bytes: &[u8], pts_us: u64, duration_us: u64) -> Result<IMFSample, EncodeError> {
-    unsafe {
-        let mem = MFCreateMemoryBuffer(bytes.len() as u32)
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        mem.Lock(&mut ptr, None, None)
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-        mem.Unlock()
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        mem.SetCurrentLength(bytes.len() as u32)
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-
-        let sample =
-            MFCreateSample().map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        sample
-            .AddBuffer(&mem)
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        sample
-            .SetSampleTime((pts_us as i64).saturating_mul(10))
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        sample
-            .SetSampleDuration((duration_us.max(1000) as i64).saturating_mul(10))
-            .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
-        Ok(sample)
-    }
-}
-
 fn pull_mft_output(
     mft: &IMFTransform,
     provides_samples: bool,
@@ -718,8 +703,9 @@ fn pull_mft_output(
         let mut status: u32 = 0;
 
         let res = mft.ProcessOutput(0, &mut out_buf, &mut status);
-        let sample_opt = std::mem::ManuallyDrop::into_inner(out_buf[0].pSample.clone());
-        let _events_opt = std::mem::ManuallyDrop::into_inner(out_buf[0].pEvents.clone());
+        // Take ownership out of ManuallyDrop so COM Release() runs cleanly (zero per-frame COM leak!).
+        let sample_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+        let _events_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
 
         match res {
             Ok(()) => {
@@ -790,10 +776,18 @@ mod tests {
             }
         }
         println!(
-            "1080p60 emitted={} keyframes={:?} sps_pps={:?}",
+            "1080p60 emitted={} keyframes={:?} sps_pps={:?} pool_reused={} pool_allocs={}",
             packets.len(),
             keyframe_indices,
-            sps_pps_indices
+            sps_pps_indices,
+            enc.input_pool.reused_count(),
+            enc.input_pool.alloc_count()
+        );
+        assert!(
+            enc.input_pool.reused_count() >= 100,
+            "expected COM sample pool to recycle >=100/150 frames, reused={} allocs={}",
+            enc.input_pool.reused_count(),
+            enc.input_pool.alloc_count()
         );
 
         assert!(

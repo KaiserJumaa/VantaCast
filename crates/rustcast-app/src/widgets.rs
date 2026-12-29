@@ -24,28 +24,31 @@ pub fn icon_button(ui: &mut egui::Ui, kind: IconKind, tooltip: &str) -> Response
     resp.on_hover_text(tooltip)
 }
 
-/// OBS-style scene row with name on left and monospace hotkey (`F1`) on right.
+/// OBS-style scene row with Apple `1590755623` high-contrast monochrome active capsule
+/// (solid crisp white pill with dark ink when active, matte obsidian when inactive).
 pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) -> Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
 
     let (fill, stroke, text_col, key_col) = if selected {
         (
-            theme::ACCENT_SOFT,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 125)),
-            theme::ACCENT,
-            Color32::from_rgba_unmultiplied(34, 211, 238, 185),
+            theme::CAPSULE_ACTIVE,
+            Stroke::NONE,
+            theme::INK_ON_WHITE,
+            Color32::from_rgb(72, 72, 78),
         )
+    } else if resp.is_pointer_button_down_on() {
+        (theme::ACCENT_SOFT, Stroke::new(1.0, theme::LINE_STRONG), theme::INK, theme::MUTED)
     } else if resp.hovered() {
-        (theme::HOVER, Stroke::NONE, theme::INK, theme::MUTED)
+        (theme::HOVER, Stroke::new(1.0, theme::LINE), theme::INK, theme::MUTED)
     } else {
         (theme::ELEVATED, Stroke::NONE, theme::INK, theme::MUTED)
     };
 
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), fill);
+    p.rect_filled(rect, CornerRadius::same(8), fill);
     if stroke != Stroke::NONE {
-        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
     p.text(
@@ -59,14 +62,14 @@ pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) ->
         Pos2::new(rect.right() - 10.0, rect.center().y),
         Align2::RIGHT_CENTER,
         hotkey,
-        FontId::monospace(11.0),
+        FontId::monospace(10.5),
         key_col,
     );
     resp
 }
 
-/// OBS-style source card row with left vector icon, click-to-select body,
-/// and independent right-aligned Lock + Visibility Eye toggles.
+/// OBS-style source card row with Apple `1590755623` monochrome active capsule, left vector icon,
+/// click-to-select body, and independent right-aligned Lock + Visibility Eye toggles.
 pub fn source_row(
     ui: &mut egui::Ui,
     icon: IconKind,
@@ -76,7 +79,7 @@ pub fn source_row(
     locked: &mut bool,
 ) -> Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
 
     let eye_hit = Rect::from_min_max(Pos2::new(rect.right() - 26.0, rect.top()), rect.max);
     let lock_hit = Rect::from_min_max(
@@ -96,26 +99,25 @@ pub fn source_row(
 
     let (fill, stroke) = if selected {
         (
-            theme::ACCENT_SOFT,
-            Stroke::new(
-                1.0,
-                if *locked {
-                    theme::WARN
-                } else {
-                    Color32::from_rgba_unmultiplied(34, 211, 238, 115)
-                },
-            ),
+            theme::CAPSULE_ACTIVE,
+            if *locked {
+                Stroke::new(1.2, theme::WARN)
+            } else {
+                Stroke::NONE
+            },
         )
+    } else if resp.is_pointer_button_down_on() {
+        (theme::ACCENT_SOFT, Stroke::new(1.0, theme::LINE_STRONG))
     } else if resp.hovered() {
-        (theme::HOVER, Stroke::NONE)
+        (theme::HOVER, Stroke::new(1.0, theme::LINE))
     } else {
         (theme::ELEVATED, Stroke::NONE)
     };
 
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), fill);
+    p.rect_filled(rect, CornerRadius::same(8), fill);
     if stroke != Stroke::NONE {
-        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
     let icon_rect = Rect::from_center_size(
@@ -127,11 +129,11 @@ pub fn source_row(
         icon_rect,
         icon,
         if selected {
-            theme::ACCENT
+            theme::INK_ON_WHITE
         } else if *enabled {
             theme::MUTED
         } else {
-            Color32::from_rgb(72, 80, 96)
+            Color32::from_rgb(76, 76, 82)
         },
     );
 
@@ -146,7 +148,7 @@ pub fn source_row(
         name,
         FontId::proportional(12.5),
         if selected {
-            theme::ACCENT
+            theme::INK_ON_WHITE
         } else if *enabled {
             theme::INK
         } else {
@@ -168,9 +170,15 @@ pub fn source_row(
             IconKind::Unlock
         },
         if *locked {
-            theme::WARN
+            if selected {
+                Color32::from_rgb(180, 96, 0)
+            } else {
+                theme::WARN
+            }
+        } else if selected {
+            Color32::from_rgb(100, 100, 108)
         } else {
-            Color32::from_rgb(80, 88, 104)
+            Color32::from_rgb(82, 82, 88)
         },
     );
 
@@ -188,9 +196,15 @@ pub fn source_row(
             IconKind::EyeOff
         },
         if *enabled {
-            theme::ACCENT
+            if selected {
+                theme::INK_ON_WHITE
+            } else {
+                theme::INK
+            }
+        } else if selected {
+            Color32::from_rgb(120, 120, 128)
         } else {
-            Color32::from_rgb(80, 88, 104)
+            Color32::from_rgb(82, 82, 88)
         },
     );
 
@@ -222,15 +236,15 @@ pub fn source_preview_card(
     let (border_w, border) = if focused || pressed {
         (1.6, theme::ACCENT)
     } else if resp.hovered() {
-        (1.2, Color32::from_rgba_unmultiplied(34, 211, 238, 195))
+        (1.2, Color32::from_rgba_unmultiplied(245, 245, 247, 175))
     } else {
         (1.0, theme::LINE)
     };
 
-    p.rect_filled(rect, CornerRadius::same(7), fill);
+    p.rect_filled(rect, CornerRadius::same(9), fill);
     p.rect_stroke(
         rect,
-        CornerRadius::same(7),
+        CornerRadius::same(9),
         Stroke::new(border_w, border),
         StrokeKind::Inside,
     );
@@ -239,7 +253,7 @@ pub fn source_preview_card(
         Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
         Vec2::new(card_width - 8.0, thumb_h - 4.0),
     );
-    p.rect_filled(thumb_rect, CornerRadius::same(4), theme::VIEWPORT_BG);
+    p.rect_filled(thumb_rect, CornerRadius::same(6), theme::VIEWPORT_BG);
 
     if let Some(id) = tex_id {
         p.image(
@@ -297,7 +311,7 @@ pub fn audio_channel_controls(
     let mut remove_clicked = false;
 
     // Header row: clickable mute icon + label on left, dB + optional remove on right
-    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
 
     let mute_hit = Rect::from_min_size(hdr_rect.min, Vec2::new(18.0, 18.0));
     let mute_resp = ui.interact(
@@ -432,8 +446,8 @@ pub fn audio_channel_controls(
         }
     }
 
-    // Custom slim slider (4px track + solid cyan thumb)
-    let (sl_rect, sl_resp) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::click_and_drag());
+    // Custom slim slider (4px track + solid crisp white thumb)
+    let (sl_rect, sl_resp) = ui.allocate_exact_size(Vec2::new(width, 13.0), Sense::click_and_drag());
     if (sl_resp.clicked() || sl_resp.dragged())
         && let Some(pos) = sl_resp.interact_pointer_pos()
     {
@@ -541,31 +555,56 @@ pub enum StudioButtonStyle {
 }
 
 /// Compact pill button for the top bar with a leading 1.5px vector icon.
+/// Uses Apple monochrome styling: solid white active capsule when `accent_color == Some(theme::ACCENT)`,
+/// or crisp matte obsidian pill with subtle semantic border when status-tinted.
 pub fn top_pill_button(
     ui: &mut egui::Ui,
     icon: IconKind,
     label: &str,
     accent_color: Option<Color32>,
 ) -> Response {
+    let is_white_capsule = accent_color == Some(theme::ACCENT);
+    let fg = if is_white_capsule {
+        theme::INK_ON_WHITE
+    } else {
+        accent_color.unwrap_or(theme::INK)
+    };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(12.0),
-        accent_color.unwrap_or(theme::INK),
+        fg,
     );
     let width = 10.0 + 13.0 + 6.0 + galley.size().x + 10.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
 
-    let fill = if resp.hovered() {
+    let fill = if is_white_capsule {
+        if resp.is_pointer_button_down_on() {
+            Color32::from_rgb(212, 212, 218)
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            theme::CAPSULE_ACTIVE
+        }
+    } else if resp.is_pointer_button_down_on() {
+        theme::ACCENT_SOFT
+    } else if resp.hovered() {
         theme::HOVER
     } else {
         theme::ELEVATED
     };
-    let stroke = Stroke::new(1.0, accent_color.unwrap_or(theme::LINE));
-    let fg = accent_color.unwrap_or(theme::INK);
+    let stroke = if is_white_capsule {
+        Stroke::NONE
+    } else if resp.hovered() {
+        Stroke::new(1.0, accent_color.unwrap_or(theme::LINE_STRONG))
+    } else {
+        Stroke::new(1.0, accent_color.unwrap_or(theme::LINE))
+    };
 
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), fill);
-    p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+    }
 
     let ic_rect = Rect::from_center_size(Pos2::new(rect.left() + 16.5, rect.center().y), Vec2::splat(13.0));
     icons::paint(p, ic_rect, icon, fg);
@@ -577,7 +616,7 @@ pub fn top_pill_button(
     resp
 }
 
-/// Centered, crisp studio control button with optional leading vector icon.
+/// Centered, crisp Apple monochrome studio control button with optional leading vector icon.
 pub fn studio_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -587,20 +626,25 @@ pub fn studio_button(
 ) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let pressed = resp.is_pointer_button_down_on();
 
     let (fill, stroke, fg) = match style {
         StudioButtonStyle::Primary => (
-            if resp.hovered() {
-                Color32::from_rgb(56, 224, 248)
+            if pressed {
+                Color32::from_rgb(208, 208, 214)
+            } else if resp.hovered() {
+                Color32::WHITE
             } else {
-                theme::ACCENT
+                theme::CAPSULE_ACTIVE
             },
             Stroke::NONE,
-            Color32::from_rgb(5, 7, 10),
+            theme::INK_ON_WHITE,
         ),
         StudioButtonStyle::Danger => (
-            if resp.hovered() {
-                Color32::from_rgb(248, 86, 86)
+            if pressed {
+                Color32::from_rgb(220, 48, 40)
+            } else if resp.hovered() {
+                Color32::from_rgb(255, 92, 82)
             } else {
                 theme::LIVE
             },
@@ -613,20 +657,29 @@ pub fn studio_button(
             theme::WARN,
         ),
         StudioButtonStyle::Subtle => (
-            if resp.hovered() {
+            if pressed {
+                theme::ACCENT_SOFT
+            } else if resp.hovered() {
                 theme::HOVER
             } else {
                 theme::ELEVATED
             },
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(
+                1.0,
+                if resp.hovered() {
+                    theme::LINE_STRONG
+                } else {
+                    theme::LINE
+                },
+            ),
             theme::INK,
         ),
     };
 
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), fill);
+    p.rect_filled(rect, CornerRadius::same(8), fill);
     if stroke != Stroke::NONE {
-        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
     if let Some(ic) = icon {
@@ -653,29 +706,34 @@ pub fn studio_button(
     resp
 }
 
-/// Compact filter pill button (`All`, `Twitch`, `TikTok`) for unified chat filtering.
+/// Compact filter pill button (`All`, `TW`, `TT`, `YT`, `Kick`) for unified chat filtering.
 pub fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, active_color: Color32) -> Response {
     let w = (label.len() as f32 * 6.8 + 14.0).max(30.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::click());
-    let (fill, stroke, fg) = if active {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
+    let is_white = active_color == theme::ACCENT;
+    let (fill, stroke, fg) = if active && is_white {
+        (theme::CAPSULE_ACTIVE, Stroke::NONE, theme::INK_ON_WHITE)
+    } else if active {
         (
             Color32::from_rgba_unmultiplied(
                 active_color.r(),
                 active_color.g(),
                 active_color.b(),
-                38,
+                34,
             ),
             Stroke::new(1.0, active_color),
-            active_color,
+            theme::INK,
         )
     } else if resp.hovered() {
-        (theme::HOVER, Stroke::new(1.0, theme::LINE), theme::INK)
+        (theme::HOVER, Stroke::new(1.0, theme::LINE_STRONG), theme::INK)
     } else {
         (theme::ELEVATED, Stroke::new(1.0, theme::LINE), theme::MUTED)
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), fill);
-    p.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(6), stroke, StrokeKind::Inside);
+    }
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -686,8 +744,8 @@ pub fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, active_color: C
     resp
 }
 
-/// Anchored segmented control with a spring-animated sliding selection pill
-/// (adapted from 21ar/open-ui Edits `1125356806`). Supports pointer/touch click
+/// Anchored segmented control with Apple `1590755623` / `1304148941` spring-animated solid white
+/// sliding selection capsule inside a true-black obsidian pill well. Supports pointer/touch click
 /// and keyboard navigation (Tab focus + Left/Right arrows + Enter/Space).
 #[allow(clippy::too_many_arguments)]
 pub fn segmented_control(
@@ -759,12 +817,12 @@ pub fn segmented_control(
     let track_border = if focused {
         Stroke::new(1.5, theme::ACCENT)
     } else if resp.hovered() {
-        Stroke::new(1.0, Color32::from_rgb(56, 66, 86))
+        Stroke::new(1.0, theme::LINE_STRONG)
     } else {
         Stroke::new(1.0, theme::LINE)
     };
-    p.rect_filled(rect, CornerRadius::same(6), theme::BG_DEEP);
-    p.rect_stroke(rect, CornerRadius::same(6), track_border, StrokeKind::Inside);
+    p.rect_filled(rect, CornerRadius::same(9), theme::BG_DEEP);
+    p.rect_stroke(rect, CornerRadius::same(9), track_border, StrokeKind::Inside);
 
     if let Some(icon) = leading_icon {
         let ic_rect = Rect::from_center_size(
@@ -775,11 +833,11 @@ pub fn segmented_control(
             p,
             ic_rect,
             icon,
-            if selected > 0 { theme::ACCENT } else { theme::MUTED },
+            if selected > 0 { theme::INK } else { theme::MUTED },
         );
     }
 
-    // Spring-animated sliding active pill clamped safely inside the anchored track
+    // Spring-animated solid crisp white sliding active capsule (Apple 1590755623)
     let clamped_pos = animated_pos.clamp(0.0, (count - 1) as f32);
     let pill_x = seg_origin_x + clamped_pos * seg_w;
     let pill_rect = Rect::from_min_size(
@@ -787,17 +845,11 @@ pub fn segmented_control(
         Vec2::new(seg_w.min(seg_area_w), height - pad * 2.0),
     );
     let pill_fill = if resp.is_pointer_button_down_on() {
-        Color32::from_rgba_unmultiplied(34, 211, 238, 52)
+        Color32::from_rgb(214, 214, 220)
     } else {
-        theme::ACCENT_SOFT
+        theme::CAPSULE_ACTIVE
     };
-    p.rect_filled(pill_rect, CornerRadius::same(4), pill_fill);
-    p.rect_stroke(
-        pill_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, theme::ACCENT),
-        StrokeKind::Inside,
-    );
+    p.rect_filled(pill_rect, CornerRadius::same(7), pill_fill);
 
     // Subtle hover highlight on hovered inactive segment
     let hover_seg = if resp.hovered() {
@@ -825,13 +877,13 @@ pub fn segmented_control(
         if hover_seg == Some(idx) && idx != selected {
             p.rect_filled(
                 seg_rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(237, 241, 247, 14),
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(245, 245, 247, 16),
             );
         }
         let dist = (clamped_pos - idx as f32).abs().clamp(0.0, 1.0);
         let text_col = if dist < 0.45 {
-            theme::ACCENT
+            theme::INK_ON_WHITE
         } else if hover_seg == Some(idx) {
             theme::INK
         } else {
@@ -937,11 +989,11 @@ pub fn ruler_slider(
     let border = if resp.has_focus() || resp.dragged() {
         Stroke::new(1.4, accent)
     } else if resp.hovered() {
-        Stroke::new(1.0, Color32::from_rgb(56, 66, 86))
+        Stroke::new(1.0, theme::LINE_STRONG)
     } else {
         Stroke::new(1.0, theme::LINE)
     };
-    p.rect_filled(track_rect, CornerRadius::same(6), theme::BG_DEEP);
+    p.rect_filled(track_rect, CornerRadius::same(8), theme::BG_DEEP);
 
     // Subtle filled scrub bar behind the ticks up to the thumb
     let fill_rect = Rect::from_min_max(
@@ -950,11 +1002,11 @@ pub fn ruler_slider(
     );
     p.rect_filled(
         fill_rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
     );
 
-    // Vertical ruler tick marks (Edits 1902100962 aesthetic)
+    // Vertical ruler tick marks (monochrome Apple precision ticks)
     let ticks = 21;
     for i in 0..ticks {
         let frac = i as f32 / (ticks - 1) as f32;
@@ -962,9 +1014,9 @@ pub fn ruler_slider(
         let is_major = i % 5 == 0;
         let half_h = if is_major { 6.5 } else { 3.5 };
         let tick_col = if tx <= thumb_x {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155)
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175)
         } else {
-            Color32::from_rgb(55, 64, 80)
+            Color32::from_rgb(56, 56, 62)
         };
         p.line_segment(
             [
@@ -975,7 +1027,7 @@ pub fn ruler_slider(
         );
     }
 
-    // Crisp vertical capsule thumb (Edits 1902100962 signature handle)
+    // Crisp vertical capsule thumb
     let thumb_w = if resp.dragged() || resp.hovered() { 6.0 } else { 4.5 };
     let thumb_rect = Rect::from_center_size(
         Pos2::new(thumb_x, track_rect.center().y),
@@ -985,10 +1037,10 @@ pub fn ruler_slider(
     p.rect_stroke(
         thumb_rect,
         CornerRadius::same(3),
-        Stroke::new(1.0, accent),
+        Stroke::new(1.0, theme::BG_DEEP),
         StrokeKind::Outside,
     );
 
-    p.rect_stroke(track_rect, CornerRadius::same(6), border, StrokeKind::Inside);
+    p.rect_stroke(track_rect, CornerRadius::same(8), border, StrokeKind::Inside);
     changed
 }

@@ -377,12 +377,13 @@ impl CaptureSession {
             .nth(monitor_index)
             .ok_or(CaptureError::InvalidMonitorIndex(monitor_index))?;
 
+        let min_ms = producer.min_interval_ms() as u64;
         let settings = Settings::new(
             monitor,
             CursorCaptureSettings::WithCursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16)),
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(min_ms)),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             producer,
@@ -407,12 +408,13 @@ impl CaptureSession {
             return Err(CaptureError::InvalidWindowHandle(hwnd));
         }
 
+        let min_ms = producer.min_interval_ms() as u64;
         let settings = Settings::new(
             window,
             CursorCaptureSettings::WithCursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(16)),
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(min_ms)),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             producer,

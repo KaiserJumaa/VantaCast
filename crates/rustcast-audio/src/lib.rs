@@ -396,11 +396,23 @@ pub(crate) fn run_capture_to_ring(
                             f32_buf[..sample_count].fill(0.0);
                         } else {
                             let bytes_read = (frames_read as usize) * block_align;
-                            let (chunks, _) = raw_buf[..bytes_read].as_chunks::<4>();
-                            for (dst, &chunk) in
-                                f32_buf[..sample_count].iter_mut().zip(chunks.iter())
+                            #[cfg(target_endian = "little")]
+                            unsafe {
+                                let copy_bytes = bytes_read.min(sample_count * 4);
+                                std::ptr::copy_nonoverlapping(
+                                    raw_buf.as_ptr(),
+                                    f32_buf.as_mut_ptr().cast::<u8>(),
+                                    copy_bytes,
+                                );
+                            }
+                            #[cfg(not(target_endian = "little"))]
                             {
-                                *dst = f32::from_le_bytes(chunk);
+                                let (chunks, _) = raw_buf[..bytes_read].as_chunks::<4>();
+                                for (dst, &chunk) in
+                                    f32_buf[..sample_count].iter_mut().zip(chunks.iter())
+                                {
+                                    *dst = f32::from_le_bytes(chunk);
+                                }
                             }
                         }
                         let _ = prod.push_slice(&f32_buf[..sample_count]);

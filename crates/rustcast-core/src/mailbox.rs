@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 
 struct MailboxInner {
     latest: Mutex<Option<VideoFrame>>,
-    recycled_buffer: Mutex<Option<Vec<u8>>>,
+    recycled_buffers: Mutex<Vec<Vec<u8>>>,
     dropped: AtomicU64,
     preview_paused: AtomicBool,
-    /// Minimum capture interval in milliseconds (e.g. 16ms for 60 FPS, 33ms for 30 FPS).
+    /// Minimum capture interval in milliseconds (e.g. 15ms for 60 FPS, 32ms for 30 FPS).
     min_interval_ms: AtomicU32,
 }
 
@@ -34,7 +34,7 @@ impl LatestFrameMailbox {
     pub fn new() -> (FrameProducer, FrameConsumer) {
         let inner = Arc::new(MailboxInner {
             latest: Mutex::new(None),
-            recycled_buffer: Mutex::new(None),
+            recycled_buffers: Mutex::new(Vec::with_capacity(2)),
             dropped: AtomicU64::new(0),
             preview_paused: AtomicBool::new(false),
             min_interval_ms: AtomicU32::new(15),
@@ -53,10 +53,10 @@ impl FrameProducer {
     pub fn take_recycled_buffer(&self) -> Vec<u8> {
         let mut pool = self
             .inner
-            .recycled_buffer
+            .recycled_buffers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut buf = pool.take().unwrap_or_default();
+        let mut buf = pool.pop().unwrap_or_default();
         buf.clear();
         buf
     }
@@ -74,15 +74,16 @@ impl FrameProducer {
             let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
             slot.replace(frame)
         };
-        if let Some(old_frame) = displaced {
+        if let Some(mut old_frame) = displaced {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            old_frame.rgba.clear();
             let mut pool = self
                 .inner
-                .recycled_buffer
+                .recycled_buffers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if pool.is_none() {
-                *pool = Some(old_frame.rgba);
+            if pool.len() < 2 {
+                pool.push(old_frame.rgba);
             }
         }
         true
@@ -111,10 +112,12 @@ impl FrameConsumer {
         buf.clear();
         let mut pool = self
             .inner
-            .recycled_buffer
+            .recycled_buffers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *pool = Some(buf);
+        if pool.len() < 2 {
+            pool.push(buf);
+        }
     }
 
     /// Total frames overwritten before being consumed.
@@ -126,8 +129,13 @@ impl FrameConsumer {
     pub fn set_preview_paused(&self, paused: bool) {
         self.inner.preview_paused.store(paused, Ordering::Release);
         if paused {
-            let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
-            slot.take();
+            let displaced = {
+                let mut slot = self.inner.latest.lock().unwrap_or_else(|e| e.into_inner());
+                slot.take()
+            };
+            if let Some(frame) = displaced {
+                self.recycle_buffer(frame.rgba);
+            }
         }
     }
 
@@ -218,5 +226,28 @@ mod tests {
         assert_eq!(reused.capacity(), 4096);
         assert_eq!(reused.as_ptr(), expected_ptr);
         assert!(reused.is_empty());
+    }
+
+    #[test]
+    fn pause_recycles_pending_buffer_and_two_slot_pool_avoids_reallocs() {
+        let (tx, rx) = LatestFrameMailbox::new();
+        let mut f1 = make_frame(1);
+        f1.rgba.reserve(4096);
+        let p1 = f1.rgba.as_ptr();
+        let mut f2 = make_frame(2);
+        f2.rgba.reserve(4096);
+        let p2 = f2.rgba.as_ptr();
+
+        assert!(tx.publish(f1));
+        assert!(tx.publish(f2)); // displaces f1 into pool slot 0
+        rx.set_preview_paused(true); // recycles f2 into pool slot 1
+
+        let b_a = tx.take_recycled_buffer();
+        let b_b = tx.take_recycled_buffer();
+        assert!(
+            (b_a.as_ptr() == p1 && b_b.as_ptr() == p2)
+                || (b_a.as_ptr() == p2 && b_b.as_ptr() == p1),
+            "both displaced buffers must be recycled without reallocation"
+        );
     }
 }

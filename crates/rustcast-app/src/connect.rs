@@ -83,14 +83,14 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 /// Short 1-line helper showing exactly where to click Copy after opening each platform's page.
 pub fn platform_key_hint(platform: StreamPlatform) -> Option<&'static str> {
     match platform {
-        StreamPlatform::Twitch => Some("Copy Primary Stream Key on Twitch -> click Paste Key."),
+        StreamPlatform::Twitch => Some("Copy Primary Stream Key on Twitch, then click Paste Key."),
         StreamPlatform::TikTok => Some(
             "In TikTok LIVE Center, click Go LIVE to reveal Server URL & Stream Key (needs LIVE key access).",
         ),
         StreamPlatform::YouTube => Some(
-            "In YouTube Studio, click the Copy icon next to 'Key: ...' at top-right of the preview box -> click Paste Key.",
+            "In YouTube Studio, click the Copy icon next to 'Key: ...' at top-right of the preview box, then click Paste Key.",
         ),
-        StreamPlatform::Kick => Some("Copy Stream Key from Kick Stream Settings -> click Paste Key."),
+        StreamPlatform::Kick => Some("Copy Stream Key from Kick Stream Settings, then click Paste Key."),
         StreamPlatform::Custom => None,
     }
 }
@@ -211,5 +211,25 @@ mod tests {
     fn open_url_rejects_non_https() {
         assert!(open_url_in_browser("http://example.com").is_err());
         assert!(open_url_in_browser("cmd.exe").is_err());
+    }
+
+    #[test]
+    fn platform_hints_contain_zero_ascii_or_unicode_arrows() {
+        for plat in [
+            StreamPlatform::Twitch,
+            StreamPlatform::TikTok,
+            StreamPlatform::YouTube,
+            StreamPlatform::Kick,
+            StreamPlatform::Custom,
+        ] {
+            if let Some(hint) = platform_key_hint(plat) {
+                for bad in ["->", "<-", "=>", "\u{2192}", "\u{2190}", "\u{2191}", "\u{2193}"] {
+                    assert!(
+                        !hint.contains(bad),
+                        "UI hint for {plat:?} must not contain arrow '{bad}': {hint}"
+                    );
+                }
+            }
+        }
     }
 }

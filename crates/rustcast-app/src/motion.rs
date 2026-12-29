@@ -1,8 +1,10 @@
 //! Critically/lightly-damped spring motion primitives and Windows reduced-motion detection.
 //!
-//! Adapted from 21ar/open-ui interaction patterns:
-//! - Edits 1125356806 (sliding segmented pill & anchored control transitions)
-//! - Linear 1379141033 (anchored modal sheet reveal & clean dismissal)
+//! Adapted from `21ar/open-ui` Apple & studio interaction patterns:
+//! - Apple `1590755623` (iOS Mic Options Visualiser: sliding high-contrast active capsule)
+//! - Apple `1304148941` (AirPods Pro Noise Control Slider: elastic rejection bounce + bottom tooltip)
+//! - Apple `1501999678` (Widget Resizing: anchored direct-manipulation corner grips + Esc cancel)
+//! - Apple `1683741663` (Setup Sheet: critically damped modal sheet reveal & focus restoration)
 
 /// Tuning parameters for a 1D damped harmonic spring.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +35,16 @@ impl SpringConfig {
             velocity_eps: 0.005,
         }
     }
+
+    /// Elastic rejection bounce spring (Apple `1304148941`) for locked/unavailable actions.
+    pub const fn bounce() -> Self {
+        Self {
+            stiffness: 520.0,
+            damping: 20.0,
+            position_eps: 0.002,
+            velocity_eps: 0.01,
+        }
+    }
 }
 
 /// 1D spring state that settles cleanly, supports mid-flight target reversals,
@@ -60,6 +72,17 @@ impl Spring1D {
         if reduced_motion {
             self.value = target;
             self.velocity = 0.0;
+        }
+    }
+
+    /// Injects an elastic velocity impulse around `target` (e.g. Apple `1304148941` locked-action bounce).
+    /// Completely disabled when `reduced_motion` is active so zero oscillation occurs.
+    pub fn kick(&mut self, impulse: f32, reduced_motion: bool) {
+        if reduced_motion {
+            self.value = self.target;
+            self.velocity = 0.0;
+        } else {
+            self.velocity = impulse;
         }
     }
 
@@ -203,5 +226,25 @@ mod tests {
         s.step(2.5, false);
         assert!(s.value.is_finite());
         assert!((0.4..=2.0).contains(&s.value), "got {}", s.value);
+    }
+
+    #[test]
+    fn bounce_spring_kicks_and_settles_back_to_zero_and_respects_reduced_motion() {
+        let mut s = Spring1D::new(0.0, SpringConfig::bounce());
+        s.kick(16.0, false);
+        let mut peak = 0.0f32;
+        for _ in 0..90 {
+            s.step(1.0 / 60.0, false);
+            peak = peak.max(s.value.abs());
+        }
+        assert!(peak > 0.25, "expected visible elastic bounce, got peak={peak}");
+        assert!(s.is_settled());
+        assert!(s.value.abs() < 0.005);
+
+        let mut rm = Spring1D::new(0.0, SpringConfig::bounce());
+        rm.kick(16.0, true);
+        assert!(rm.is_settled());
+        assert_eq!(rm.value, 0.0);
+        assert_eq!(rm.velocity, 0.0);
     }
 }

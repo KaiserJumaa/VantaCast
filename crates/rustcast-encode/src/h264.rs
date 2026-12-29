@@ -1,59 +1,78 @@
 //! H.264 Annex-B / AVCC NAL parsing and AAC AudioSpecificConfig builders for RTMP/FLV.
 
-/// Splits an H.264 Annex-B byte stream into individual NAL units (without start codes).
-pub fn parse_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let len = data.len();
-    let mut i = 0;
-    let mut nal_start: Option<usize> = None;
-
-    while i < len {
-        let sc_len = if i + 3 < len
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
-            Some(4)
-        } else if i + 2 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            Some(3)
-        } else {
-            None
-        };
-
-        if let Some(sc) = sc_len {
-            if let Some(start) = nal_start
-                && i > start
-            {
-                nals.push(&data[start..i]);
-            }
-            i += sc;
-            nal_start = Some(i);
-        } else {
-            i += 1;
-        }
-    }
-
-    if let Some(start) = nal_start
-        && start < len
-    {
-        nals.push(&data[start..len]);
-    }
-    nals
+/// Zero-allocation iterator over Annex-B NAL unit slices (stripped of 3-byte / 4-byte start codes).
+struct AnnexBNalIter<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
-/// Returns true if the Annex-B buffer contains an H.264 IDR keyframe (NAL type 5).
+impl<'a> AnnexBNalIter<'a> {
+    #[inline]
+    fn new(data: &'a [u8]) -> Self {
+        let mut iter = Self { data, pos: 0 };
+        // Advance to first start code
+        if let Some((idx, sc_len)) = find_start_code(data, 0) {
+            iter.pos = idx + sc_len;
+        } else {
+            iter.pos = data.len();
+        }
+        iter
+    }
+}
+
+#[inline]
+fn find_start_code(data: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    let len = data.len();
+    while i + 2 < len {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+impl<'a> Iterator for AnnexBNalIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.data.len() {
+            let start = self.pos;
+            if let Some((next_sc, sc_len)) = find_start_code(self.data, start) {
+                self.pos = next_sc + sc_len;
+                if next_sc > start {
+                    return Some(&self.data[start..next_sc]);
+                }
+            } else {
+                self.pos = self.data.len();
+                return Some(&self.data[start..]);
+            }
+        }
+        None
+    }
+}
+
+/// Splits an H.264 Annex-B byte stream into individual NAL units (without start codes).
+pub fn parse_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    AnnexBNalIter::new(data).collect()
+}
+
+/// Returns true if the Annex-B buffer contains an H.264 IDR keyframe (NAL type 5) with zero allocations.
 pub fn is_keyframe_annex_b(data: &[u8]) -> bool {
-    parse_annex_b_nals(data)
-        .into_iter()
-        .any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5)
+    AnnexBNalIter::new(data).any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5)
 }
 
 /// Extracts the first SPS (NAL type 7) and PPS (NAL type 8) from an Annex-B buffer.
 pub fn extract_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut sps = None;
     let mut pps = None;
-    for nal in parse_annex_b_nals(data) {
+    for nal in AnnexBNalIter::new(data) {
         if nal.is_empty() {
             continue;
         }
@@ -61,6 +80,9 @@ pub fn extract_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             7 if sps.is_none() => sps = Some(nal.to_vec()),
             8 if pps.is_none() => pps = Some(nal.to_vec()),
             _ => {}
+        }
+        if sps.is_some() && pps.is_some() {
+            break;
         }
     }
     Some((sps?, pps?))
@@ -88,10 +110,11 @@ pub fn build_avc_decoder_config(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 }
 
 /// Converts an H.264 Annex-B packet into 4-byte length-prefixed AVCC format for FLV/RTMP
-/// (excluding AUD/SPS/PPS headers which are sent in the sequence header).
-pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
-    for nal in parse_annex_b_nals(data) {
+/// into a caller-owned scratch buffer (zero per-frame allocations).
+pub fn annex_b_to_avcc_into(data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(data.len() + 16);
+    for nal in AnnexBNalIter::new(data) {
         if nal.is_empty() {
             continue;
         }
@@ -103,6 +126,13 @@ pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
+}
+
+/// Converts an H.264 Annex-B packet into 4-byte length-prefixed AVCC format for FLV/RTMP
+/// (excluding AUD/SPS/PPS headers which are sent in the sequence header).
+pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    annex_b_to_avcc_into(data, &mut out);
     out
 }
 
@@ -156,5 +186,15 @@ mod tests {
     fn builds_standard_48khz_stereo_aac_specific_config() {
         assert_eq!(build_aac_audio_specific_config(48_000, 2), [0x11, 0x90]);
         assert_eq!(build_aac_audio_specific_config(44_100, 2), [0x12, 0x10]);
+    }
+
+    #[test]
+    fn annex_b_to_avcc_into_reuses_scratch_capacity() {
+        let stream = [0, 0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x65, 0x88, 0x84, 0x11];
+        let mut scratch = Vec::with_capacity(256);
+        let ptr = scratch.as_ptr();
+        annex_b_to_avcc_into(&stream, &mut scratch);
+        assert_eq!(scratch, vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x11]);
+        assert_eq!(scratch.as_ptr(), ptr, "must reuse pre-allocated scratch without realloc");
     }
 }

@@ -22,6 +22,9 @@ fn main() -> eframe::Result {
             .with_title("VantaCast")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 600.0]),
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
 

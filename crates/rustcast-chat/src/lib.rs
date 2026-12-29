@@ -210,15 +210,16 @@ impl UnifiedChatManager {
         self.twitch_outbound_tx.take();
         self.twitch_can_send = false;
         if let Some(slot) = self.twitch_worker.take() {
+            // Non-blocking detach: never freeze the UI/compositor thread waiting on network timeouts!
             slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
+            drop(slot.handle);
         }
-        set_status(
-            &self.twitch_status,
-            &self.event_tx,
-            ChatPlatform::Twitch,
-            PlatformConnectionState::Disconnected,
-        );
+        // Swap to a fresh status Arc so the winding-down worker can never overwrite new state.
+        self.twitch_status = Arc::new(Mutex::new(PlatformConnectionState::Disconnected));
+        let _ = self.event_tx.send(ChatEvent::Status {
+            platform: ChatPlatform::Twitch,
+            state: PlatformConnectionState::Disconnected,
+        });
     }
 
     pub fn send_twitch_message(&self, body: &str) -> Result<(), ChatError> {
@@ -262,14 +263,13 @@ impl UnifiedChatManager {
     pub fn disconnect_tiktok(&mut self) {
         if let Some(slot) = self.tiktok_worker.take() {
             slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
+            drop(slot.handle);
         }
-        set_status(
-            &self.tiktok_status,
-            &self.event_tx,
-            ChatPlatform::TikTok,
-            PlatformConnectionState::Disconnected,
-        );
+        self.tiktok_status = Arc::new(Mutex::new(PlatformConnectionState::Disconnected));
+        let _ = self.event_tx.send(ChatEvent::Status {
+            platform: ChatPlatform::TikTok,
+            state: PlatformConnectionState::Disconnected,
+        });
     }
 
     /// Connects to a YouTube Live stream chat (accepts `@handle`, live URL, or video ID).
@@ -292,14 +292,13 @@ impl UnifiedChatManager {
     pub fn disconnect_youtube(&mut self) {
         if let Some(slot) = self.youtube_worker.take() {
             slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
+            drop(slot.handle);
         }
-        set_status(
-            &self.youtube_status,
-            &self.event_tx,
-            ChatPlatform::YouTube,
-            PlatformConnectionState::Disconnected,
-        );
+        self.youtube_status = Arc::new(Mutex::new(PlatformConnectionState::Disconnected));
+        let _ = self.event_tx.send(ChatEvent::Status {
+            platform: ChatPlatform::YouTube,
+            state: PlatformConnectionState::Disconnected,
+        });
     }
 
     /// Connects to a Kick channel's live chat (accepts channel slug or `kick.com/slug`).
@@ -320,14 +319,13 @@ impl UnifiedChatManager {
     pub fn disconnect_kick(&mut self) {
         if let Some(slot) = self.kick_worker.take() {
             slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
+            drop(slot.handle);
         }
-        set_status(
-            &self.kick_status,
-            &self.event_tx,
-            ChatPlatform::Kick,
-            PlatformConnectionState::Disconnected,
-        );
+        self.kick_status = Arc::new(Mutex::new(PlatformConnectionState::Disconnected));
+        let _ = self.event_tx.send(ChatEvent::Status {
+            platform: ChatPlatform::Kick,
+            state: PlatformConnectionState::Disconnected,
+        });
     }
 
     pub fn drain_events(&self) -> Vec<ChatEvent> {
@@ -379,7 +377,7 @@ impl Drop for UnifiedChatManager {
         .flatten()
         {
             slot.stop_flag.store(true, Ordering::Release);
-            let _ = slot.handle.join();
+            drop(slot.handle);
         }
     }
 }

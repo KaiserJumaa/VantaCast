@@ -298,7 +298,6 @@ fn run_mixer_loop(
         {
             let mut map = tracks.lock().unwrap_or_else(|e| e.into_inner());
             for state in map.values_mut() {
-                state.scratch.fill(0.0);
                 let popped = state.consumer.pop_slice(&mut state.scratch);
                 if popped == 0 {
                     state
@@ -348,12 +347,13 @@ fn run_mixer_loop(
         let mut sinks = packet_sinks.lock().unwrap_or_else(|e| e.into_inner());
         if !sinks.is_empty() {
             let pts_us = clock.now_pts_us();
+            let shared_samples: Arc<[f32]> = Arc::from(master_buf.as_slice());
             sinks.retain(|(_, tx)| {
                 let pkt = MixedAudioPacket {
                     pts_us,
                     sample_rate: MIXER_SAMPLE_RATE,
                     channels: MIXER_CHANNELS,
-                    samples: master_buf.clone(),
+                    samples: Arc::clone(&shared_samples),
                 };
                 !matches!(tx.try_send(pkt), Err(mpsc::TrySendError::Disconnected(_)))
             });

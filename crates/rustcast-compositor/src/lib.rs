@@ -464,9 +464,9 @@ impl GpuCompositor {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.023,
-                            g: 0.031,
-                            b: 0.043,
+                            r: 0.004,
+                            g: 0.004,
+                            b: 0.004,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,

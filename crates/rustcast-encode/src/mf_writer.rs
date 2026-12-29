@@ -3,6 +3,7 @@
 
 use crate::EncodeError;
 use crate::convert::pack_u64;
+use crate::sample_pool::MfSamplePool;
 use std::path::Path;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
@@ -11,7 +12,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio,
     MFMediaType_Video, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFTEnumEx,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_FRIENDLY_NAME_Attribute,
     MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -107,6 +108,8 @@ pub struct Mp4HardwareWriter {
     base_pts_us: Option<u64>,
     last_video_hns: i64,
     last_audio_hns: i64,
+    video_pool: MfSamplePool,
+    audio_pool: MfSamplePool,
     mf_started: bool,
 }
 
@@ -276,6 +279,8 @@ impl Mp4HardwareWriter {
                     base_pts_us: None,
                     last_video_hns: -1,
                     last_audio_hns: -1,
+                    video_pool: MfSamplePool::new(6),
+                    audio_pool: MfSamplePool::new(4),
                     mf_started: true,
                 })
             })();
@@ -306,7 +311,13 @@ impl Mp4HardwareWriter {
         self.last_video_hns = ts_hns;
         let dur_hns = (duration_us.max(1000) as i64).saturating_mul(10);
 
-        self.write_raw_sample(self.video_stream_index, nv12, ts_hns, dur_hns)
+        let sample = self.video_pool.acquire_filled(nv12, ts_hns, dur_hns)?;
+        unsafe {
+            self.writer
+                .WriteSample(self.video_stream_index, &sample)
+                .map_err(|e| EncodeError::MediaFoundation(format!("WriteSample(video): {e}")))?;
+        }
+        Ok(())
     }
 
     /// Writes a single 16-bit LE stereo PCM audio buffer into the AAC encoder stream.
@@ -326,49 +337,13 @@ impl Mp4HardwareWriter {
         self.last_audio_hns = ts_hns;
         let dur_hns = (duration_us.max(1000) as i64).saturating_mul(10);
 
-        self.write_raw_sample(self.audio_stream_index, pcm_bytes, ts_hns, dur_hns)
-    }
-
-    fn write_raw_sample(
-        &self,
-        stream_index: u32,
-        bytes: &[u8],
-        ts_hns: i64,
-        dur_hns: i64,
-    ) -> Result<(), EncodeError> {
+        let sample = self.audio_pool.acquire_filled(pcm_bytes, ts_hns, dur_hns)?;
         unsafe {
-            let mem_buf = MFCreateMemoryBuffer(bytes.len() as u32)
-                .map_err(|e| EncodeError::MediaFoundation(format!("MFCreateMemoryBuffer: {e}")))?;
-
-            let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-            mem_buf
-                .Lock(&mut dst_ptr, None, None)
-                .map_err(|e| EncodeError::MediaFoundation(format!("Lock: {e}")))?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len());
-            mem_buf
-                .Unlock()
-                .map_err(|e| EncodeError::MediaFoundation(format!("Unlock: {e}")))?;
-            mem_buf
-                .SetCurrentLength(bytes.len() as u32)
-                .map_err(|e| EncodeError::MediaFoundation(format!("SetCurrentLength: {e}")))?;
-
-            let sample = MFCreateSample()
-                .map_err(|e| EncodeError::MediaFoundation(format!("MFCreateSample: {e}")))?;
-            sample
-                .AddBuffer(&mem_buf)
-                .map_err(|e| EncodeError::MediaFoundation(format!("AddBuffer: {e}")))?;
-            sample
-                .SetSampleTime(ts_hns)
-                .map_err(|e| EncodeError::MediaFoundation(format!("SetSampleTime: {e}")))?;
-            sample
-                .SetSampleDuration(dur_hns)
-                .map_err(|e| EncodeError::MediaFoundation(format!("SetSampleDuration: {e}")))?;
-
             self.writer
-                .WriteSample(stream_index, &sample)
-                .map_err(|e| EncodeError::MediaFoundation(format!("WriteSample: {e}")))?;
-            Ok(())
+                .WriteSample(self.audio_stream_index, &sample)
+                .map_err(|e| EncodeError::MediaFoundation(format!("WriteSample(audio): {e}")))?;
         }
+        Ok(())
     }
 
     /// Flushes encoders and writes the final `.mp4` `moov` index so the file is playable.

@@ -244,6 +244,7 @@ pub struct RustCastApp {
     dragging_layer: bool,
     canvas_drag_mode: CanvasDragMode,
     canvas_drag_aspect: f32,
+    canvas_drag_start_transform: Option<LayerTransform>,
     next_id: u64,
 
     // Add Source modal/popup state + async visual preview thumbnails + Web Extension URL importer
@@ -302,6 +303,8 @@ pub struct RustCastApp {
     show_hud_popover: bool,
     hud_popover_anchor: Pos2,
     hud_popover_spring: Spring1D,
+    locked_reject_spring: Spring1D,
+    toast_spring: Spring1D,
 
     // Shared A/V Master Clock & Live Real-Time WASAPI Audio Mixer
     audio_mixer: Option<AudioMixer>,
@@ -736,6 +739,7 @@ impl RustCastApp {
             dragging_layer: false,
             canvas_drag_mode: CanvasDragMode::None,
             canvas_drag_aspect: 16.0 / 9.0,
+            canvas_drag_start_transform: None,
             next_id,
             show_add_source_modal: false,
             add_source_tab: AddSourceTab::Capture,
@@ -823,6 +827,8 @@ impl RustCastApp {
             show_hud_popover: false,
             hud_popover_anchor: Pos2::new(660.0, 46.0),
             hud_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
+            locked_reject_spring: Spring1D::new(0.0, SpringConfig::bounce()),
+            toast_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             audio_mixer,
             master_meter: 0.0,
             output_devices,
@@ -859,7 +865,7 @@ impl RustCastApp {
             chat_messages: vec![UnifiedChatMessage {
                 platform: ChatPlatform::System,
                 author: "VantaCast".to_owned(),
-                author_rgb: [34, 211, 238],
+                author_rgb: [245, 245, 247],
                 badges: Vec::new(),
                 body: "Unified Twitch + TikTok + YouTube + Kick live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
             }],
@@ -1120,6 +1126,7 @@ impl RustCastApp {
         // Only lock during active live stream or MP4 recording; if only Save Last 30s is armed,
         // seamlessly restart the 30s clip buffer at the new resolution!
         if self.is_streaming() || self.recording_session.is_some() {
+            self.locked_reject_spring.kick(14.0, self.reduced_motion);
             self.toast("Stop active Stream or Recording before changing resolution");
             return;
         }
@@ -1198,6 +1205,7 @@ impl RustCastApp {
             return;
         }
         if self.is_output_active() {
+            self.locked_reject_spring.kick(14.0, self.reduced_motion);
             self.toast("Stop Streaming / Recording / Save Last 30s before changing resolution");
             return;
         }
@@ -1236,6 +1244,7 @@ impl RustCastApp {
             return;
         }
         if self.is_output_active() {
+            self.locked_reject_spring.kick(14.0, self.reduced_motion);
             self.toast("Stop Streaming / Recording / Save Last 30s before changing FPS");
             return;
         }
@@ -1366,7 +1375,7 @@ impl RustCastApp {
 
         if enabled_ready.is_empty() {
             self.open_fast_connect(FastConnectTab::StreamKeys, None);
-            self.toast("Click 'Get Key ->' to open your platform settings, then click 'Paste Key'");
+            self.toast("Click 'Get Key' to open your platform settings, then click 'Paste Key'");
             return;
         }
 
@@ -2325,6 +2334,7 @@ impl RustCastApp {
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+        self.toast_spring.set_target(1.0, self.reduced_motion);
     }
 
     fn open_add_source_modal(&mut self) {
@@ -2390,6 +2400,8 @@ impl RustCastApp {
             || !self.go_live_spring.is_settled()
             || !self.go_live_mode_spring.is_settled()
             || !self.hud_popover_spring.is_settled()
+            || !self.locked_reject_spring.is_settled()
+            || !self.toast_spring.is_settled()
     }
 
     fn spawn_thumbnail_capture(&mut self) {
@@ -2459,6 +2471,7 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     // Brand + clear live status pills (STREAM / REC / CAPTURE / CLIP)
                     icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
                     ui.label(RichText::new("VantaCast").strong().size(15.0).color(theme::INK));
@@ -2668,7 +2681,8 @@ impl RustCastApp {
 
                     let mut monitor_changed = false;
                     egui::ComboBox::from_id_salt("monitor_picker")
-                        .width(210.0)
+                        .width(164.0)
+                        .truncate()
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
                             for (idx, mon) in self.monitors.iter().enumerate() {
@@ -2734,8 +2748,8 @@ impl RustCastApp {
                     if widgets::top_pill_button(
                         ui,
                         IconKind::Sidebar,
-                        "Dual Preview",
-                        is_dual_active.then_some(theme::TIKTOK),
+                        "Dual",
+                        is_dual_active.then_some(theme::ACCENT),
                     )
                     .on_hover_text(
                         "Preview both Twitch (16:9) & TikTok (9:16) screens side-by-side (also auto-shows when live on TikTok)",
@@ -2802,13 +2816,13 @@ impl RustCastApp {
                     let connect_btn = widgets::top_pill_button(
                         ui,
                         IconKind::Globe,
-                        "Connect Channel",
+                        "Connect",
                         if self.show_fast_connect_popover {
                             Some(theme::ACCENT)
                         } else if any_chat_live {
                             Some(theme::OK)
                         } else {
-                            Some(theme::TWITCH)
+                            None
                         },
                     )
                     .on_hover_text(
@@ -2871,7 +2885,7 @@ impl RustCastApp {
                         if widgets::top_pill_button(
                             ui,
                             IconKind::Sidebar,
-                            "Creator Rail",
+                            "Chat Rail",
                             self.show_creator_rail.then_some(theme::ACCENT),
                         )
                         .clicked()
@@ -2881,9 +2895,9 @@ impl RustCastApp {
 
                         // Gaming Mode toggle (0% UI GPU steal)
                         let gm_label = if self.gaming_mode {
-                            "Gaming Mode: On"
+                            "Game Mode: On"
                         } else {
-                            "Gaming Mode: Off"
+                            "Game Mode"
                         };
                         if widgets::top_pill_button(
                             ui,
@@ -3373,8 +3387,8 @@ impl RustCastApp {
     fn draw_obs_bottom_docks(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("obs_docks")
             .resizable(true)
-            .default_size(242.0)
-            .size_range(205.0..=340.0)
+            .default_size(258.0)
+            .size_range(215.0..=350.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -3518,12 +3532,7 @@ impl RustCastApp {
                                             .size(11.0)
                                             .color(theme::MUTED),
                                     );
-                                    let active_tag_col = if self.active_canvas == CanvasTarget::Vertical
-                                    {
-                                        theme::TIKTOK
-                                    } else {
-                                        theme::TWITCH
-                                    };
+                                    let active_tag_col = theme::INK;
                                     ui.label(
                                         RichText::new(self.active_canvas.short_label())
                                             .monospace()
@@ -3810,6 +3819,7 @@ impl RustCastApp {
                                                 };
                                                 egui::ComboBox::from_id_salt(("audio_dev", track.id))
                                                     .width(combo_w)
+                                                    .truncate()
                                                     .selected_text(
                                                         RichText::new(selected_label)
                                                             .size(11.0)
@@ -4126,7 +4136,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, scrim_alpha),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, scrim_alpha),
                 );
                 if interactive && resp.clicked() {
                     backdrop_dismissed = true;
@@ -4179,7 +4189,7 @@ impl RustCastApp {
                 egui::Frame::new()
                     .fill(sheet_fill)
                     .stroke(Stroke::new(1.0, sheet_border))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(12))
                     .shadow(egui::Shadow {
                         offset: [0, 12],
                         blur: 30,
@@ -5090,7 +5100,7 @@ impl RustCastApp {
                                                 if let Some(url) =
                                                     connect::platform_stream_key_url(target.platform)
                                                     && ui
-                                                        .button("Get Key ->")
+                                                        .button("Get Key")
                                                         .on_hover_text(format!(
                                                             "Open {} Stream Key settings in your browser",
                                                             target.name
@@ -5232,7 +5242,7 @@ impl RustCastApp {
                                         }
                                     }
                                     if ui
-                                        .small_button("Get Auth ->")
+                                        .small_button("Get Auth")
                                         .on_hover_text(
                                             "Opens twitchtokengenerator.com — pick 'Bot Chat Token', copy Access Token, then click Paste",
                                         )
@@ -5598,7 +5608,7 @@ impl RustCastApp {
                                 egui::Button::new(
                                     RichText::new("Confirm & Connect")
                                         .strong()
-                                        .color(Color32::from_rgb(5, 7, 10)),
+                                        .color(theme::INK_ON_WHITE),
                                 )
                                 .fill(theme::ACCENT),
                             )
@@ -5826,6 +5836,12 @@ impl RustCastApp {
                 if let Some(sr) = selected_unlocked_rect {
                     self.canvas_drag_aspect = (sr.width() / sr.height().max(1.0)).clamp(0.1, 10.0);
                 }
+                if let Some(sel_id) = self.selected_layer_id
+                    && let Some(scene) = self.scenes.get(self.active_scene)
+                    && let Some(layer) = scene.layers.iter().find(|l| l.id == sel_id)
+                {
+                    self.canvas_drag_start_transform = Some(layer.transform_for(target));
+                }
                 self.canvas_drag_mode = handle_mode;
                 self.dragging_layer = true;
             } else {
@@ -5835,10 +5851,38 @@ impl RustCastApp {
                     && let Some(hit_idx) = scene.topmost_draggable_layer_at_for(nx, ny, target)
                 {
                     self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                    self.canvas_drag_start_transform =
+                        Some(scene.layers[hit_idx].transform_for(target));
                     self.canvas_drag_mode = CanvasDragMode::Move;
                     self.dragging_layer = true;
+                } else if let Some(scene) = self.scenes.get(self.active_scene)
+                    && let Some(hit_idx) = scene.topmost_layer_at_for(nx, ny, target)
+                    && scene.layers[hit_idx].locked
+                {
+                    // Apple 1304148941 elastic rejection bounce when attempting to drag a locked source
+                    self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                    self.locked_reject_spring.kick(14.0, self.reduced_motion);
+                    self.toast("Source is locked — click Unlock to move or reshape");
                 }
             }
+        }
+
+        // Apple 1501999678 direct-manipulation cancellation: Escape restores starting transform
+        if self.dragging_layer
+            && self.active_canvas == target
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            if let (Some(orig), Some(sel_id)) =
+                (self.canvas_drag_start_transform.take(), self.selected_layer_id)
+                && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == sel_id)
+            {
+                *layer.transform_mut_for(target) = orig;
+                self.canvas_dirty = true;
+            }
+            self.dragging_layer = false;
+            self.canvas_drag_mode = CanvasDragMode::None;
+            self.toast("Cancelled move — restored previous position");
         }
 
         if canvas_resp.dragged()
@@ -5956,10 +6000,55 @@ impl RustCastApp {
         if canvas_resp.drag_stopped() && self.dragging_layer {
             self.dragging_layer = false;
             self.canvas_drag_mode = CanvasDragMode::None;
+            self.canvas_drag_start_transform = None;
             let _ = self.save_studio_config();
         }
 
-        // Draw crisp selection border + 8 interactive reshape handles on the active canvas
+        // Keyboard arrow nudge alternative when canvas is active & no modal/text input has focus (AI.md Accessibility)
+        let modal_open = self.show_add_source_modal
+            || self.show_settings_modal
+            || self.show_go_live_modal
+            || self.show_fast_connect_popover
+            || self.show_output_popover
+            || self.show_framing_popover
+            || self.show_hud_popover
+            || self.show_tikfinity_confirm_modal;
+        if is_active && !modal_open && !ui.ctx().egui_wants_keyboard_input() {
+            let (nx_step, ny_step) = ui.input(|i| {
+                let step = if i.modifiers.shift { 0.0025 } else { 0.01 };
+                let mut dx = 0.0f32;
+                let mut dy = 0.0f32;
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    dx -= step;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    dx += step;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    dy -= step;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    dy += step;
+                }
+                (dx, dy)
+            });
+            if (nx_step != 0.0 || ny_step != 0.0)
+                && let Some(sel_id) = self.selected_layer_id
+                && let Some(scene) = self.scenes.get_mut(self.active_scene)
+                && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == sel_id)
+            {
+                if layer.locked {
+                    self.locked_reject_spring.kick(14.0, self.reduced_motion);
+                    self.toast("Source is locked — click Unlock to nudge");
+                } else {
+                    layer.transform_mut_for(target).translate(nx_step, ny_step);
+                    self.canvas_dirty = true;
+                    let _ = self.save_studio_config();
+                }
+            }
+        }
+
+        // Draw crisp Apple 1501999678 monochrome selection frame + curved corner L-brackets + 4 edge pills
         if is_active
             && let Some(sel_id) = self.selected_layer_id
             && let Some(scene) = self.scenes.get(self.active_scene)
@@ -5969,9 +6058,14 @@ impl RustCastApp {
                 .find(|l| l.id == sel_id && l.visible_for(target))
         {
             let t = layer.transform_for(target);
+            let bounce_dx = if layer.locked {
+                self.locked_reject_spring.value * 4.5
+            } else {
+                0.0
+            };
             let raw_r = Rect::from_min_size(
                 Pos2::new(
-                    canvas_rect.left() + t.x * canvas_rect.width(),
+                    canvas_rect.left() + t.x * canvas_rect.width() + bounce_dx,
                     canvas_rect.top() + t.y * canvas_rect.height(),
                 ),
                 egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
@@ -5983,32 +6077,90 @@ impl RustCastApp {
                 } else {
                     theme::ACCENT
                 };
-                ui.painter().rect_stroke(
+                let p = ui.painter();
+                p.rect_stroke(
                     r,
-                    2.0,
-                    Stroke::new(1.5, col),
+                    4.0,
+                    Stroke::new(1.25, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 210)),
                     StrokeKind::Inside,
                 );
-                // 8 free-form reshape handles (4 corners + 4 edge midpoints) when unlocked!
                 if !layer.locked {
-                    let handle_pts = [
-                        r.left_top(),
-                        Pos2::new(r.center().x, r.top()),
-                        r.right_top(),
-                        Pos2::new(r.right(), r.center().y),
-                        r.right_bottom(),
-                        Pos2::new(r.center().x, r.bottom()),
-                        r.left_bottom(),
-                        Pos2::new(r.left(), r.center().y),
+                    // 4 Apple-style curved L-bracket corner resize grips (1501999678)
+                    let arm = (r.width().min(r.height()) * 0.14).clamp(8.0, 16.0);
+                    let grip_stroke = Stroke::new(2.6, col);
+                    let shadow_stroke = Stroke::new(4.2, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
+                    let corners: [[Pos2; 3]; 4] = [
+                        [
+                            Pos2::new(r.left(), r.top() + arm),
+                            r.left_top(),
+                            Pos2::new(r.left() + arm, r.top()),
+                        ],
+                        [
+                            Pos2::new(r.right() - arm, r.top()),
+                            r.right_top(),
+                            Pos2::new(r.right(), r.top() + arm),
+                        ],
+                        [
+                            Pos2::new(r.right(), r.bottom() - arm),
+                            r.right_bottom(),
+                            Pos2::new(r.right() - arm, r.bottom()),
+                        ],
+                        [
+                            Pos2::new(r.left() + arm, r.bottom()),
+                            r.left_bottom(),
+                            Pos2::new(r.left(), r.bottom() - arm),
+                        ],
                     ];
-                    for hp in handle_pts {
-                        let hr = Rect::from_center_size(hp, egui::vec2(8.0, 8.0));
-                        ui.painter().rect_filled(hr, CornerRadius::same(2), col);
-                        ui.painter().rect_stroke(
-                            hr,
-                            CornerRadius::same(2),
+                    for pts in corners {
+                        p.line(pts.to_vec(), shadow_stroke);
+                        p.line(pts.to_vec(), grip_stroke);
+                    }
+                    // 4 sleek edge pill grips for independent width/height reshaping
+                    let edge_pills = [
+                        Rect::from_center_size(Pos2::new(r.center().x, r.top()), egui::vec2(18.0, 4.5)),
+                        Rect::from_center_size(Pos2::new(r.center().x, r.bottom()), egui::vec2(18.0, 4.5)),
+                        Rect::from_center_size(Pos2::new(r.left(), r.center().y), egui::vec2(4.5, 18.0)),
+                        Rect::from_center_size(Pos2::new(r.right(), r.center().y), egui::vec2(4.5, 18.0)),
+                    ];
+                    for pill in edge_pills {
+                        p.rect_filled(pill, CornerRadius::same(3), col);
+                        p.rect_stroke(
+                            pill,
+                            CornerRadius::same(3),
                             Stroke::new(1.0, theme::BG_DEEP),
                             StrokeKind::Outside,
+                        );
+                    }
+
+                    // Live floating dimension badge during active drag/reshape
+                    if self.dragging_layer {
+                        let px_w = (t.width * dim[0] as f32).round() as i32;
+                        let px_h = (t.height * dim[1] as f32).round() as i32;
+                        let badge_txt = format!("{px_w} x {px_h}");
+                        let badge_rect = Rect::from_center_size(
+                            Pos2::new(
+                                r.center().x.clamp(canvas_rect.left() + 56.0, canvas_rect.right() - 56.0),
+                                (r.top() + 18.0).clamp(canvas_rect.top() + 14.0, canvas_rect.bottom() - 14.0),
+                            ),
+                            egui::vec2(96.0, 22.0),
+                        );
+                        p.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(11, 11, 13, 235),
+                        );
+                        p.rect_stroke(
+                            badge_rect,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0, theme::LINE_STRONG),
+                            StrokeKind::Inside,
+                        );
+                        p.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            badge_txt,
+                            egui::FontId::monospace(10.5),
+                            theme::INK,
                         );
                     }
                 }
@@ -6078,7 +6230,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, (90.0 * anim_t) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * anim_t) as u8),
                 );
                 if interactive && resp.clicked() {
                     dismiss = true;
@@ -6226,14 +6378,14 @@ impl RustCastApp {
                             });
                         });
 
-                        // Stretched-Res (e.g. 1440x1080 4:3 -> 1920x1080 16:9) 1-Click Fix — always available!
+                        // Stretched-Res (e.g. 1440x1080 4:3 to 1920x1080 16:9) 1-Click Fix — always available!
                         ui.add_space(6.0);
                         let is_stretched = self.active_scene_capture_is_stretched();
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(
                                     is_stretched,
-                                    "Stretch Game to Fill 16:9 (1440x1080 -> 1920x1080)",
+                                    "Stretch Game to Fill 16:9 (1440x1080 to 1920x1080)",
                                 )
                                 .on_hover_text(
                                     "Stretches 4:3 game/monitor capture cleanly to fill 1920x1080 with zero black bars and zero top/bottom HUD cropping",
@@ -6425,7 +6577,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, (70.0 * anim_t) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 * anim_t) as u8),
                 );
                 if interactive && resp.clicked() {
                     dismiss = true;
@@ -6708,7 +6860,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, (110.0 * anim_t) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * anim_t) as u8),
                 );
                 if can_dismiss_scrim && resp.clicked() {
                     dismiss = true;
@@ -6907,7 +7059,7 @@ impl RustCastApp {
                                                     .color(theme::MUTED),
                                             );
                                             if ui
-                                                .small_button("Get Twitch Auth ->")
+                                                .small_button("Get Twitch Auth")
                                                 .on_hover_text(
                                                     "Opens twitchtokengenerator.com — select 'Bot Chat Token', copy Access Token, then click Paste Token",
                                                 )
@@ -6963,7 +7115,7 @@ impl RustCastApp {
                                                     }
                                                 } else {
                                                     toast_msg = Some(
-                                                        "Clipboard empty — click Get Twitch Auth -> first"
+                                                        "Clipboard empty — click Get Twitch Auth first"
                                                             .to_owned(),
                                                     );
                                                 }
@@ -7185,7 +7337,7 @@ impl RustCastApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
-                                            "Click 'Get Key ->' to jump straight to your platform's Stream Key page, copy it, then click 'Paste Key'.",
+                                            "Click 'Get Key' to open your platform's Stream Key page, copy it, then click 'Paste Key'.",
                                         )
                                         .size(11.0)
                                         .color(theme::MUTED),
@@ -7262,7 +7414,7 @@ impl RustCastApp {
                                                                 target.platform,
                                                             )
                                                             && ui
-                                                                .small_button("Get Key ->")
+                                                                .small_button("Get Key")
                                                                 .on_hover_text(format!(
                                                                     "Open {} Stream Key dashboard directly",
                                                                     target.name
@@ -7308,7 +7460,7 @@ impl RustCastApp {
                                                                 ));
                                                             } else {
                                                                 toast_msg = Some(
-                                                                    "Clipboard empty — click Get Key -> and copy your stream key"
+                                                                    "Clipboard empty — click Get Key and copy your stream key"
                                                                         .to_owned(),
                                                                 );
                                                             }
@@ -7422,7 +7574,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, (165.0 * anim_t) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (175.0 * anim_t) as u8),
                 );
                 if can_dismiss_scrim && resp.clicked() {
                     dismiss = true;
@@ -7765,15 +7917,15 @@ impl RustCastApp {
                                                             );
                                                         } else {
                                                             toast_msg = Some(
-                                                                "Clipboard empty — click Get Twitch Auth -> first"
+                                                                "Clipboard empty — click Get Twitch Auth first"
                                                                     .to_owned(),
                                                             );
                                                         }
                                                     }
                                                     if ui
-                                                        .small_button("Get Twitch Auth ->")
+                                                        .small_button("Get Twitch Auth")
                                                         .on_hover_text(
-                                                            "On twitchtokengenerator.com, choose Custom Scope Token -> check 'channel:manage:broadcast' (+ chat:read/edit) -> copy Access Token -> Paste Token",
+                                                            "On twitchtokengenerator.com, choose Custom Scope Token, check 'channel:manage:broadcast' (+ chat:read/edit), copy Access Token, then click Paste Token",
                                                         )
                                                         .clicked()
                                                     {
@@ -7953,7 +8105,7 @@ impl RustCastApp {
                                                                 target.platform,
                                                             )
                                                             && ui
-                                                                .small_button("Edit Info ->")
+                                                                .small_button("Edit Info")
                                                                 .on_hover_text(format!(
                                                                     "Copy your Title & open {} dashboard to verify title/genre",
                                                                     target.name
@@ -8002,7 +8154,7 @@ impl RustCastApp {
                                                                     target.platform,
                                                                 )
                                                                 && ui
-                                                                    .small_button("Get Key ->")
+                                                                    .small_button("Get Key")
                                                                     .clicked()
                                                             {
                                                                 let _ = connect::open_url_in_browser(
@@ -8108,7 +8260,7 @@ impl RustCastApp {
                                             if ui
                                                 .selectable_label(
                                                     is_stretched,
-                                                    "Stretch 4:3 -> 16:9",
+                                                    "Stretch 4:3 to 16:9",
                                                 )
                                                 .on_hover_text(
                                                     "Stretch 1440x1080 game cleanly across 1920x1080 with no crop or black bars",
@@ -8214,7 +8366,7 @@ impl RustCastApp {
                                         egui::Button::new(
                                             RichText::new(go_label)
                                                 .strong()
-                                                .color(Color32::from_rgb(5, 7, 10)),
+                                                .color(theme::INK_ON_WHITE),
                                         )
                                         .fill(if ready_count > 0 {
                                             theme::ACCENT
@@ -8278,7 +8430,7 @@ impl RustCastApp {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(4, 6, 10, (90.0 * anim_t) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * anim_t) as u8),
                 );
                 if interactive && resp.clicked() {
                     dismiss = true;
@@ -8584,14 +8736,10 @@ impl RustCastApp {
                     egui::Frame::new()
                         .fill(theme::SURFACE)
                         .stroke(Stroke::new(1.0, theme::LINE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let screen_col = match active_target {
-                                    CanvasTarget::Landscape => theme::TWITCH,
-                                    CanvasTarget::Vertical => theme::TIKTOK,
-                                };
                                 ui.label(
                                     RichText::new(format!(
                                         "[{}] {}",
@@ -8600,7 +8748,7 @@ impl RustCastApp {
                                     ))
                                     .monospace()
                                     .size(11.5)
-                                    .color(if layer.locked { theme::WARN } else { screen_col }),
+                                    .color(if layer.locked { theme::WARN } else { theme::INK }),
                                 );
 
                                 // Quick Lock / Unlock button right in the inspector
@@ -8897,7 +9045,7 @@ impl RustCastApp {
                     }
                 }
 
-                // Native test alert overlay
+                // Native test alert overlay (obsidian monochrome pill)
                 if let Some(until) = self.alert_until {
                     if Instant::now() < until {
                         let rect = ui.max_rect();
@@ -8906,12 +9054,12 @@ impl RustCastApp {
                             Rect::from_min_size(banner_pos, egui::vec2(250.0, 32.0));
                         ui.painter().rect_filled(
                             banner_rect,
-                            6.0,
-                            Color32::from_rgba_unmultiplied(10, 14, 20, 235),
+                            8.0,
+                            Color32::from_rgba_unmultiplied(14, 14, 17, 242),
                         );
                         ui.painter().rect_stroke(
                             banner_rect,
-                            6.0,
+                            8.0,
                             Stroke::new(1.0, theme::ACCENT),
                             StrokeKind::Inside,
                         );
@@ -8927,26 +9075,32 @@ impl RustCastApp {
                     }
                 }
 
-                // Bottom confirmation toast (highlighted emerald when saved)
+                // Bottom sliding confirmation tooltip (Apple 1304148941 monochrome pill)
                 if let Some((msg, until)) = &self.status_toast {
                     if Instant::now() < *until {
+                        let t_anim = self.toast_spring.value.clamp(0.0, 1.0);
+                        let slide_y = if self.reduced_motion {
+                            0.0
+                        } else {
+                            (1.0 - t_anim) * 14.0
+                        };
                         let rect = ui.max_rect();
                         let is_saved = msg.starts_with("Saved");
-                        let border_col = if is_saved { theme::OK } else { theme::ACCENT };
-                        let toast_w = (msg.len() as f32 * 7.2 + 36.0).clamp(280.0, 480.0);
+                        let border_col = if is_saved { theme::OK } else { theme::LINE_STRONG };
+                        let toast_w = (msg.len() as f32 * 7.2 + 36.0).clamp(280.0, 500.0);
                         let toast_rect = Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.bottom() - 24.0),
+                            egui::pos2(rect.center().x, rect.bottom() - 24.0 + slide_y),
                             egui::vec2(toast_w, 30.0),
                         );
                         ui.painter().rect_filled(
                             toast_rect,
-                            6.0,
-                            Color32::from_rgba_unmultiplied(12, 16, 22, 245),
+                            10.0,
+                            Color32::from_rgba_unmultiplied(14, 14, 17, (245.0 * t_anim) as u8),
                         );
                         ui.painter().rect_stroke(
                             toast_rect,
-                            6.0,
-                            Stroke::new(1.2, border_col),
+                            10.0,
+                            Stroke::new(1.0, border_col),
                             StrokeKind::Inside,
                         );
                         ui.painter().text(
@@ -8958,6 +9112,7 @@ impl RustCastApp {
                         );
                     } else {
                         self.status_toast = None;
+                        self.toast_spring.set_target(0.0, self.reduced_motion);
                     }
                 }
             });
@@ -9012,6 +9167,8 @@ impl eframe::App for RustCastApp {
             self.go_live_spring.step(dt_secs, rm);
             self.go_live_mode_spring.step(dt_secs, rm);
             self.hud_popover_spring.step(dt_secs, rm);
+            self.locked_reject_spring.step(dt_secs, rm);
+            self.toast_spring.step(dt_secs, rm);
         }
         if !eff_gaming
             && let Some(mixer) = &self.audio_mixer

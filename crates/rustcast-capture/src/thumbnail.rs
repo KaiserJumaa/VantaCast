@@ -103,7 +103,7 @@ pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<ThumbnailImage> {
         }
         let src_w = rect.right - rect.left;
         let src_h = rect.bottom - rect.top;
-        if src_w < 16 || src_h < 16 {
+        if !(16..=8192).contains(&src_w) || !(16..=8192).contains(&src_h) {
             return None;
         }
 

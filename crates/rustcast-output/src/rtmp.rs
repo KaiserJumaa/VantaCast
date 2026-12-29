@@ -19,9 +19,9 @@ use rml_rtmp::sessions::{
 use rml_rtmp::time::RtmpTimestamp;
 use rustcast_core::{CanvasTarget, MixedAudioPacket};
 use rustcast_encode::{
-    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc,
+    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into,
     build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
-    rgba_to_nv12,
+    lower_current_thread_priority, rgba_to_nv12,
 };
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -570,6 +570,7 @@ impl MultiStreamSession {
             let handle = thread::Builder::new()
                 .name(worker_name)
                 .spawn(move || {
+                    lower_current_thread_priority();
                     run_rtmp_target_loop(
                         endpoint,
                         meta_bg,
@@ -636,6 +637,7 @@ impl MultiStreamSession {
                 let frame_dur_us = 1_000_000u64 / (config.fps.max(1) as u64);
                 let mut nv12_buf = Vec::new();
                 let mut pcm_buf = Vec::new();
+                let mut avcc_scratch = Vec::with_capacity(128 * 1024);
                 let mut base_pts_us: Option<u64> = None;
                 let mut last_avc_seq: Option<Bytes> = None;
                 let mut delay_fifo = DelayPacketQueue::new(delay_secs);
@@ -733,12 +735,12 @@ impl MultiStreamSession {
                                         );
                                     }
 
-                                    let avcc = annex_b_to_avcc(&epkt.annex_b);
-                                    if avcc.is_empty() {
+                                    annex_b_to_avcc_into(&epkt.annex_b, &mut avcc_scratch);
+                                    if avcc_scratch.is_empty() {
                                         continue;
                                     }
                                     let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
-                                    let flv = build_flv_video_frame(&avcc, epkt.is_keyframe);
+                                    let flv = build_flv_video_frame(&avcc_scratch, epkt.is_keyframe);
                                     emit_or_queue(
                                         &mut delay_fifo,
                                         now,

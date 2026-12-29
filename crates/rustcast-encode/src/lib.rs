@@ -5,11 +5,12 @@ pub mod convert;
 pub mod h264;
 pub mod live_encoder;
 pub mod mf_writer;
+pub mod sample_pool;
 
 pub use convert::{f32_pcm_to_i16_le, pack_u64, rgba_to_nv12};
 pub use h264::{
-    annex_b_to_avcc, build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps,
-    is_keyframe_annex_b, parse_annex_b_nals,
+    annex_b_to_avcc, annex_b_to_avcc_into, build_aac_audio_specific_config,
+    build_avc_decoder_config, extract_sps_pps, is_keyframe_annex_b, parse_annex_b_nals,
 };
 pub use live_encoder::{EncodedAudioPacket, EncodedVideoPacket, LiveAacEncoder, LiveH264Encoder};
 pub use mf_writer::{Mp4EncoderConfig, Mp4HardwareWriter, detect_hardware_h264_encoder};

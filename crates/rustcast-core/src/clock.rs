@@ -1,8 +1,10 @@
 //! Shared monotonic A/V master clock and synchronized mixed audio packet types.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Synchronized stereo f32 PCM packet produced by the real-time audio mixer.
+/// Uses `Arc<[f32]>` so multi-sink fanout (stream + recording + Save Last 30s) is zero-copy.
 #[derive(Debug, Clone)]
 pub struct MixedAudioPacket {
     /// Presentation timestamp in microseconds since [`MasterClock`] origin.
@@ -10,7 +12,7 @@ pub struct MixedAudioPacket {
     pub sample_rate: u32,
     pub channels: u16,
     /// Interleaved stereo f32 PCM samples (`[-1.0, 1.0]`).
-    pub samples: Vec<f32>,
+    pub samples: Arc<[f32]>,
 }
 
 /// Single monotonic clock shared between video capture, audio mixing, and encoding

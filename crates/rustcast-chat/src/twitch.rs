@@ -577,7 +577,7 @@ pub fn sync_twitch_broadcast_info(
 
         if !val_resp.status().is_success() {
             return Err(format!(
-                "Twitch auth token invalid or expired (HTTP {}). Click 'Get Twitch Auth ->' to generate a fresh token.",
+                "Twitch auth token invalid or expired (HTTP {}). Click 'Get Twitch Auth' to generate a fresh token.",
                 val_resp.status().as_u16()
             ));
         }
@@ -613,7 +613,7 @@ pub fn sync_twitch_broadcast_info(
             .unwrap_or(false);
         if !has_scope {
             return Err(
-                "Token needs 'channel:manage:broadcast'. On twitchtokengenerator.com, pick Custom Scope Token -> check 'channel:manage:broadcast' -> Paste Token."
+                "Token needs 'channel:manage:broadcast'. On twitchtokengenerator.com, pick Custom Scope Token, check 'channel:manage:broadcast', then click Paste Token."
                     .to_owned(),
             );
         }
