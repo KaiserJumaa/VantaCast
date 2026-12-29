@@ -39,6 +39,11 @@ use std::time::{Duration, Instant};
 /// Maximum supported built-in anti-stream-snipe delay (5 minutes).
 pub const MAX_STREAM_DELAY_SECS: u32 = 300;
 
+/// Special local-only ingest URL for Private Test Stream benchmarking:
+/// runs the exact full hardware GPU-Direct VPE + NVENC + AAC + FLV pipeline without
+/// broadcasting publicly, notifying followers, or creating VODs.
+pub const PRIVATE_TEST_INGEST_URL: &str = "loopback://private-test";
+
 /// Supported RTMP/RTMPS streaming platforms with built-in ingest presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamPlatform {
@@ -159,9 +164,24 @@ pub struct ParsedRtmpEndpoint {
 }
 
 /// Parses an RTMP or RTMPS ingest URL + stream key into host, port, app, and tcUrl.
+/// Also accepts [`PRIVATE_TEST_INGEST_URL`] for zero-VOD private performance benchmarking.
 pub fn parse_rtmp_url(ingest_url: &str, stream_key: &str) -> Result<ParsedRtmpEndpoint, OutputError> {
     let url = ingest_url.trim().trim_end_matches('/');
     let key = stream_key.trim();
+    if url.eq_ignore_ascii_case(PRIVATE_TEST_INGEST_URL) {
+        return Ok(ParsedRtmpEndpoint {
+            tls: false,
+            host: "private-test".to_owned(),
+            port: 0,
+            app: "loopback".to_owned(),
+            stream_key: if key.is_empty() {
+                "private-benchmark".to_owned()
+            } else {
+                key.to_owned()
+            },
+            tc_url: PRIVATE_TEST_INGEST_URL.to_owned(),
+        });
+    }
     if key.is_empty() {
         return Err(OutputError::Rtmp("stream key cannot be empty".to_owned()));
     }
@@ -1609,6 +1629,11 @@ fn run_rtmp_target_loop(
         }
     }
 
+    if ep.port == 0 && ep.host == "private-test" {
+        run_private_test_sink_loop(&rx, &stop_flag, &shared);
+        return;
+    }
+
     while !stop_flag.load(Ordering::Acquire) {
         shared.set_state(TargetState::Connecting);
         shared
@@ -1652,6 +1677,52 @@ fn run_rtmp_target_loop(
         }
     }
 
+    shared.set_state(TargetState::Idle);
+}
+
+/// Private Test Stream sink: drains 100% real hardware-encoded H.264 + AAC FLV packets and
+/// computes exact live bitrate & frame telemetry without opening any external socket or creating VODs.
+fn run_private_test_sink_loop(
+    rx: &Receiver<FanoutPacket>,
+    stop_flag: &Arc<AtomicBool>,
+    shared: &Arc<TargetSharedState>,
+) {
+    shared.set_state(TargetState::Live);
+    let mut window_bytes: u64 = 0;
+    let mut window_start = Instant::now();
+
+    while !stop_flag.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(pkt) => {
+                let len = match &pkt {
+                    FanoutPacket::VideoSeqHeader(b) | FanoutPacket::AudioSeqHeader(b) => {
+                        b.len() as u64
+                    }
+                    FanoutPacket::Video { flv_data, .. } => {
+                        shared.video_frames_sent.fetch_add(1, Ordering::Relaxed);
+                        flv_data.len() as u64
+                    }
+                    FanoutPacket::Audio { flv_data, .. } => flv_data.len() as u64,
+                };
+                shared.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                window_bytes += len;
+                let elapsed = window_start.elapsed().as_secs_f64();
+                if elapsed >= 0.5 {
+                    let kbps = (window_bytes as f64 * 8.0) / (elapsed * 1000.0);
+                    shared
+                        .bitrate_kbps_bits
+                        .store(kbps.to_bits(), Ordering::Relaxed);
+                    window_bytes = 0;
+                    window_start = Instant::now();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    shared
+        .bitrate_kbps_bits
+        .store(0.0f64.to_bits(), Ordering::Relaxed);
     shared.set_state(TargetState::Idle);
 }
 
@@ -2045,6 +2116,11 @@ mod tests {
         assert_eq!(custom.port, 1936);
         assert_eq!(custom.app, "custom/live");
         assert_eq!(custom.tc_url, "rtmp://127.0.0.1:1936/custom/live");
+
+        let test_ep = parse_rtmp_url(PRIVATE_TEST_INGEST_URL, "").unwrap();
+        assert_eq!(test_ep.host, "private-test");
+        assert_eq!(test_ep.port, 0);
+        assert_eq!(test_ep.tc_url, PRIVATE_TEST_INGEST_URL);
     }
 
     #[test]

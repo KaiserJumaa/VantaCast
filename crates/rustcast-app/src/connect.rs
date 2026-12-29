@@ -118,6 +118,56 @@ pub fn sanitize_pasted_secret(raw: &str) -> Option<String> {
     }
 }
 
+/// Opens the native Windows File Explorer picker filtered to supported image formats
+/// (`PNG`, `JPG`, `JPEG`, `WEBP`, `BMP`) without changing the current working directory.
+///
+/// Run on a background worker thread so the studio UI and active streams never block.
+pub fn pick_image_file_dialog() -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    // Double-null-terminated Win32 filter pairs
+    let filter_utf16: Vec<u16> =
+        "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title_utf16: Vec<u16> = "Choose Image Overlay\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter_utf16.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_utf16.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..nul_pos]).trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Returns `true` if `path` has a supported image overlay file extension.
+pub fn is_supported_image_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp"
+    )
+}
+
 /// Normalizes a pasted Twitch Access Token (e.g. from twitchtokengenerator.com) to `oauth:<token>`.
 pub fn normalize_twitch_oauth_token(raw: &str) -> Option<String> {
     let cleaned = sanitize_pasted_secret(raw)?;
@@ -231,5 +281,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recognizes_supported_image_extensions_case_insensitively() {
+        use std::path::Path;
+        assert!(is_supported_image_path(Path::new("logo.png")));
+        assert!(is_supported_image_path(Path::new("C:\\Users\\PC\\PHOTO.JPG")));
+        assert!(is_supported_image_path(Path::new("banner.webp")));
+        assert!(!is_supported_image_path(Path::new("clip.mp4")));
+        assert!(!is_supported_image_path(Path::new("no_extension")));
     }
 }

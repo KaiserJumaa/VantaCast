@@ -52,8 +52,8 @@ use rustcast_extensions::{
     WebOverlayFrame, WebOverlayWorker, launch_live_overlay_window, validate_overlay_url,
 };
 use rustcast_output::{
-    GpuDirectSceneState, MultiStreamSession, RecordingSession, StreamPlatform, StreamTarget,
-    TargetState, make_timestamped_mp4_path,
+    GpuDirectSceneState, MultiStreamSession, PRIVATE_TEST_INGEST_URL, RecordingSession,
+    StreamPlatform, StreamTarget, TargetState, make_timestamped_mp4_path,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -216,6 +216,7 @@ pub struct RustCastApp {
     stream_audio_sink_landscape: Option<u64>,
     stream_session_vertical: Option<MultiStreamSession>,
     stream_audio_sink_vertical: Option<u64>,
+    test_stream_active: bool,
     last_stream_target_states: HashMap<u64, TargetState>,
     last_stream_health_check: Instant,
     show_stream_keys: bool,
@@ -262,6 +263,7 @@ pub struct RustCastApp {
     add_source_return_focus: bool,
     add_source_submitted: bool,
     image_path_draft: String,
+    image_picker_rx: Option<Receiver<(Option<String>, bool)>>,
     ext_name_draft: String,
     ext_url_draft: String,
     ext_width_draft: u32,
@@ -724,6 +726,7 @@ impl RustCastApp {
             stream_audio_sink_landscape: None,
             stream_session_vertical: None,
             stream_audio_sink_vertical: None,
+            test_stream_active: false,
             last_stream_target_states: HashMap::new(),
             last_stream_health_check: Instant::now() - Duration::from_secs(1),
             show_stream_keys: false,
@@ -764,6 +767,7 @@ impl RustCastApp {
             add_source_return_focus: false,
             add_source_submitted: false,
             image_path_draft: String::new(),
+            image_picker_rx: None,
             ext_name_draft: "Valorant Rank Overlay".to_owned(),
             ext_url_draft: String::new(),
             ext_width_draft: 520,
@@ -1747,7 +1751,197 @@ impl RustCastApp {
         }
     }
 
+    fn add_image_overlay_from_path(&mut self, raw_path: String) -> bool {
+        let path_str = raw_path.trim().trim_matches('"').to_owned();
+        if path_str.is_empty() {
+            return false;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let fname = Path::new(&path_str)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Image Overlay")
+            .to_owned();
+
+        if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
+            match comp.load_image_layer_rgba(
+                &state.device,
+                &state.queue,
+                id,
+                Path::new(&path_str),
+            ) {
+                Ok((w, h, rgba)) => {
+                    let upload = GpuOverlayUpload {
+                        layer_id: id,
+                        width: w,
+                        height: h,
+                        rgba,
+                    };
+                    self.push_overlay_to_gpu_streams(&upload);
+                    self.overlay_pixel_cache.insert(id, upload);
+                }
+                Err(err) => {
+                    self.capture_error = Some(err.to_string());
+                    return false;
+                }
+            }
+        }
+
+        let layer = Layer {
+            id,
+            name: fname.clone(),
+            kind: LayerKind::ImageOverlay { path: path_str },
+            transform: LayerTransform::from_box(0.72, 0.05, 0.24, 0.24, 1.0, 0.03),
+            vertical_transform: None,
+            visible: true,
+            visible_vertical: true,
+            locked: false,
+        };
+        if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+            scene.layers.push(layer);
+        }
+        self.selected_layer_id = Some(id);
+        self.image_path_draft.clear();
+        self.canvas_dirty = true;
+        self.sync_scene_captures();
+        self.toast(format!("Added image overlay: {fname}"));
+        true
+    }
+
+    fn spawn_image_file_picker(&mut self, auto_add: bool) {
+        if self.image_picker_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.image_picker_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("rustcast-image-picker".to_owned())
+            .spawn(move || {
+                let picked = connect::pick_image_file_dialog();
+                let _ = tx.send((picked, auto_add));
+            });
+    }
+
+    fn drain_image_file_picker(&mut self) {
+        let mut finished: Option<(Option<String>, bool)> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.image_picker_rx {
+            match rx.try_recv() {
+                Ok(res) => finished = Some(res),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        if finished.is_some() || disconnected {
+            self.image_picker_rx = None;
+        }
+        if let Some((Some(path), auto_add)) = finished {
+            if auto_add {
+                if self.add_image_overlay_from_path(path) {
+                    self.add_source_submitted = true;
+                    self.close_add_source_modal(true);
+                }
+            } else {
+                self.image_path_draft = path;
+            }
+        }
+    }
+
+    fn start_test_stream(&mut self) {
+        if self.is_streaming() {
+            return;
+        }
+        let _ = self.save_studio_config();
+        if !self.capturing_enabled {
+            self.start_capture();
+        }
+
+        let dim = self.landscape_res.dimensions();
+        let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
+        cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
+
+        let test_target = StreamTarget {
+            id: 999_999,
+            platform: StreamPlatform::Custom,
+            name: "Private Test".to_owned(),
+            ingest_url: PRIVATE_TEST_INGEST_URL.to_owned(),
+            stream_key: "private-benchmark".to_owned(),
+            enabled: true,
+            canvas: CanvasTarget::Landscape,
+        };
+        let (mut sink_id, audio_rx) = match &self.audio_mixer {
+            Some(m) => {
+                let (id, rx) = m.attach_sink();
+                (Some(id), Some(rx))
+            }
+            None => (None, None),
+        };
+        let cached_overlays: Vec<GpuOverlayUpload> =
+            self.overlay_pixel_cache.values().cloned().collect();
+        let gpu_scene = self.build_gpu_direct_scene_state(CanvasTarget::Landscape);
+
+        let start_res = match MultiStreamSession::start_gpu_direct(
+            vec![test_target.clone()],
+            cfg,
+            audio_rx,
+            0,
+            self.master_clock,
+            gpu_scene,
+            cached_overlays,
+        ) {
+            Ok(session) => Ok(session),
+            Err(_) => {
+                if let (Some(id), Some(m)) = (sink_id.take(), &self.audio_mixer) {
+                    m.detach_sink(id);
+                }
+                let (fb_sink_id, fb_audio_rx) = match &self.audio_mixer {
+                    Some(m) => {
+                        let (id, rx) = m.attach_sink();
+                        (Some(id), Some(rx))
+                    }
+                    None => (None, None),
+                };
+                sink_id = fb_sink_id;
+                MultiStreamSession::start(vec![test_target], cfg, fb_audio_rx, 0)
+            }
+        };
+
+        match start_res {
+            Ok(session) => {
+                let gpu_direct = session.is_gpu_direct();
+                self.stream_audio_sink_landscape = sink_id;
+                self.stream_session_landscape = Some(session);
+                self.test_stream_active = true;
+                self.sync_capture_pause_state();
+                self.toast(if gpu_direct {
+                    "Private Test Stream active (GPU-Direct, not public, no VOD)"
+                } else {
+                    "Private Test Stream active (not public, no VOD)"
+                });
+                self.push_activity(UnifiedActivityEvent {
+                    platform: ChatPlatform::System,
+                    kind: ActivityKind::System,
+                    user: "Test Stream".to_owned(),
+                    action: format!(
+                        "Private benchmark running ({}x{} @ {}fps · {} kbps · no VOD)",
+                        dim[0], dim[1], self.output_fps, self.stream_bitrate_kbps
+                    ),
+                    age: "now".to_owned(),
+                });
+            }
+            Err(err) => {
+                if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
+                    m.detach_sink(id);
+                }
+                self.capture_error = Some(format!("Private test stream failed: {err}"));
+            }
+        }
+    }
+
     fn stop_stream(&mut self) {
+        let was_test = self.test_stream_active;
+        self.test_stream_active = false;
         if let Some(id) = self.stream_audio_sink_landscape.take()
             && let Some(mixer) = &self.audio_mixer
         {
@@ -1769,12 +1963,21 @@ impl RustCastApp {
         }
         if stopped {
             self.last_stream_target_states.clear();
-            self.toast("Stream ended");
+            self.sync_capture_pause_state();
+            self.toast(if was_test {
+                "Private Test Stream stopped"
+            } else {
+                "Stream ended"
+            });
             self.push_activity(UnifiedActivityEvent {
                 platform: ChatPlatform::System,
                 kind: ActivityKind::System,
-                user: "Stream".to_owned(),
-                action: "Broadcast stopped".to_owned(),
+                user: if was_test { "Test Stream" } else { "Stream" }.to_owned(),
+                action: if was_test {
+                    "Private benchmark stopped".to_owned()
+                } else {
+                    "Broadcast stopped".to_owned()
+                },
                 age: "now".to_owned(),
             });
         }
@@ -3248,8 +3451,9 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let dot_color = if self.is_streaming() || self.recording_session.is_some()
-                    {
+                    let dot_color = if self.test_stream_active {
+                        theme::WARN
+                    } else if self.is_streaming() || self.recording_session.is_some() {
                         theme::LIVE
                     } else if self.is_capturing() {
                         theme::OK
@@ -3270,33 +3474,40 @@ impl RustCastApp {
                                 secs_total = secs_total.max(st.elapsed_secs as u32);
                                 enc_name = st.encoder_name;
                                 for t in st.targets {
-                                    let entry = match &t.state {
-                                        TargetState::Live => format!(
-                                            "{}({}) Live {:.0}k",
-                                            t.platform.short_code(),
-                                            tag,
-                                            t.bitrate_kbps
-                                        ),
-                                        TargetState::BufferingDelay {
-                                            remaining_secs,
-                                            total_secs: _,
-                                        } => format!(
-                                            "{}({}) Delay {}s",
-                                            t.platform.short_code(),
-                                            tag,
-                                            remaining_secs
-                                        ),
-                                        TargetState::Connecting => {
-                                            format!("{}({}) Connecting", t.platform.short_code(), tag)
-                                        }
-                                        TargetState::Reconnecting(_) => {
-                                            format!("{}({}) Retrying", t.platform.short_code(), tag)
-                                        }
-                                        TargetState::Error(_) => {
-                                            format!("{}({}) Error", t.platform.short_code(), tag)
-                                        }
-                                        TargetState::Idle => {
-                                            format!("{}({}) Idle", t.platform.short_code(), tag)
+                                    let entry = if self.test_stream_active {
+                                        format!(
+                                            "Private (No VOD) {:.0}k · {} frames",
+                                            t.bitrate_kbps, t.video_frames_sent
+                                        )
+                                    } else {
+                                        match &t.state {
+                                            TargetState::Live => format!(
+                                                "{}({}) Live {:.0}k",
+                                                t.platform.short_code(),
+                                                tag,
+                                                t.bitrate_kbps
+                                            ),
+                                            TargetState::BufferingDelay {
+                                                remaining_secs,
+                                                total_secs: _,
+                                            } => format!(
+                                                "{}({}) Delay {}s",
+                                                t.platform.short_code(),
+                                                tag,
+                                                remaining_secs
+                                            ),
+                                            TargetState::Connecting => {
+                                                format!("{}({}) Connecting", t.platform.short_code(), tag)
+                                            }
+                                            TargetState::Reconnecting(_) => {
+                                                format!("{}({}) Retrying", t.platform.short_code(), tag)
+                                            }
+                                            TargetState::Error(_) => {
+                                                format!("{}({}) Error", t.platform.short_code(), tag)
+                                            }
+                                            TargetState::Idle => {
+                                                format!("{}({}) Idle", t.platform.short_code(), tag)
+                                            }
                                         }
                                     };
                                     summary.push(entry);
@@ -3305,8 +3516,14 @@ impl RustCastApp {
                         }
                         let mins = secs_total / 60;
                         let secs = secs_total % 60;
+                        let prefix = if self.test_stream_active {
+                            "TEST STREAM"
+                        } else {
+                            "LIVE"
+                        };
                         format!(
-                            "LIVE {:02}:{:02} · {} · {}",
+                            "{} {:02}:{:02} · {} · {}",
+                            prefix,
                             mins,
                             secs,
                             summary.join(" | "),
@@ -4223,9 +4440,9 @@ impl RustCastApp {
                                 ui.separator();
                                 ui.spacing_mut().item_spacing.y = 4.0;
 
-                                // 1. Multi-Stream RTMP/RTMPS (Start Stream / End Stream)
+                                // 1. Multi-Stream RTMP/RTMPS (Start Stream / Private Test Stream / Stop)
                                 let is_streaming = self.is_streaming();
-                                let stream_label = if is_streaming {
+                                if is_streaming {
                                     let mut secs_total = 0u32;
                                     for sess in [
                                         self.stream_session_landscape.as_ref(),
@@ -4237,31 +4454,71 @@ impl RustCastApp {
                                         secs_total =
                                             secs_total.max(sess.stats().elapsed_secs as u32);
                                     }
-                                    format!(
-                                        "End Stream · {:02}:{:02}",
-                                        secs_total / 60,
-                                        secs_total % 60
+                                    let stop_label = if self.test_stream_active {
+                                        format!(
+                                            "Stop Test Stream · {:02}:{:02}",
+                                            secs_total / 60,
+                                            secs_total % 60
+                                        )
+                                    } else {
+                                        format!(
+                                            "End Stream · {:02}:{:02}",
+                                            secs_total / 60,
+                                            secs_total % 60
+                                        )
+                                    };
+                                    if widgets::studio_button(
+                                        ui,
+                                        &stop_label,
+                                        None,
+                                        StudioButtonStyle::Danger,
+                                        25.0,
                                     )
-                                } else {
-                                    "Start Stream".to_owned()
-                                };
-                                if widgets::studio_button(
-                                    ui,
-                                    &stream_label,
-                                    None,
-                                    if is_streaming {
-                                        StudioButtonStyle::Danger
-                                    } else {
-                                        StudioButtonStyle::Primary
-                                    },
-                                    25.0,
-                                )
-                                .clicked()
-                                {
-                                    if is_streaming {
+                                    .clicked()
+                                    {
                                         self.stop_stream();
-                                    } else {
+                                    }
+                                } else {
+                                    let mut open_go_live = false;
+                                    let mut run_private_test = false;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let test_w = 60.0;
+                                        let go_w = (ui.available_width() - test_w - 5.0).max(90.0);
+                                        ui.allocate_ui(egui::vec2(go_w, 25.0), |ui| {
+                                            if widgets::studio_button(
+                                                ui,
+                                                "Start Stream",
+                                                None,
+                                                StudioButtonStyle::Primary,
+                                                25.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_go_live = true;
+                                            }
+                                        });
+                                        ui.allocate_ui(egui::vec2(test_w, 25.0), |ui| {
+                                            if widgets::studio_button(
+                                                ui,
+                                                "Test",
+                                                None,
+                                                StudioButtonStyle::Subtle,
+                                                25.0,
+                                            )
+                                            .on_hover_text(
+                                                "Private Test Stream: runs full GPU-Direct NVENC + audio load to test game FPS & input delay without going public or creating VODs",
+                                            )
+                                            .clicked()
+                                            {
+                                                run_private_test = true;
+                                            }
+                                        });
+                                    });
+                                    if open_go_live {
                                         self.open_go_live_modal();
+                                    } else if run_private_test {
+                                        self.start_test_stream();
                                     }
                                 }
 
@@ -4559,6 +4816,7 @@ impl RustCastApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.add_space(6.0);
                                     ui.label(
                                         RichText::new("Arrows · Enter · Esc")
                                             .monospace()
@@ -5023,29 +5281,88 @@ impl RustCastApp {
                             AddSourceTab::Image => {
                                 self.add_source_just_opened = false;
                                 ui.label(
-                                    RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP)")
+                                    RichText::new("IMAGE OVERLAY (PNG / JPG / WEBP / BMP)")
                                         .strong()
                                         .size(11.5)
                                         .color(theme::MUTED),
                                 );
-                                ui.add_space(6.0);
-                                let img_resp = ui.add_sized(
-                                    egui::vec2(inner_w - 4.0, 30.0),
-                                    egui::TextEdit::singleline(&mut self.image_path_draft)
-                                        .hint_text(r"D:\path\to\logo.png"),
-                                );
-                                let submit_img = img_resp.lost_focus()
-                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                                 ui.add_space(8.0);
-                                if (widgets::studio_button(
+                                let picker_open = self.image_picker_rx.is_some();
+                                if widgets::studio_button(
                                     ui,
-                                    "Add Image Overlay",
+                                    if picker_open {
+                                        "Waiting for File Explorer..."
+                                    } else {
+                                        "Choose Image from PC"
+                                    },
                                     Some(IconKind::Image),
                                     StudioButtonStyle::Primary,
-                                    32.0,
+                                    34.0,
                                 )
                                 .clicked()
-                                    || submit_img)
+                                    && !picker_open
+                                {
+                                    self.spawn_image_file_picker(true);
+                                }
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Or browse / paste a file path:")
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add_space(4.0);
+                                let mut submit_img = false;
+                                let mut browse_only = false;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let btn_w = 78.0;
+                                    let add_w = 56.0;
+                                    let edit_w = (inner_w - btn_w - add_w - 16.0).max(120.0);
+                                    let img_resp = ui.add_sized(
+                                        egui::vec2(edit_w, 30.0),
+                                        egui::TextEdit::singleline(&mut self.image_path_draft)
+                                            .hint_text(r"D:\path\to\logo.png"),
+                                    );
+                                    if img_resp.lost_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        submit_img = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !picker_open,
+                                            egui::Button::new("Browse...")
+                                                .min_size(egui::vec2(btn_w, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        browse_only = true;
+                                    }
+                                    if ui
+                                        .add_sized(egui::vec2(add_w, 30.0), egui::Button::new("Add"))
+                                        .clicked()
+                                    {
+                                        if self.image_path_draft.trim().is_empty() {
+                                            browse_only = true;
+                                        } else {
+                                            submit_img = true;
+                                        }
+                                    }
+                                });
+                                if browse_only && !picker_open {
+                                    self.spawn_image_file_picker(
+                                        self.image_path_draft.trim().is_empty(),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Tip: You can also drag and drop any PNG, JPG, or WEBP directly onto VantaCast.",
+                                    )
+                                    .size(11.0)
+                                    .color(theme::MUTED),
+                                );
+                                if submit_img
                                     && !self.image_path_draft.trim().is_empty()
                                     && added_layer.is_none()
                                 {
@@ -7904,6 +8221,7 @@ impl RustCastApp {
 
         let mut toast_msg: Option<String> = None;
         let mut do_go_live = false;
+        let mut do_test_stream = false;
         let mut do_save_close = false;
         let mut do_cancel = false;
 
@@ -8667,7 +8985,7 @@ impl RustCastApp {
                                         "Add Stream Key to Go Live".to_owned()
                                     };
                                     let btn = ui.add_sized(
-                                        egui::vec2(210.0, 30.0),
+                                        egui::vec2(196.0, 30.0),
                                         egui::Button::new(
                                             RichText::new(go_label)
                                                 .strong()
@@ -8681,6 +8999,24 @@ impl RustCastApp {
                                     );
                                     if btn.clicked() {
                                         do_go_live = true;
+                                    }
+                                    let test_btn = ui
+                                        .add_sized(
+                                            egui::vec2(154.0, 30.0),
+                                            egui::Button::new(
+                                                RichText::new("Test Stream (No VOD)")
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(theme::INK),
+                                            )
+                                            .fill(theme::ELEVATED)
+                                            .stroke(Stroke::new(1.0, theme::LINE_STRONG)),
+                                        )
+                                        .on_hover_text(
+                                            "Private benchmark: encodes full stream locally on GPU-Direct NVENC to test FPS & input lag without going public or saving a VOD",
+                                        );
+                                    if test_btn.clicked() {
+                                        do_test_stream = true;
                                     }
                                 },
                             );
@@ -8697,6 +9033,10 @@ impl RustCastApp {
             let _ = self.save_studio_config();
             self.toast("Saved broadcast title, genre & tags");
             self.close_go_live_modal();
+        } else if do_test_stream {
+            let _ = self.save_studio_config();
+            self.close_go_live_modal();
+            self.start_test_stream();
         } else if do_go_live {
             let _ = self.save_studio_config();
             let twitch_enabled = self
@@ -9480,6 +9820,7 @@ impl eframe::App for RustCastApp {
         let need_wgpu_out = self.needs_wgpu_output();
 
         self.process_global_hotkeys();
+        self.drain_image_file_picker();
         self.poll_and_composite();
         self.monitor_stream_health();
         self.drain_twitch_sync();
@@ -9580,6 +9921,20 @@ impl eframe::App for RustCastApp {
             self.draw_add_source_modal(ui.ctx());
             self.draw_settings_modal(ui.ctx());
             self.draw_tikfinity_confirm_modal(ui.ctx());
+
+            // Drag-and-drop PNG/JPG/WEBP/BMP files directly onto VantaCast to add as Image Overlay
+            let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+            for path in dropped {
+                if connect::is_supported_image_path(&path) {
+                    let _ = self.add_image_overlay_from_path(path.display().to_string());
+                }
+            }
 
             let interaction_active =
                 self.dragging_layer || ui.ctx().input(|i| i.pointer.any_down());
