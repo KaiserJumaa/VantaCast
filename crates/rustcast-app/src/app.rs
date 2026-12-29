@@ -212,6 +212,7 @@ pub struct RustCastApp {
     stream_session_vertical: Option<MultiStreamSession>,
     stream_audio_sink_vertical: Option<u64>,
     last_stream_target_states: HashMap<u64, TargetState>,
+    last_stream_health_check: Instant,
     show_stream_keys: bool,
     next_target_id: u64,
 
@@ -711,6 +712,7 @@ impl RustCastApp {
             stream_session_vertical: None,
             stream_audio_sink_vertical: None,
             last_stream_target_states: HashMap::new(),
+            last_stream_health_check: Instant::now() - Duration::from_secs(1),
             show_stream_keys: false,
             next_target_id,
             show_settings_modal: false,
@@ -1238,6 +1240,10 @@ impl RustCastApp {
             return;
         }
         self.output_fps = fps;
+        let min_ms = if fps <= 30 { 32 } else { 15 };
+        for cap in self.active_captures.values() {
+            cap.consumer.set_min_interval_ms(min_ms);
+        }
         self.output_fps_spring.set_target(
             if fps == 60 { 1.0 } else { 0.0 },
             self.reduced_motion,
@@ -1646,6 +1652,11 @@ impl RustCastApp {
             self.last_stream_target_states.clear();
             return;
         }
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_stream_health_check) < Duration::from_millis(250) {
+            return;
+        }
+        self.last_stream_health_check = now;
 
         let mut snapshots = Vec::new();
         for sess in [
@@ -1994,9 +2005,11 @@ impl RustCastApp {
             .map(|l| (l.id, l.kind.clone()))
             .collect();
 
+        let capture_interval_ms = if self.output_fps <= 30 { 32 } else { 15 };
         for (layer_id, kind) in layers_snapshot {
             let (producer, consumer) = LatestFrameMailbox::new();
             consumer.set_preview_paused(self.gaming_mode);
+            consumer.set_min_interval_ms(capture_interval_ms);
 
             let res = match kind {
                 LayerKind::DisplayCapture { monitor_index } => {
@@ -2114,7 +2127,53 @@ impl RustCastApp {
             return;
         };
 
-        // Drain newest frame from every active capture layer directly into its GPU texture
+        let need_landscape_out = self.recording_session.is_some()
+            || self.replay_session.is_some()
+            || self.stream_session_landscape.is_some();
+        let need_vertical_out = self.stream_session_vertical.is_some();
+
+        // Pace GPU NV12 compute + readbacks strictly to target output_fps (30 or 60 FPS)
+        let readback_interval =
+            Duration::from_micros((1_000_000u64 / self.output_fps.max(1) as u64).saturating_sub(1500));
+
+        // 1. Harvest any already-completed NV12 readback slots first (zero GPU stall)
+        if need_landscape_out
+            && let Some(rb) = &mut self.landscape_readback
+            && let Some(([w, h], frame_pts)) =
+                rb.harvest_ready(&state.device, &mut self.readback_scratch_landscape)
+        {
+            if let Some(rec) = &self.recording_session {
+                rec.push_nv12_frame_slice(w, h, frame_pts, &self.readback_scratch_landscape);
+            }
+            if let Some(rep) = &self.replay_session {
+                rep.push_nv12_frame_slice(w, h, frame_pts, &self.readback_scratch_landscape);
+            }
+            if let Some(stream) = &self.stream_session_landscape {
+                stream.try_submit_nv12_frame(w, h, frame_pts, &self.readback_scratch_landscape);
+            }
+        }
+        if let Some(stream_v) = &self.stream_session_vertical
+            && let Some(rb) = &mut self.vertical_readback
+            && let Some(([w, h], frame_pts)) =
+                rb.harvest_ready(&state.device, &mut self.readback_scratch_vertical)
+        {
+            stream_v.try_submit_nv12_frame(w, h, frame_pts, &self.readback_scratch_vertical);
+        }
+
+        let do_land_rb = need_landscape_out
+            && self.landscape_readback.is_some()
+            && self.last_landscape_readback.elapsed() >= readback_interval;
+        let do_vert_rb = need_vertical_out
+            && self.vertical_readback.is_some()
+            && self.last_vertical_readback.elapsed() >= readback_interval;
+
+        // When hidden behind Valorant (Auto-Gaming Mode), skip texture upload & compositing completely
+        // on off-ticks so zero GPU submissions or PCIe uploads happen between encode intervals!
+        if eff_gaming && !do_land_rb && !do_vert_rb {
+            return;
+        }
+
+        // 2. Drain newest frame from every active capture layer directly into its GPU texture
         let mut any_frame_updated = false;
         let mut finished_ids = Vec::new();
         for (&layer_id, cap) in &self.active_captures {
@@ -2147,7 +2206,7 @@ impl RustCastApp {
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
         }
 
-        // Drain newly rendered Web Extension / Browser Source frames straight into GPU textures
+        // 3. Drain newly rendered Web Extension / Browser Source frames straight into GPU textures
         let mut web_err_toast: Option<String> = None;
         while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
             if let Some(err) = web_frame.error {
@@ -2171,95 +2230,82 @@ impl RustCastApp {
             self.status_toast = Some((err, Instant::now()));
         }
 
-        let need_landscape_out = self.recording_session.is_some()
-            || self.replay_session.is_some()
-            || self.stream_session_landscape.is_some();
-        let need_vertical_out = self.stream_session_vertical.is_some();
-
-        // When hidden behind a game (Auto-Gaming Mode), ONLY composite the canvas(es) actively encoding!
-        let need_landscape = if eff_gaming {
-            need_landscape_out
+        // 4. Decide which canvases need compositing on this tick
+        let render_landscape = if eff_gaming {
+            do_land_rb
         } else {
-            eff_mode != ViewportMode::VerticalOnly || need_landscape_out
+            let need_l = eff_mode != ViewportMode::VerticalOnly || need_landscape_out;
+            need_l
+                && (any_frame_updated
+                    || self.canvas_dirty
+                    || self.dragging_layer
+                    || do_land_rb)
         };
-        let need_vertical = if eff_gaming {
-            need_vertical_out
+        let render_vertical = if eff_gaming {
+            do_vert_rb
         } else {
-            eff_mode != ViewportMode::LandscapeOnly || need_vertical_out
+            let need_v = eff_mode != ViewportMode::LandscapeOnly || need_vertical_out;
+            need_v
+                && (any_frame_updated
+                    || self.canvas_dirty
+                    || self.dragging_layer
+                    || do_vert_rb)
         };
 
-        // Composite onto active GPU canvas(es) ONLY when a frame arrived, a layer/scene changed, or output is active
-        if any_frame_updated || self.canvas_dirty || self.dragging_layer || output_active {
-            if let Some(scene) = self.scenes.get(self.active_scene) {
-                comp.render_canvases(
+        // 5. MERGED SINGLE GPU SUBMISSION: scene composite + GPU RGBA->NV12 compute + 3.1 MB copy
+        // Cuts D3D12/Vulkan kernel command-buffer submissions per second in HALF!
+        if render_landscape || render_vertical || do_land_rb || do_vert_rb {
+            let mut encoder = state
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("vantacast_frame_encoder"),
+                });
+
+            if (render_landscape || render_vertical)
+                && let Some(scene) = self.scenes.get(self.active_scene)
+            {
+                comp.encode_canvases(
                     &state.device,
                     &state.queue,
+                    &mut encoder,
                     scene,
-                    need_landscape,
-                    need_vertical,
+                    render_landscape,
+                    render_vertical,
                 );
+                self.canvas_dirty = false;
             }
-            self.canvas_dirty = false;
-        }
 
-        // Pace GPU NV12 compute + readbacks strictly to target output_fps (30 or 60 FPS)
-        let readback_interval =
-            Duration::from_micros((1_000_000u64 / self.output_fps.max(1) as u64).saturating_sub(1500));
+            let pts_us = if do_land_rb || do_vert_rb {
+                self.master_clock.now_pts_us()
+            } else {
+                0
+            };
 
-        // Pure GPU RGBA->NV12 compute + 3.1 MB NV12 async readback for Landscape (0.0% CPU color conversion!)
-        if need_landscape_out
-            && self.last_landscape_readback.elapsed() >= readback_interval
-            && let Some(rb) = &mut self.landscape_readback
-        {
-            self.last_landscape_readback = Instant::now();
-            let pts_us = self.master_clock.now_pts_us();
-            if let Some(([w, h], frame_pts)) = rb.step(
-                &state.device,
-                &state.queue,
-                pts_us,
-                &mut self.readback_scratch_landscape,
-            ) {
-                if let Some(rec) = &self.recording_session {
-                    rec.push_nv12_frame_slice(
-                        w,
-                        h,
-                        frame_pts,
-                        &self.readback_scratch_landscape,
-                    );
-                }
-                if let Some(rep) = &self.replay_session {
-                    rep.push_nv12_frame_slice(
-                        w,
-                        h,
-                        frame_pts,
-                        &self.readback_scratch_landscape,
-                    );
-                }
-                if let Some(stream) = &self.stream_session_landscape {
-                    stream.try_submit_nv12_frame(
-                        w,
-                        h,
-                        frame_pts,
-                        &self.readback_scratch_landscape,
-                    );
-                }
+            let land_slot = if do_land_rb {
+                self.last_landscape_readback = Instant::now();
+                self.landscape_readback
+                    .as_mut()
+                    .and_then(|rb| rb.encode_copy(&mut encoder, pts_us))
+            } else {
+                None
+            };
+
+            let vert_slot = if do_vert_rb {
+                self.last_vertical_readback = Instant::now();
+                self.vertical_readback
+                    .as_mut()
+                    .and_then(|rb| rb.encode_copy(&mut encoder, pts_us))
+            } else {
+                None
+            };
+
+            state.queue.submit(std::iter::once(encoder.finish()));
+
+            if let (Some(slot), Some(rb)) = (land_slot, &mut self.landscape_readback) {
+                rb.arm_map_async(slot);
             }
-        }
-
-        // Pure GPU RGBA->NV12 compute + 3.1 MB NV12 async readback for Vertical 9:16 (TikTok Live RTMP)
-        if let Some(stream_v) = &self.stream_session_vertical
-            && self.last_vertical_readback.elapsed() >= readback_interval
-            && let Some(rb) = &mut self.vertical_readback
-        {
-            self.last_vertical_readback = Instant::now();
-            let pts_us = self.master_clock.now_pts_us();
-            if let Some(([w, h], frame_pts)) = rb.step(
-                &state.device,
-                &state.queue,
-                pts_us,
-                &mut self.readback_scratch_vertical,
-            ) {
-                stream_v.try_submit_nv12_frame(w, h, frame_pts, &self.readback_scratch_vertical);
+            if let (Some(slot), Some(rb)) = (vert_slot, &mut self.vertical_readback) {
+                rb.arm_map_async(slot);
             }
         }
 
@@ -8950,21 +8996,23 @@ impl eframe::App for RustCastApp {
         }
         let dt_secs = now.saturating_duration_since(self.last_meter_tick).as_secs_f32();
         self.last_meter_tick = now;
-        let rm = self.reduced_motion;
-        self.viewport_mode_spring.step(dt_secs, rm);
-        self.canvas_aspect_spring.step(dt_secs, rm);
-        self.add_source_open_spring.step(dt_secs, rm);
-        self.add_source_tab_spring.step(dt_secs, rm);
-        self.output_popover_spring.step(dt_secs, rm);
-        self.output_vres_spring.step(dt_secs, rm);
-        self.output_fps_spring.step(dt_secs, rm);
-        self.framing_popover_spring.step(dt_secs, rm);
-        self.framing_fit_spring.step(dt_secs, rm);
-        self.fast_connect_spring.step(dt_secs, rm);
-        self.fast_connect_tab_spring.step(dt_secs, rm);
-        self.go_live_spring.step(dt_secs, rm);
-        self.go_live_mode_spring.step(dt_secs, rm);
-        self.hud_popover_spring.step(dt_secs, rm);
+        if !(eff_gaming && !self.app_is_foreground) {
+            let rm = self.reduced_motion;
+            self.viewport_mode_spring.step(dt_secs, rm);
+            self.canvas_aspect_spring.step(dt_secs, rm);
+            self.add_source_open_spring.step(dt_secs, rm);
+            self.add_source_tab_spring.step(dt_secs, rm);
+            self.output_popover_spring.step(dt_secs, rm);
+            self.output_vres_spring.step(dt_secs, rm);
+            self.output_fps_spring.step(dt_secs, rm);
+            self.framing_popover_spring.step(dt_secs, rm);
+            self.framing_fit_spring.step(dt_secs, rm);
+            self.fast_connect_spring.step(dt_secs, rm);
+            self.fast_connect_tab_spring.step(dt_secs, rm);
+            self.go_live_spring.step(dt_secs, rm);
+            self.go_live_mode_spring.step(dt_secs, rm);
+            self.hud_popover_spring.step(dt_secs, rm);
+        }
         if !eff_gaming
             && let Some(mixer) = &self.audio_mixer
         {

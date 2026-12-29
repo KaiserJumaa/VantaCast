@@ -114,6 +114,8 @@ pub struct GpuCompositor {
     surfaces: [CanvasSurface; 2],
     layer_slots: HashMap<u64, LayerGpuSlot>,
     solid_slots: HashMap<u64, SolidGpuSlot>,
+    /// Reusable per-canvas draw lists so `render_canvases`/`encode_canvases` do 0 heap allocations/frame!
+    draw_orders: [Vec<(u64, bool)>; 2],
 }
 
 impl GpuCompositor {
@@ -256,6 +258,7 @@ impl GpuCompositor {
             ],
             layer_slots: HashMap::new(),
             solid_slots: HashMap::new(),
+            draw_orders: [Vec::with_capacity(16), Vec::with_capacity(16)],
         }
     }
 
@@ -382,11 +385,12 @@ impl GpuCompositor {
     }
 
     /// Composites `scene` onto the selected canvas targets (`render_landscape`, `render_vertical`)
-    /// in a single GPU command submission using the shared uploaded layer textures.
-    pub fn render_canvases(
+    /// into the caller's `CommandEncoder` (allowing GPU NV12 compute + readback to share ONE submission!).
+    pub fn encode_canvases(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
         render_landscape: bool,
         render_vertical: bool,
@@ -395,21 +399,16 @@ impl GpuCompositor {
             return;
         }
 
-        let mut targets = Vec::with_capacity(2);
-        if render_landscape {
-            targets.push(CanvasTarget::Landscape);
-        }
-        if render_vertical {
-            targets.push(CanvasTarget::Vertical);
-        }
+        let targets: [Option<CanvasTarget>; 2] = [
+            render_landscape.then_some(CanvasTarget::Landscape),
+            render_vertical.then_some(CanvasTarget::Vertical),
+        ];
 
-        let mut per_target_draws: [Vec<(u64, bool)>; 2] = [Vec::new(), Vec::new()];
-
-        for &target in &targets {
+        for target in targets.into_iter().flatten() {
             let slot_idx = target_slot_index(target);
             let canvas_size = self.surfaces[slot_idx].size;
-            let draw_order = &mut per_target_draws[slot_idx];
-            draw_order.reserve(scene.layers.len());
+            let draw_order = &mut self.draw_orders[slot_idx];
+            draw_order.clear();
 
             for layer in &scene.layers {
                 let t = layer.transform_for(target);
@@ -454,13 +453,9 @@ impl GpuCompositor {
             }
         }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("rustcast_dual_compositor_encoder"),
-        });
-
-        for &target in &targets {
+        for target in targets.into_iter().flatten() {
             let slot_idx = target_slot_index(target);
-            let draw_order = &per_target_draws[slot_idx];
+            let draw_order = &self.draw_orders[slot_idx];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rustcast_compositor_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -500,7 +495,31 @@ impl GpuCompositor {
                 }
             }
         }
+    }
 
+    /// Composites `scene` onto the selected canvas targets in a standalone GPU submission.
+    pub fn render_canvases(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        render_landscape: bool,
+        render_vertical: bool,
+    ) {
+        if !render_landscape && !render_vertical {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rustcast_dual_compositor_encoder"),
+        });
+        self.encode_canvases(
+            device,
+            queue,
+            &mut encoder,
+            scene,
+            render_landscape,
+            render_vertical,
+        );
         queue.submit(std::iter::once(encoder.finish()));
     }
 }

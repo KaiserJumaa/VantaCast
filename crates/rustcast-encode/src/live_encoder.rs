@@ -54,6 +54,7 @@ pub struct LiveH264Encoder {
     encoder_name: String,
     provides_samples: bool,
     output_buf_size: u32,
+    reusable_out_sample: Option<IMFSample>,
     pending_input_requests: usize,
     gop_frames: u64,
     frames_submitted: u64,
@@ -72,6 +73,8 @@ impl LiveH264Encoder {
                 height: config.height,
             });
         }
+
+        crate::lower_current_thread_priority();
 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -257,6 +260,20 @@ impl LiveH264Encoder {
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
 
+        let reusable_out_sample = if provides_samples {
+            None
+        } else {
+            unsafe {
+                let s = MFCreateSample()
+                    .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                let b = MFCreateMemoryBuffer(output_buf_size)
+                    .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                s.AddBuffer(&b)
+                    .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                Some(s)
+            }
+        };
+
         Ok(Self {
             mft,
             codec_api,
@@ -264,6 +281,7 @@ impl LiveH264Encoder {
             encoder_name: name.to_owned(),
             provides_samples,
             output_buf_size,
+            reusable_out_sample,
             pending_input_requests: 0,
             gop_frames,
             frames_submitted: 0,
@@ -317,6 +335,7 @@ impl LiveH264Encoder {
                                 &self.mft,
                                 self.provides_samples,
                                 self.output_buf_size,
+                                self.reusable_out_sample.as_ref(),
                             )?
                         {
                             let is_keyframe = is_keyframe_annex_b(&bytes);
@@ -347,8 +366,12 @@ impl LiveH264Encoder {
                 if ev_type == METransformNeedInput.0 as u32 {
                     self.pending_input_requests += 1;
                 } else if ev_type == METransformHaveOutput.0 as u32
-                    && let Some((out_pts, bytes)) =
-                        pull_mft_output(&self.mft, self.provides_samples, self.output_buf_size)?
+                    && let Some((out_pts, bytes)) = pull_mft_output(
+                        &self.mft,
+                        self.provides_samples,
+                        self.output_buf_size,
+                        self.reusable_out_sample.as_ref(),
+                    )?
                 {
                     let is_keyframe = is_keyframe_annex_b(&bytes);
                     out_packets.push(EncodedVideoPacket {
@@ -381,6 +404,7 @@ impl LiveH264Encoder {
                                 &self.mft,
                                 self.provides_samples,
                                 self.output_buf_size,
+                                self.reusable_out_sample.as_ref(),
                             )?
                         {
                             let is_keyframe = is_keyframe_annex_b(&bytes);
@@ -402,9 +426,12 @@ impl LiveH264Encoder {
                     .ProcessInput(0, &sample, 0)
                     .map_err(|e| EncodeError::MediaFoundation(format!("ProcessInput: {e}")))?;
             }
-            while let Some((out_pts, bytes)) =
-                pull_mft_output(&self.mft, self.provides_samples, self.output_buf_size)?
-            {
+            while let Some((out_pts, bytes)) = pull_mft_output(
+                &self.mft,
+                self.provides_samples,
+                self.output_buf_size,
+                self.reusable_out_sample.as_ref(),
+            )? {
                 let is_keyframe = is_keyframe_annex_b(&bytes);
                 out_packets.push(EncodedVideoPacket {
                     pts_us: out_pts,
@@ -435,11 +462,14 @@ pub struct LiveAacEncoder {
     mft: IMFTransform,
     provides_samples: bool,
     output_buf_size: u32,
+    reusable_out_sample: Option<IMFSample>,
     mf_started: bool,
 }
 
 impl LiveAacEncoder {
     pub fn create(sample_rate: u32, channels: u16, bitrate_bps: u32) -> Result<Self, EncodeError> {
+        crate::lower_current_thread_priority();
+
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
@@ -546,10 +576,23 @@ impl LiveAacEncoder {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
+                let reusable_out_sample = if provides_samples {
+                    None
+                } else {
+                    let s = MFCreateSample()
+                        .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                    let b = MFCreateMemoryBuffer(output_buf_size)
+                        .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                    s.AddBuffer(&b)
+                        .map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
+                    Some(s)
+                };
+
                 Ok(Self {
                     mft,
                     provides_samples,
                     output_buf_size,
+                    reusable_out_sample,
                     mf_started: true,
                 })
             })();
@@ -577,9 +620,12 @@ impl LiveAacEncoder {
                 .map_err(|e| EncodeError::MediaFoundation(format!("AAC ProcessInput: {e}")))?;
         }
         let mut out = Vec::new();
-        while let Some((out_pts, bytes)) =
-            pull_mft_output(&self.mft, self.provides_samples, self.output_buf_size)?
-        {
+        while let Some((out_pts, bytes)) = pull_mft_output(
+            &self.mft,
+            self.provides_samples,
+            self.output_buf_size,
+            self.reusable_out_sample.as_ref(),
+        )? {
             out.push(EncodedAudioPacket {
                 pts_us: out_pts,
                 raw_aac: bytes,
@@ -644,10 +690,16 @@ fn pull_mft_output(
     mft: &IMFTransform,
     provides_samples: bool,
     output_buf_size: u32,
+    reusable_sample: Option<&IMFSample>,
 ) -> Result<Option<(u64, Vec<u8>)>, EncodeError> {
     unsafe {
         let pre_sample = if provides_samples {
             None
+        } else if let Some(s) = reusable_sample {
+            if let Ok(b) = s.GetBufferByIndex(0) {
+                let _ = b.SetCurrentLength(0);
+            }
+            Some(s.clone())
         } else {
             let s = MFCreateSample().map_err(|e| EncodeError::MediaFoundation(e.to_string()))?;
             let b = MFCreateMemoryBuffer(output_buf_size)

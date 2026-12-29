@@ -15,6 +15,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -152,6 +155,7 @@ struct MonitorCaptureHandler {
     slot_ready: [bool; 2],
     slot_captured_at: [Instant; 2],
     write_idx: usize,
+    last_copy_at: Instant,
 }
 
 impl MonitorCaptureHandler {
@@ -208,6 +212,10 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        // Run WGC staging thread at BELOW_NORMAL so Windows never preempts Valorant's game threads!
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         let now = Instant::now();
         Ok(Self {
             producer: ctx.flags,
@@ -217,6 +225,7 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             slot_ready: [false, false],
             slot_captured_at: [now, now],
             write_idx: 0,
+            last_copy_at: now - Duration::from_secs(1),
         })
     }
 
@@ -230,7 +239,14 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             return Ok(());
         }
 
+        // Pace D3D11 staging copies to target FPS (halves PCIe + GPU work when streaming at 30 FPS)
+        let min_ms = self.producer.min_interval_ms() as u64;
         let captured_at = Instant::now();
+        if captured_at.saturating_duration_since(self.last_copy_at) < Duration::from_millis(min_ms)
+        {
+            return Ok(());
+        }
+        self.last_copy_at = captured_at;
         let width = frame.width();
         let height = frame.height();
         if width == 0 || height == 0 {
@@ -270,20 +286,27 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
                 let row_bytes = (width as usize) * 4;
                 let pitch = mapped.RowPitch as usize;
                 let h = height as usize;
+                let total_bytes = row_bytes * h;
                 let mut rgba = self.producer.take_recycled_buffer();
-                rgba.reserve(row_bytes * h);
+                rgba.clear();
+                rgba.reserve(total_bytes);
 
                 unsafe {
                     let src_ptr = mapped.pData as *const u8;
+                    let dst_ptr = rgba.as_mut_ptr();
                     if pitch == row_bytes {
-                        let slice = std::slice::from_raw_parts(src_ptr, row_bytes * h);
-                        rgba.extend_from_slice(slice);
+                        // Direct unbranched AVX2/ERMS streaming copy from Write-Combined staging memory
+                        std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, total_bytes);
+                        rgba.set_len(total_bytes);
                     } else if pitch > row_bytes {
                         for y in 0..h {
-                            let row =
-                                std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
-                            rgba.extend_from_slice(row);
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(y * pitch),
+                                dst_ptr.add(y * row_bytes),
+                                row_bytes,
+                            );
                         }
+                        rgba.set_len(total_bytes);
                     }
                     context.Unmap(read_tex, 0);
                 }

@@ -348,18 +348,14 @@ impl Nv12CanvasReadback {
         self.size
     }
 
-    /// Runs GPU `RGBA -> NV12` compute pass + async 3.1 MB NV12 staging copy into any free slot,
-    /// and harvests the oldest completed NV12 buffer without ever stalling the GPU.
-    pub fn step(
+    /// Polls device once and harvests the oldest completed NV12 staging slot without blocking.
+    pub fn harvest_ready(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pts_us: u64,
         out_nv12: &mut Vec<u8>,
     ) -> Option<([u32; 2], u64)> {
         let _ = device.poll(wgpu::PollType::Poll);
 
-        // 1. Harvest the oldest ready mapped NV12 slot (zero-copy single slice memcpy!)
         let ready_idx = self
             .slots
             .iter()
@@ -382,35 +378,45 @@ impl Nv12CanvasReadback {
             slot.mapped.store(false, Ordering::Release);
             slot.in_flight = false;
         }
+        harvested
+    }
 
-        // 2. Dispatch GPU RGBA->NV12 compute shader + copy 3.1 MB NV12 into any free staging slot
-        if let Some(slot) = self.slots.iter_mut().find(|s| !s.in_flight) {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vantacast_nv12_encoder"),
+    /// Encodes the GPU `RGBA -> NV12` compute pass + 3.1 MB staging copy into an existing
+    /// `CommandEncoder` so compositing + NV12 conversion + copy share ONE GPU submission!
+    /// Returns `Some(slot_idx)` — caller MUST call [`arm_map_async`] immediately after `queue.submit`.
+    pub fn encode_copy(&mut self, encoder: &mut wgpu::CommandEncoder, pts_us: u64) -> Option<usize> {
+        let (idx, slot) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| !s.in_flight)?;
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vantacast_nv12_cpass"),
+                timestamp_writes: None,
             });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("vantacast_nv12_cpass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.pipeline);
-                cpass.set_bind_group(0, &self.bind_group, &[]);
-                let wg_x = (self.size[0] / 4).div_ceil(8);
-                let wg_y = (self.size[1] / 2).div_ceil(8);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            encoder.copy_buffer_to_buffer(
-                &self.gpu_nv12_buf,
-                0,
-                &slot.buffer,
-                0,
-                self.nv12_byte_len as u64,
-            );
-            queue.submit(std::iter::once(encoder.finish()));
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[]);
+            let wg_x = (self.size[0] / 4).div_ceil(8);
+            let wg_y = (self.size[1] / 2).div_ceil(8);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.gpu_nv12_buf,
+            0,
+            &slot.buffer,
+            0,
+            self.nv12_byte_len as u64,
+        );
+        slot.pts_us = pts_us;
+        slot.in_flight = true;
+        slot.mapped.store(false, Ordering::Release);
+        Some(idx)
+    }
 
-            slot.pts_us = pts_us;
-            slot.in_flight = true;
-            slot.mapped.store(false, Ordering::Release);
+    /// Arms non-blocking `map_async` on `slot_idx` right after `queue.submit`.
+    pub fn arm_map_async(&mut self, slot_idx: usize) {
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
             let mapped_flag = Arc::clone(&slot.mapped);
             slot.buffer
                 .slice(..)
@@ -420,7 +426,24 @@ impl Nv12CanvasReadback {
                     }
                 });
         }
+    }
 
+    /// Standalone convenience step: harvest + encode + submit + arm.
+    pub fn step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pts_us: u64,
+        out_nv12: &mut Vec<u8>,
+    ) -> Option<([u32; 2], u64)> {
+        let harvested = self.harvest_ready(device, out_nv12);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vantacast_nv12_encoder"),
+        });
+        if let Some(idx) = self.encode_copy(&mut encoder, pts_us) {
+            queue.submit(std::iter::once(encoder.finish()));
+            self.arm_map_async(idx);
+        }
         harvested
     }
 }

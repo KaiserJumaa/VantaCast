@@ -128,6 +128,8 @@ impl Mp4HardwareWriter {
                 .map_err(|e| EncodeError::Io(e.to_string()))?;
         }
 
+        crate::lower_current_thread_priority();
+
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)

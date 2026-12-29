@@ -2,7 +2,7 @@
 //! so capture never builds a laggy queue or triggers per-frame heap churn.
 
 use crate::VideoFrame;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct MailboxInner {
@@ -10,6 +10,8 @@ struct MailboxInner {
     recycled_buffer: Mutex<Option<Vec<u8>>>,
     dropped: AtomicU64,
     preview_paused: AtomicBool,
+    /// Minimum capture interval in milliseconds (e.g. 16ms for 60 FPS, 33ms for 30 FPS).
+    min_interval_ms: AtomicU32,
 }
 
 /// Factory for creating a matched single-slot producer/consumer pair.
@@ -35,6 +37,7 @@ impl LatestFrameMailbox {
             recycled_buffer: Mutex::new(None),
             dropped: AtomicU64::new(0),
             preview_paused: AtomicBool::new(false),
+            min_interval_ms: AtomicU32::new(15),
         });
         (
             FrameProducer {
@@ -89,6 +92,11 @@ impl FrameProducer {
     pub fn is_preview_paused(&self) -> bool {
         self.inner.preview_paused.load(Ordering::Acquire)
     }
+
+    /// Minimum milliseconds between GPU staging copies (e.g. 15ms for 60 FPS, 32ms for 30 FPS).
+    pub fn min_interval_ms(&self) -> u32 {
+        self.inner.min_interval_ms.load(Ordering::Relaxed)
+    }
 }
 
 impl FrameConsumer {
@@ -126,6 +134,13 @@ impl FrameConsumer {
     /// Returns true when Gaming Mode preview pause is active.
     pub fn is_preview_paused(&self) -> bool {
         self.inner.preview_paused.load(Ordering::Acquire)
+    }
+
+    /// Sets the target minimum capture interval in milliseconds so 30 FPS halves GPU staging traffic.
+    pub fn set_min_interval_ms(&self, ms: u32) {
+        self.inner
+            .min_interval_ms
+            .store(ms.clamp(8, 250), Ordering::Relaxed);
     }
 }
 

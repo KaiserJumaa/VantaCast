@@ -122,7 +122,8 @@ pub struct ChatOverlayHud {
     worker: Option<JoinHandle<()>>,
     last_config: ChatHudConfig,
     last_msg_count: usize,
-    last_msg_tail: String,
+    last_msg_author: String,
+    last_msg_body: String,
 }
 
 impl ChatOverlayHud {
@@ -146,7 +147,8 @@ impl ChatOverlayHud {
             worker,
             last_config: initial_cfg,
             last_msg_count: 0,
-            last_msg_tail: String::new(),
+            last_msg_author: String::new(),
+            last_msg_body: String::new(),
         }
     }
 
@@ -154,6 +156,11 @@ impl ChatOverlayHud {
     /// only when something actually changed (0.0% idle CPU).
     /// Returns `true` if the user interactively dragged or resized the HUD (so caller can save config).
     pub fn sync(&mut self, cfg: &mut ChatHudConfig, messages: &[UnifiedChatMessage]) -> bool {
+        // Fast path: when HUD is disabled and was already disabled, zero mutex locks & zero allocs!
+        if !cfg.enabled && !self.last_config.enabled {
+            return false;
+        }
+
         let mut user_geom_changed = false;
         if let Ok(mut guard) = hud_state().lock()
             && let Some((ux, uy, uw, uh)) = guard.user_geometry_update.take()
@@ -170,11 +177,13 @@ impl ChatOverlayHud {
         }
 
         let cfg_changed = *cfg != self.last_config;
-        let tail_key = messages
+        let (tail_author, tail_body) = messages
             .last()
-            .map(|m| format!("{}:{}", m.author, m.body))
-            .unwrap_or_default();
-        let msgs_changed = messages.len() != self.last_msg_count || tail_key != self.last_msg_tail;
+            .map(|m| (m.author.as_str(), m.body.as_str()))
+            .unwrap_or(("", ""));
+        let msgs_changed = messages.len() != self.last_msg_count
+            || tail_author != self.last_msg_author
+            || tail_body != self.last_msg_body;
 
         if !cfg_changed && !msgs_changed {
             return user_geom_changed;
@@ -188,7 +197,10 @@ impl ChatOverlayHud {
 
         self.last_config = cfg.clone();
         self.last_msg_count = messages.len();
-        self.last_msg_tail = tail_key;
+        self.last_msg_author.clear();
+        self.last_msg_author.push_str(tail_author);
+        self.last_msg_body.clear();
+        self.last_msg_body.push_str(tail_body);
 
         if let Ok(mut guard) = hud_state().lock() {
             guard.config = cfg.clone();

@@ -14,6 +14,17 @@ pub use h264::{
 pub use live_encoder::{EncodedAudioPacket, EncodedVideoPacket, LiveAacEncoder, LiveH264Encoder};
 pub use mf_writer::{Mp4EncoderConfig, Mp4HardwareWriter, detect_hardware_h264_encoder};
 
+/// Drops the calling worker thread to `THREAD_PRIORITY_BELOW_NORMAL` so Windows's scheduler
+/// never lets background video/audio encoding steal CPU cores from competitive games (Valorant).
+pub fn lower_current_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
