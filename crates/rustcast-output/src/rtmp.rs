@@ -17,11 +17,15 @@ use rml_rtmp::sessions::{
     PublishRequestType, StreamMetadata,
 };
 use rml_rtmp::time::RtmpTimestamp;
-use rustcast_core::{CanvasTarget, MixedAudioPacket};
+use rustcast_core::{
+    CanvasTarget, FrameConsumer, GpuSharedFrame, LayerFitMode, LayerTransform, MasterClock,
+    MixedAudioPacket,
+};
 use rustcast_encode::{
-    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into,
-    build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
-    lower_current_thread_priority, rgba_to_nv12,
+    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, LiveAacEncoder,
+    LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into, build_aac_audio_specific_config,
+    build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le, lower_current_thread_priority,
+    rgba_to_nv12,
 };
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -464,15 +468,187 @@ struct VideoFrameJob {
     pixels: Vec<u8>,
 }
 
+/// Live scene snapshot consumed by the Zero-Copy GPU-Direct streaming worker thread.
+#[derive(Clone)]
+pub struct GpuDirectSceneState {
+    /// Active primary capture mailbox (produces DXGI shared VRAM texture handles).
+    pub primary_capture: Option<FrameConsumer>,
+    /// Transform & fit/crop settings for the primary capture layer on this output canvas.
+    pub primary_transform: LayerTransform,
+    /// Ordered visible overlay placements (bottom-to-top) blended on hardware VPE.
+    pub overlays: Vec<GpuOverlaySpec>,
+}
+
+impl Default for GpuDirectSceneState {
+    fn default() -> Self {
+        Self {
+            primary_capture: None,
+            primary_transform: LayerTransform::fullscreen(),
+            overlays: Vec::new(),
+        }
+    }
+}
+
+enum GpuOverlayCommand {
+    Upsert(GpuOverlayUpload),
+    Remove(u64),
+}
+
+/// Computes exact hardware `ID3D11VideoProcessor` source & destination pixel rectangles
+/// matching [`LayerTransform`]'s `Cover`, `Contain`, and `Stretch` framing, crop, zoom, and pan.
+pub fn compute_vpe_rects(
+    src_size: [u32; 2],
+    out_size: [u32; 2],
+    tf: &LayerTransform,
+) -> (GpuVideoRect, GpuVideoRect) {
+    let sw = src_size[0].max(2) as f32;
+    let sh = src_size[1].max(2) as f32;
+    let ow = out_size[0].max(2) as f32;
+    let oh = out_size[1].max(2) as f32;
+
+    let cl = tf.crop_left.clamp(0.0, 0.45);
+    let cr = tf.crop_right.clamp(0.0, 0.45);
+    let ct = tf.crop_top.clamp(0.0, 0.45);
+    let cb = tf.crop_bottom.clamp(0.0, 0.45);
+    let crop_w = (1.0 - cl - cr).max(0.05);
+    let crop_h = (1.0 - ct - cb).max(0.05);
+
+    let box_x = tf.x * ow;
+    let box_y = tf.y * oh;
+    let box_w = (tf.width * ow).max(2.0);
+    let box_h = (tf.height * oh).max(2.0);
+
+    let tw = sw * crop_w;
+    let th = sh * crop_h;
+    let src_aspect = tw / th.max(1.0);
+    let dst_aspect = box_w / box_h.max(1.0);
+    let zoom = tf.zoom.clamp(1.0, 3.0);
+    let pan_x = tf.pan_x.clamp(0.0, 1.0);
+    let pan_y = tf.pan_y.clamp(0.0, 1.0);
+
+    let (u0, v0, u_span, v_span, dst_x, dst_y, dst_w, dst_h) = match tf.fit_mode {
+        LayerFitMode::Stretch => {
+            let us = crop_w / zoom;
+            let vs = crop_h / zoom;
+            (
+                cl + (crop_w - us) * pan_x,
+                ct + (crop_h - vs) * pan_y,
+                us,
+                vs,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+            )
+        }
+        LayerFitMode::Cover => {
+            let (base_u, base_v) = if src_aspect > dst_aspect {
+                (crop_w * (dst_aspect / src_aspect), crop_h)
+            } else {
+                (crop_w, crop_h * (src_aspect / dst_aspect))
+            };
+            let us = base_u / zoom;
+            let vs = base_v / zoom;
+            (
+                cl + (crop_w - us) * pan_x,
+                ct + (crop_h - vs) * pan_y,
+                us,
+                vs,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+            )
+        }
+        LayerFitMode::Contain => {
+            let (fit_w, fit_h) = if src_aspect > dst_aspect {
+                (box_w, (box_w / src_aspect).max(2.0))
+            } else {
+                ((box_h * src_aspect).max(2.0), box_h)
+            };
+            let dx = box_x + (box_w - fit_w) * 0.5;
+            let dy = box_y + (box_h - fit_h) * 0.5;
+            let us = crop_w / zoom;
+            let vs = crop_h / zoom;
+            (
+                cl + (crop_w - us) * pan_x,
+                ct + (crop_h - vs) * pan_y,
+                us,
+                vs,
+                dx,
+                dy,
+                fit_w,
+                fit_h,
+            )
+        }
+    };
+
+    let mut sx0 = u0 * sw;
+    let mut sy0 = v0 * sh;
+    let mut sx1 = (u0 + u_span) * sw;
+    let mut sy1 = (v0 + v_span) * sh;
+
+    let mut dx0 = dst_x;
+    let mut dy0 = dst_y;
+    let mut dx1 = dst_x + dst_w;
+    let mut dy1 = dst_y + dst_h;
+
+    // Proportionally clip if the user dragged the layer partially off-screen
+    if dx1 > dx0 && dy1 > dy0 {
+        if dx0 < 0.0 {
+            let frac = (-dx0 / (dx1 - dx0)).clamp(0.0, 0.99);
+            sx0 += (sx1 - sx0) * frac;
+            dx0 = 0.0;
+        }
+        if dx1 > ow {
+            let frac = ((dx1 - ow) / (dx1 - dx0)).clamp(0.0, 0.99);
+            sx1 -= (sx1 - sx0) * frac;
+            dx1 = ow;
+        }
+        if dy0 < 0.0 {
+            let frac = (-dy0 / (dy1 - dy0)).clamp(0.0, 0.99);
+            sy0 += (sy1 - sy0) * frac;
+            dy0 = 0.0;
+        }
+        if dy1 > oh {
+            let frac = ((dy1 - oh) / (dy1 - dy0)).clamp(0.0, 0.99);
+            sy1 -= (sy1 - sy0) * frac;
+            dy1 = oh;
+        }
+    }
+
+    let clamp_rect = |l: f32, t: f32, r: f32, b: f32, max_w: i32, max_h: i32| -> GpuVideoRect {
+        let left = (l.round() as i32).clamp(0, (max_w - 2).max(0));
+        let top = (t.round() as i32).clamp(0, (max_h - 2).max(0));
+        let right = (r.round() as i32).clamp((left + 2).min(max_w), max_w);
+        let bottom = (b.round() as i32).clamp((top + 2).min(max_h), max_h);
+        GpuVideoRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    };
+
+    let src_rect = clamp_rect(sx0, sy0, sx1, sy1, src_size[0] as i32, src_size[1] as i32);
+    let dst_rect = clamp_rect(dx0, dy0, dx1, dy1, out_size[0] as i32, out_size[1] as i32);
+    (src_rect, dst_rect)
+}
+
 /// Active multi-stream session: 1 hardware encoder feeding N independent RTMP/RTMPS publishers.
 pub struct MultiStreamSession {
     started_at: Instant,
     encoder_name: String,
     delay_secs: u32,
+    gpu_direct: bool,
     video_tx: Option<SyncSender<VideoFrameJob>>,
     /// Recycled 8 MB RGBA frame pool returned by the encoder thread -> 0 heap allocs/sec at 1080p60!
     recycle_rx: Receiver<Vec<u8>>,
     recycle_tx: SyncSender<Vec<u8>>,
+    /// Shared scene layout & capture consumer for Zero-Copy GPU-Direct sessions.
+    gpu_scene: Option<Arc<Mutex<GpuDirectSceneState>>>,
+    /// Overlay VRAM texture update channel (only fired when an image or web overlay changes).
+    gpu_overlay_tx: Option<SyncSender<GpuOverlayCommand>>,
     stop_flag: Arc<AtomicBool>,
     encoded_video_frames: Arc<AtomicU64>,
     dropped_encoder_frames: Arc<AtomicU64>,
@@ -828,9 +1004,12 @@ impl MultiStreamSession {
             started_at: Instant::now(),
             encoder_name,
             delay_secs,
+            gpu_direct: false,
             video_tx: Some(video_tx),
             recycle_rx,
             recycle_tx,
+            gpu_scene: None,
+            gpu_overlay_tx: None,
             stop_flag,
             encoded_video_frames,
             dropped_encoder_frames,
@@ -840,6 +1019,462 @@ impl MultiStreamSession {
             encoder_worker: Some(encoder_worker),
             target_workers,
         })
+    }
+
+    /// Starts a **Zero-Copy GPU-Direct** multi-stream session completely decoupled from `egui`/`wgpu`:
+    /// WGC DXGI shared VRAM texture -> NVIDIA/AMD/Intel fixed-function `ID3D11VideoProcessor` (VPE
+    /// scaling + overlay alpha blend + NV12) -> `IMFDXGIDeviceManager` Hardware H.264 MFT -> RTMP fanout.
+    ///
+    /// Achieves **0.0 MB/s PCIe pixel transfers** and **0% 3D GPU shader contention** while tabbed
+    /// into Valorant! Returns `Err` cleanly if the GPU lacks D3D11-aware Hardware H.264 MFT so the
+    /// caller can transparently fall back to [`MultiStreamSession::start`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_gpu_direct(
+        targets: Vec<StreamTarget>,
+        config: Mp4EncoderConfig,
+        audio_rx: Option<Receiver<MixedAudioPacket>>,
+        delay_secs: u32,
+        clock: MasterClock,
+        initial_scene: GpuDirectSceneState,
+        initial_overlays: Vec<GpuOverlayUpload>,
+    ) -> Result<Self, OutputError> {
+        let delay_secs = delay_secs.min(MAX_STREAM_DELAY_SECS);
+        let enabled_targets: Vec<StreamTarget> =
+            targets.into_iter().filter(|t| t.enabled).collect();
+        if enabled_targets.is_empty() {
+            return Err(OutputError::Rtmp(
+                "enable at least one stream destination in Settings before going live".to_owned(),
+            ));
+        }
+
+        let mut parsed_targets = Vec::with_capacity(enabled_targets.len());
+        for t in enabled_targets {
+            let ep = parse_rtmp_url(&t.ingest_url, &t.stream_key)
+                .map_err(|e| OutputError::Rtmp(format!("{}: {e}", t.name)))?;
+            parsed_targets.push((t, ep));
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let force_keyframe_flag = Arc::new(AtomicBool::new(true));
+        let delay_ready_flag = Arc::new(AtomicBool::new(delay_secs == 0));
+        let delay_remaining_ms = Arc::new(AtomicU64::new((delay_secs as u64) * 1000));
+        let delay_buffered_ms = Arc::new(AtomicU64::new(0));
+        let delay_ram_bytes = Arc::new(AtomicU64::new(0));
+        let encoded_video_frames = Arc::new(AtomicU64::new(0));
+        let dropped_encoder_frames = Arc::new(AtomicU64::new(0));
+
+        let mut target_senders: Vec<(SyncSender<FanoutPacket>, Arc<TargetSharedState>)> =
+            Vec::with_capacity(parsed_targets.len());
+        let mut target_states = Vec::with_capacity(parsed_targets.len());
+        let mut target_workers = Vec::with_capacity(parsed_targets.len());
+
+        let metadata = StreamMetadata {
+            video_width: Some(config.width),
+            video_height: Some(config.height),
+            video_codec_id: Some(7),
+            video_frame_rate: Some(config.fps as f32),
+            video_bitrate_kbps: Some(config.video_bitrate_bps / 1000),
+            audio_codec_id: Some(10),
+            audio_bitrate_kbps: Some(config.audio_bitrate_bps / 1000),
+            audio_sample_rate: Some(config.audio_sample_rate),
+            audio_channels: Some(config.audio_channels as u32),
+            audio_is_stereo: Some(config.audio_channels >= 2),
+            encoder: Some("VantaCast GPU-Direct Zero-Copy".to_owned()),
+        };
+
+        for (target, endpoint) in parsed_targets {
+            let (tx, rx) = mpsc::sync_channel::<FanoutPacket>(240);
+            let initial_state = if delay_secs > 0 {
+                TargetState::BufferingDelay {
+                    remaining_secs: delay_secs,
+                    total_secs: delay_secs,
+                }
+            } else {
+                TargetState::Connecting
+            };
+            let shared = Arc::new(TargetSharedState {
+                id: target.id,
+                name: target.name.clone(),
+                platform: target.platform,
+                state: Mutex::new(initial_state),
+                bytes_sent: AtomicU64::new(0),
+                video_frames_sent: AtomicU64::new(0),
+                dropped_packets: AtomicU64::new(0),
+                bitrate_kbps_bits: AtomicU64::new(0.0f64.to_bits()),
+            });
+            target_senders.push((tx, Arc::clone(&shared)));
+            target_states.push(Arc::clone(&shared));
+
+            let stop_bg = Arc::clone(&stop_flag);
+            let kf_bg = Arc::clone(&force_keyframe_flag);
+            let delay_ready_bg = Arc::clone(&delay_ready_flag);
+            let delay_rem_bg = Arc::clone(&delay_remaining_ms);
+            let meta_bg = metadata.clone();
+            let worker_name = format!("rustcast-rtmp-gpu-{}", target.id);
+            let handle = thread::Builder::new()
+                .name(worker_name)
+                .spawn(move || {
+                    lower_current_thread_priority();
+                    run_rtmp_target_loop(
+                        endpoint,
+                        meta_bg,
+                        rx,
+                        stop_bg,
+                        kf_bg,
+                        delay_ready_bg,
+                        delay_rem_bg,
+                        delay_secs,
+                        shared,
+                    );
+                })
+                .map_err(|e| OutputError::Thread(e.to_string()))?;
+            target_workers.push(handle);
+        }
+
+        let gpu_scene = Arc::new(Mutex::new(initial_scene));
+        let gpu_scene_enc = Arc::clone(&gpu_scene);
+        let (gpu_overlay_tx, gpu_overlay_rx) = mpsc::sync_channel::<GpuOverlayCommand>(32);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, OutputError>>(1);
+
+        let stop_enc = Arc::clone(&stop_flag);
+        let kf_enc = Arc::clone(&force_keyframe_flag);
+        let delay_ready_enc = Arc::clone(&delay_ready_flag);
+        let delay_rem_enc = Arc::clone(&delay_remaining_ms);
+        let delay_buf_enc = Arc::clone(&delay_buffered_ms);
+        let delay_ram_enc = Arc::clone(&delay_ram_bytes);
+        let vf_enc = Arc::clone(&encoded_video_frames);
+
+        let encoder_worker = thread::Builder::new()
+            .name("rustcast-gpu-direct-encoder".to_owned())
+            .spawn(move || {
+                lower_current_thread_priority();
+
+                let mut gpu_h264 = match GpuDirectH264Encoder::create(config) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(OutputError::Encode(e.to_string())));
+                        return;
+                    }
+                };
+                let mut aac = match LiveAacEncoder::create(
+                    config.audio_sample_rate,
+                    config.audio_channels,
+                    config.audio_bitrate_bps,
+                ) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(OutputError::Encode(e.to_string())));
+                        return;
+                    }
+                };
+
+                for ov in initial_overlays {
+                    let _ = gpu_h264.upsert_overlay_rgba(&ov);
+                }
+
+                let enc_name = gpu_h264.encoder_name().to_owned();
+                let _ = init_tx.send(Ok(enc_name));
+
+                let aac_seq = build_flv_audio_seq_header(build_aac_audio_specific_config(
+                    config.audio_sample_rate,
+                    config.audio_channels,
+                ));
+                broadcast_packet(
+                    &target_senders,
+                    FanoutPacket::AudioSeqHeader(aac_seq.clone()),
+                );
+
+                let frame_dur_us = 1_000_000u64 / (config.fps.max(1) as u64);
+                let frame_interval = Duration::from_micros(frame_dur_us);
+                let wait_slice = frame_interval.min(Duration::from_millis(16));
+                let mut pcm_buf = Vec::new();
+                let mut avcc_scratch = Vec::with_capacity(128 * 1024);
+                let mut base_pts_us: Option<u64> = None;
+                let mut last_video_pts_us: u64 = 0;
+                let mut last_avc_seq: Option<Bytes> = None;
+                let mut delay_fifo = DelayPacketQueue::new(delay_secs);
+                let mut ready_batch: Vec<FanoutPacket> = Vec::with_capacity(32);
+
+                let mut active_consumer: Option<FrameConsumer> = None;
+                let mut last_seq: u64 = 0;
+                let mut last_shared: Option<GpuSharedFrame> = None;
+                let mut last_encode_at = Instant::now() - frame_interval;
+
+                let emit_or_queue = |fifo: &mut DelayPacketQueue,
+                                     now: Instant,
+                                     pkt: FanoutPacket,
+                                     senders: &[(SyncSender<FanoutPacket>, Arc<TargetSharedState>)]| {
+                    if fifo.is_enabled() {
+                        fifo.push(now, pkt);
+                    } else {
+                        broadcast_packet(senders, pkt);
+                    }
+                };
+
+                while !stop_enc.load(Ordering::Acquire) {
+                    // 1. Apply any pending overlay VRAM texture uploads/removals (rare!)
+                    while let Ok(cmd) = gpu_overlay_rx.try_recv() {
+                        match cmd {
+                            GpuOverlayCommand::Upsert(up) => {
+                                let _ = gpu_h264.upsert_overlay_rgba(&up);
+                            }
+                            GpuOverlayCommand::Remove(id) => {
+                                gpu_h264.remove_overlay(id);
+                            }
+                        }
+                    }
+
+                    // 2. Drain synchronized audio packets and encode AAC
+                    if let Some(rx) = &audio_rx {
+                        while let Ok(pkt) = rx.try_recv() {
+                            let origin = *base_pts_us.get_or_insert(pkt.pts_us);
+                            f32_pcm_to_i16_le(&pkt.samples, &mut pcm_buf);
+                            let frames = pkt.samples.len() / (pkt.channels.max(1) as usize);
+                            let dur_us =
+                                ((frames as u64) * 1_000_000) / (pkt.sample_rate.max(1) as u64);
+
+                            if let Ok(encoded_pkts) =
+                                aac.encode_pcm_i16(&pcm_buf, pkt.pts_us, dur_us)
+                            {
+                                let now = Instant::now();
+                                for epkt in encoded_pkts {
+                                    let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
+                                    let flv = build_flv_audio_frame(&epkt.raw_aac);
+                                    emit_or_queue(
+                                        &mut delay_fifo,
+                                        now,
+                                        FanoutPacket::Audio {
+                                            timestamp_ms: ts_ms,
+                                            flv_data: flv,
+                                        },
+                                        &target_senders,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Snapshot current scene layout & manage GPU-Direct consumer registration
+                    let scene = gpu_scene_enc
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+
+                    let same_consumer = match (&active_consumer, &scene.primary_capture) {
+                        (Some(a), Some(b)) => a.ptr_eq(b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_consumer {
+                        if let Some(old) = active_consumer.take() {
+                            old.unregister_gpu_direct_consumer();
+                        }
+                        if let Some(new_c) = scene.primary_capture.clone() {
+                            new_c.register_gpu_direct_consumer();
+                            active_consumer = Some(new_c);
+                        }
+                        last_seq = 0;
+                        last_shared = None;
+                    }
+
+                    // 4. Wait for next WGC DXGI shared VRAM frame (sub-0.1 ms condvar wakeup)
+                    let frame_to_encode: Option<(GpuSharedFrame, u64)> =
+                        if let Some(consumer) = &active_consumer {
+                            if let Some(fresh) = consumer.wait_next_gpu_frame(last_seq, wait_slice) {
+                                last_seq = fresh.seq;
+                                last_shared = Some(fresh);
+                                let raw_pts = clock.pts_us_for(fresh.captured_at);
+                                Some((fresh, raw_pts))
+                            } else if let Some(prev) = last_shared
+                                && last_encode_at.elapsed() >= frame_interval
+                            {
+                                // Static screen keepalive: re-encode cached VRAM texture at target FPS
+                                // so Twitch/YouTube never stall on menus/loading screens.
+                                Some((prev, clock.now_pts_us()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(12));
+                            None
+                        };
+
+                    if let Some((shared, raw_pts)) = frame_to_encode {
+                        let pts_us = if last_video_pts_us == 0 {
+                            raw_pts
+                        } else {
+                            raw_pts.max(last_video_pts_us.saturating_add(1000))
+                        };
+                        last_video_pts_us = pts_us;
+                        last_encode_at = Instant::now();
+
+                        let origin = *base_pts_us.get_or_insert(pts_us);
+                        if kf_enc.swap(false, Ordering::AcqRel) {
+                            gpu_h264.request_keyframe();
+                        }
+
+                        let (src_rect, dest_rect) = compute_vpe_rects(
+                            [shared.width, shared.height],
+                            [config.width, config.height],
+                            &scene.primary_transform,
+                        );
+
+                        if let Ok(encoded_pkts) = gpu_h264.encode_shared_handle(
+                            shared.shared_handle,
+                            src_rect,
+                            dest_rect,
+                            &scene.overlays,
+                            pts_us,
+                            frame_dur_us,
+                        ) {
+                            let now = Instant::now();
+                            for epkt in encoded_pkts {
+                                if (last_avc_seq.is_none() || epkt.is_keyframe)
+                                    && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
+                                {
+                                    let cfg = build_avc_decoder_config(&sps, &pps);
+                                    let seq = build_flv_video_seq_header(&cfg);
+                                    last_avc_seq = Some(seq.clone());
+                                    broadcast_packet(
+                                        &target_senders,
+                                        FanoutPacket::VideoSeqHeader(seq),
+                                    );
+                                }
+
+                                annex_b_to_avcc_into(&epkt.annex_b, &mut avcc_scratch);
+                                if avcc_scratch.is_empty() {
+                                    continue;
+                                }
+                                let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
+                                let flv = build_flv_video_frame(&avcc_scratch, epkt.is_keyframe);
+                                emit_or_queue(
+                                    &mut delay_fifo,
+                                    now,
+                                    FanoutPacket::Video {
+                                        timestamp_ms: ts_ms,
+                                        is_keyframe: epkt.is_keyframe,
+                                        seq_header: if epkt.is_keyframe {
+                                            last_avc_seq.clone()
+                                        } else {
+                                            None
+                                        },
+                                        flv_data: flv,
+                                    },
+                                    &target_senders,
+                                );
+                                vf_enc.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    // 5. Service compressed delay FIFO on every loop tick
+                    if delay_fifo.is_enabled() {
+                        let now = Instant::now();
+                        let rem_ms = delay_fifo.remaining_ms(now);
+                        delay_rem_enc.store(rem_ms, Ordering::Relaxed);
+                        delay_buf_enc.store(delay_fifo.buffered_ms(now), Ordering::Relaxed);
+                        delay_ram_enc.store(delay_fifo.total_bytes() as u64, Ordering::Relaxed);
+
+                        if !delay_ready_enc.load(Ordering::Acquire) && rem_ms <= 1500 {
+                            if let Some(vseq) = &last_avc_seq {
+                                broadcast_packet(
+                                    &target_senders,
+                                    FanoutPacket::VideoSeqHeader(vseq.clone()),
+                                );
+                            }
+                            broadcast_packet(
+                                &target_senders,
+                                FanoutPacket::AudioSeqHeader(aac_seq.clone()),
+                            );
+                            delay_ready_enc.store(true, Ordering::Release);
+                        }
+
+                        ready_batch.clear();
+                        delay_fifo.pop_ready(now, &mut ready_batch);
+                        for pkt in ready_batch.drain(..) {
+                            broadcast_packet(&target_senders, pkt);
+                        }
+                    }
+                }
+
+                if let Some(old) = active_consumer.take() {
+                    old.unregister_gpu_direct_consumer();
+                }
+            })
+            .map_err(|e| OutputError::Thread(e.to_string()))?;
+
+        let encoder_name = match init_rx.recv() {
+            Ok(Ok(name)) => name,
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = encoder_worker.join();
+                for w in target_workers {
+                    let _ = w.join();
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = encoder_worker.join();
+                for w in target_workers {
+                    let _ = w.join();
+                }
+                return Err(OutputError::Thread(
+                    "GPU-Direct encoder exited during startup".to_owned(),
+                ));
+            }
+        };
+
+        Ok(Self {
+            started_at: Instant::now(),
+            encoder_name,
+            delay_secs,
+            gpu_direct: true,
+            video_tx: None,
+            recycle_rx,
+            recycle_tx,
+            gpu_scene: Some(gpu_scene),
+            gpu_overlay_tx: Some(gpu_overlay_tx),
+            stop_flag,
+            encoded_video_frames,
+            dropped_encoder_frames,
+            delay_buffered_ms,
+            delay_ram_bytes,
+            target_states,
+            encoder_worker: Some(encoder_worker),
+            target_workers,
+        })
+    }
+
+    /// Returns `true` if this stream runs on the zero-copy D3D11 GPU-Direct pipeline
+    /// (decoupled from `wgpu` UI compositing & readbacks).
+    pub fn is_gpu_direct(&self) -> bool {
+        self.gpu_direct
+    }
+
+    /// Updates the live primary capture source, framing transform, and overlay placements
+    /// for a GPU-Direct session without blocking or interrupting the stream.
+    pub fn update_gpu_scene(&self, scene: GpuDirectSceneState) {
+        if let Some(slot) = &self.gpu_scene
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = scene;
+        }
+    }
+
+    /// Uploads or replaces a cached overlay texture in the GPU-Direct encoder's VRAM.
+    pub fn upsert_gpu_overlay(&self, upload: GpuOverlayUpload) {
+        if let Some(tx) = &self.gpu_overlay_tx {
+            let _ = tx.try_send(GpuOverlayCommand::Upsert(upload));
+        }
+    }
+
+    /// Removes a deleted overlay texture from the GPU-Direct encoder's VRAM.
+    pub fn remove_gpu_overlay(&self, layer_id: u64) {
+        if let Some(tx) = &self.gpu_overlay_tx {
+            let _ = tx.try_send(GpuOverlayCommand::Remove(layer_id));
+        }
     }
 
     /// Submits one composited RGBA frame with ZERO per-frame heap allocations (reuses pooled buffers)
@@ -906,6 +1541,14 @@ impl MultiStreamSession {
     fn shutdown_internal(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.video_tx.take();
+        self.gpu_overlay_tx.take();
+        if let Some(slot) = &self.gpu_scene
+            && let Ok(mut guard) = slot.lock()
+            && let Some(c) = guard.primary_capture.take()
+        {
+            // Wake condvar immediately so GPU-Direct thread exits without waiting for timeout
+            c.wake_gpu_waiters();
+        }
         if let Some(worker) = self.encoder_worker.take() {
             let _ = worker.join();
         }
@@ -1466,5 +2109,137 @@ mod tests {
         fifo.pop_ready(t0 + Duration::from_secs(16), &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(fifo.total_bytes(), 0);
+    }
+
+    #[test]
+    fn compute_vpe_rects_handles_stretch_cover_and_contain_accurately() {
+        // 1) Valorant 1440x1080 4:3 stretched -> 1920x1080 16:9 full output
+        let mut tf = LayerTransform::fullscreen();
+        tf.fit_mode = LayerFitMode::Stretch;
+        let (src, dst) = compute_vpe_rects([1440, 1080], [1920, 1080], &tf);
+        assert_eq!((src.left, src.top, src.right, src.bottom), (0, 0, 1440, 1080));
+        assert_eq!((dst.left, dst.top, dst.right, dst.bottom), (0, 0, 1920, 1080));
+
+        // 2) 1920x1080 16:9 -> 1080x1920 9:16 TikTok Cover (center horizontal crop, zero squish)
+        tf.fit_mode = LayerFitMode::Cover;
+        let (src, dst) = compute_vpe_rects([1920, 1080], [1080, 1920], &tf);
+        assert_eq!(src.top, 0);
+        assert_eq!(src.bottom, 1080);
+        assert_eq!(src.right - src.left, 608); // 1080 * 9/16 = 607.5 -> 608 px centered crop
+        assert_eq!((dst.left, dst.top, dst.right, dst.bottom), (0, 0, 1080, 1920));
+
+        // 3) 1440x1080 4:3 -> 1920x1080 16:9 Contain (pillarboxed 1440px wide centered)
+        tf.fit_mode = LayerFitMode::Contain;
+        let (src, dst) = compute_vpe_rects([1440, 1080], [1920, 1080], &tf);
+        assert_eq!((src.left, src.top, src.right, src.bottom), (0, 0, 1440, 1080));
+        assert_eq!((dst.left, dst.top, dst.right, dst.bottom), (240, 0, 1680, 1080));
+    }
+
+    #[test]
+    fn live_wgc_dxgi_shared_to_gpu_direct_nvenc_zero_cpu_copy_pipeline() {
+        use rustcast_capture::{CaptureSession, list_monitors};
+        use rustcast_core::LatestFrameMailbox;
+
+        let monitors = match list_monitors() {
+            Ok(m) if !m.is_empty() => m,
+            _ => return, // Skip cleanly on headless CI without displays
+        };
+        let mut gpu_enc = match GpuDirectH264Encoder::create(Mp4EncoderConfig::high_quality(
+            1920, 1080, 60,
+        )) {
+            Ok(e) => e,
+            Err(_) => return, // Skip cleanly on headless CI without hardware MFT
+        };
+
+        let (producer, consumer) = LatestFrameMailbox::new();
+        // Simulate tabbed into Valorant: preview_paused=true (0 CPU staging copies!),
+        // GPU-Direct consumer registered (DXGI shared VRAM texture ONLY!)
+        consumer.set_preview_paused(true);
+        consumer.set_min_interval_ms(15);
+        consumer.register_gpu_direct_consumer();
+
+        let cap = CaptureSession::start_monitor(0, producer)
+            .expect("live monitor 0 capture should start");
+
+        // Wait up to 2s for first live WGC DXGI shared VRAM handle from Windows DWM
+        let mut last_seq = 0u64;
+        let mut first_shared = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(f) = consumer.wait_next_gpu_frame(last_seq, Duration::from_millis(100)) {
+                last_seq = f.seq;
+                first_shared = Some(f);
+                break;
+            }
+        }
+
+        let shared = first_shared.expect("WGC must publish a live DXGI shared VRAM handle");
+        assert_ne!(shared.shared_handle, 0);
+        assert!(shared.width >= 640 && shared.height >= 360);
+
+        // Encode 60 frames straight from live WGC DXGI shared VRAM texture (0.0 MB/s PCIe!)
+        let tf = LayerTransform::fullscreen();
+        let (src_rect, dst_rect) =
+            compute_vpe_rects([shared.width, shared.height], [1920, 1080], &tf);
+        let t0 = Instant::now();
+        let mut total_pkts = 0usize;
+        let mut keyframes = 0usize;
+        let mut sps_pps_found = 0usize;
+        let mut current = shared;
+
+        for idx in 0..60u64 {
+            if let Some(newer) = consumer.latest_gpu_frame()
+                && newer.seq > last_seq
+            {
+                last_seq = newer.seq;
+                current = newer;
+            }
+            let pkts = gpu_enc
+                .encode_shared_handle(
+                    current.shared_handle,
+                    src_rect,
+                    dst_rect,
+                    &[],
+                    idx * 16_667,
+                    16_667,
+                )
+                .expect("GPU-Direct encode of live WGC DXGI shared handle failed");
+            for p in pkts {
+                total_pkts += 1;
+                if p.is_keyframe {
+                    keyframes += 1;
+                }
+                if extract_sps_pps(&p.annex_b).is_some() {
+                    sps_pps_found += 1;
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // PROOF OF ZERO PCIe PIXEL READBACK: WGC must NOT have copied ANY frame to CPU RAM!
+        assert!(
+            consumer.take_latest().is_none(),
+            "Zero-Copy Gaming Mode violated: CPU staging frame was published while preview_paused=true!"
+        );
+
+        consumer.unregister_gpu_direct_consumer();
+        cap.stop();
+
+        eprintln!(
+            "LIVE E2E WGC ({}x{}, monitor {}) -> DXGI Shared VRAM -> VPE -> {}: 60 frames in {:.1} ms ({:.2} ms/frame = {:.0} FPS) | pkts={} kf={} sps_pps={} | CPU staging copies=0",
+            current.width,
+            current.height,
+            monitors[0].name,
+            gpu_enc.encoder_name(),
+            elapsed_ms,
+            elapsed_ms / 60.0,
+            60_000.0 / elapsed_ms.max(0.1),
+            total_pkts,
+            keyframes,
+            sps_pps_found,
+        );
+        assert!(total_pkts >= 45, "expected live encoded H.264 packets, got {total_pkts}");
+        assert!(keyframes >= 1, "expected at least 1 IDR keyframe");
+        assert!(sps_pps_found >= 1, "expected valid SPS/PPS headers");
     }
 }

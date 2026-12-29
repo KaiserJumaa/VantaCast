@@ -9,7 +9,7 @@ pub mod scene;
 use std::time::Instant;
 
 pub use clock::{MasterClock, MixedAudioPacket};
-pub use mailbox::{FrameConsumer, FrameProducer, LatestFrameMailbox};
+pub use mailbox::{FrameConsumer, FrameProducer, GpuSharedFrame, LatestFrameMailbox};
 pub use metrics::PipelineMetrics;
 pub use scene::{
     CanvasPreset, CanvasTarget, LandscapeResolution, Layer, LayerFitMode, LayerKind,

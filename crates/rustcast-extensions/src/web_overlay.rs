@@ -94,6 +94,7 @@ pub fn launch_live_overlay_window(url: &str, width: u32, height: u32) -> Result<
 /// Background polling worker for one Web Extension / OBS Browser Source URL layer.
 pub struct WebOverlayWorker {
     stop_flag: Arc<AtomicBool>,
+    game_paused: Arc<AtomicBool>,
     refresh_tx: Sender<()>,
     handle: Option<JoinHandle<()>>,
 }
@@ -107,6 +108,29 @@ impl WebOverlayWorker {
         refresh_secs: u32,
         frame_tx: Sender<WebOverlayFrame>,
     ) -> Result<Self, ExtensionError> {
+        Self::start_with_game_pause(
+            layer_id,
+            url,
+            width,
+            height,
+            refresh_secs,
+            frame_tx,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Starts a background web overlay worker that pauses automatic headless Chromium spawns
+    /// while `game_paused` is `true` (after the initial rank card has rendered) so Valorant never
+    /// gets a mid-round CPU stutter! Manual `trigger_refresh()` still works immediately anytime.
+    pub fn start_with_game_pause(
+        layer_id: u64,
+        url: String,
+        width: u32,
+        height: u32,
+        refresh_secs: u32,
+        frame_tx: Sender<WebOverlayFrame>,
+        game_paused: Arc<AtomicBool>,
+    ) -> Result<Self, ExtensionError> {
         let valid_url = validate_overlay_url(&url)?;
         let browser = find_system_edge_exe().ok_or_else(|| {
             ExtensionError::Render(
@@ -117,6 +141,7 @@ impl WebOverlayWorker {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>();
         let stop_bg = Arc::clone(&stop_flag);
+        let pause_bg = Arc::clone(&game_paused);
 
         let w = width.clamp(240, 1920);
         let h = height.clamp(80, 1080);
@@ -129,15 +154,22 @@ impl WebOverlayWorker {
             .spawn(move || {
                 run_web_overlay_loop(
                     layer_id, browser, valid_url, w, h, interval, frame_tx, refresh_rx, stop_bg,
+                    pause_bg,
                 );
             })
             .map_err(|e| ExtensionError::Render(e.to_string()))?;
 
         Ok(Self {
             stop_flag,
+            game_paused,
             refresh_tx,
             handle: Some(handle),
         })
+    }
+
+    /// Notifies the worker whether a fullscreen game is currently focused (pauses auto-spawns).
+    pub fn set_game_paused(&self, paused: bool) {
+        self.game_paused.store(paused, Ordering::Release);
     }
 
     /// Triggers an immediate background refresh of this web extension overlay.
@@ -178,6 +210,7 @@ fn run_web_overlay_loop(
     frame_tx: Sender<WebOverlayFrame>,
     refresh_rx: Receiver<()>,
     stop_flag: Arc<AtomicBool>,
+    game_paused: Arc<AtomicBool>,
 ) {
     let cache_dir = resolve_web_overlay_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -186,8 +219,27 @@ fn run_web_overlay_loop(
     let _ = std::fs::create_dir_all(&profile_dir);
 
     let mut reported_error = false;
+    let mut has_rendered_once = false;
 
     while !stop_flag.load(Ordering::Acquire) {
+        // After the initial rank card is cached in VRAM, NEVER spawn headless Chromium mid-round
+        // while tabbed into Valorant! Refresh immediately as soon as the user tabs out or clicks Refresh.
+        if has_rendered_once && game_paused.load(Ordering::Acquire) {
+            let mut manual = false;
+            while game_paused.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+                if refresh_rx.recv_timeout(Duration::from_millis(250)).is_ok() {
+                    manual = true;
+                    break;
+                }
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if !manual {
+                // Brief settle after tabbing out of Valorant
+                if refresh_rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+            }
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -235,6 +287,7 @@ fn run_web_overlay_loop(
                         error: None,
                     });
                     succeeded = true;
+                    has_rendered_once = true;
                     reported_error = false;
                 } else if !reported_error {
                     reported_error = true;

@@ -10,7 +10,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -168,6 +169,19 @@ pub fn is_current_process_foreground() -> bool {
         let mut fg_pid = 0u32;
         let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
         fg_pid == GetCurrentProcessId()
+    }
+}
+
+/// Lowers or restores the calling UI thread's Win32 scheduler priority so fullscreen games
+/// (Valorant, CS2, Apex) and Windows raw mouse/keyboard dispatch always preempt background UI ticks.
+pub fn set_current_thread_below_normal(below_normal: bool) {
+    unsafe {
+        let prio = if below_normal {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
 }
 

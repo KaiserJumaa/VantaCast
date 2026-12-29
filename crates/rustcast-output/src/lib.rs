@@ -7,8 +7,8 @@ pub mod rtmp;
 pub use recorder::{RecordingSession, RecordingStats};
 pub use replay::{EncodedReplayRing, ReplayPacket, make_timestamped_mp4_path};
 pub use rtmp::{
-    MultiStreamSession, MultiStreamStats, ParsedRtmpEndpoint, StreamPlatform, StreamTarget,
-    TargetState, TargetTelemetry, parse_rtmp_url,
+    GpuDirectSceneState, MultiStreamSession, MultiStreamStats, ParsedRtmpEndpoint, StreamPlatform,
+    StreamTarget, TargetState, TargetTelemetry, compute_vpe_rects, parse_rtmp_url,
 };
 
 use thiserror::Error;

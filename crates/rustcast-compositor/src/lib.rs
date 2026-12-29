@@ -369,14 +369,28 @@ impl GpuCompositor {
         layer_id: u64,
         path: &Path,
     ) -> Result<[u32; 2], CompositorError> {
+        let (w, h, _) = self.load_image_layer_rgba(device, queue, layer_id, path)?;
+        Ok([w, h])
+    }
+
+    /// Decodes a PNG/JPEG/WebP overlay image from disk, uploads it to the wgpu compositor,
+    /// and returns `(width, height, rgba_bytes)` so GPU-Direct VPE encoders can cache it in VRAM.
+    pub fn load_image_layer_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_id: u64,
+        path: &Path,
+    ) -> Result<(u32, u32, Vec<u8>), CompositorError> {
         let img = image::open(path).map_err(|e| CompositorError::ImageLoad {
             path: path.display().to_string(),
             reason: e.to_string(),
         })?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        self.upload_layer_rgba(device, queue, layer_id, w, h, rgba.as_raw());
-        Ok([w, h])
+        let raw = rgba.into_raw();
+        self.upload_layer_rgba(device, queue, layer_id, w, h, &raw);
+        Ok((w, h, raw))
     }
 
     pub fn remove_layer_texture(&mut self, layer_id: u64) {

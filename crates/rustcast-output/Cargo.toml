@@ -12,3 +12,6 @@ tracing.workspace = true
 rml_rtmp.workspace = true
 native-tls.workspace = true
 bytes.workspace = true
+
+[dev-dependencies]
+rustcast-capture = { path = "../rustcast-capture" }

@@ -3375,6 +3375,7 @@ dependencies = [
  "bytes",
  "native-tls",
  "rml_rtmp",
+ "rustcast-capture",
  "rustcast-core",
  "rustcast-encode",
  "thiserror 2.0.24",

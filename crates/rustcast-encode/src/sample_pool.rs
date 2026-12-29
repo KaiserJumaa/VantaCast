@@ -133,7 +133,7 @@ impl MfSamplePool {
 /// Safety: `raw` must be a valid non-null COM interface pointer whose vtable begins with `IUnknown`
 /// (`QueryInterface`, `AddRef`, `Release`).
 #[inline]
-unsafe fn com_refcount(raw: *mut c_void) -> u32 {
+pub(crate) unsafe fn com_refcount(raw: *mut c_void) -> u32 {
     if raw.is_null() {
         return 0;
     }

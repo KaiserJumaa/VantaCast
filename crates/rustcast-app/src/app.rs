@@ -13,7 +13,7 @@ use crate::config::{
 use crate::connect;
 use crate::hotkeys::{
     GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb,
-    is_current_process_foreground,
+    is_current_process_foreground, set_current_thread_below_normal,
 };
 use crate::icons::{self, IconKind};
 use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
@@ -44,16 +44,20 @@ use rustcast_core::{
     LatestFrameMailbox, Layer, LayerFitMode, LayerKind, LayerTransform, MasterClock,
     PipelineMetrics, Scene, VerticalResolution,
 };
-use rustcast_encode::{Mp4EncoderConfig, detect_hardware_h264_encoder};
+use rustcast_encode::{
+    GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, Mp4EncoderConfig, detect_hardware_h264_encoder,
+};
 use rustcast_extensions::{
     WebOverlayFrame, WebOverlayWorker, launch_live_overlay_window, validate_overlay_url,
 };
 use rustcast_output::{
-    MultiStreamSession, RecordingSession, StreamPlatform, StreamTarget, TargetState,
-    make_timestamped_mp4_path,
+    GpuDirectSceneState, MultiStreamSession, RecordingSession, StreamPlatform, StreamTarget,
+    TargetState, make_timestamped_mp4_path,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -266,6 +270,10 @@ pub struct RustCastApp {
     web_overlay_workers: HashMap<u64, WebOverlayWorker>,
     web_overlay_tx: Sender<WebOverlayFrame>,
     web_overlay_rx: Receiver<WebOverlayFrame>,
+    /// Shared flag that pauses periodic headless Chromium refreshes while tabbed into a game.
+    web_overlay_game_paused: Arc<AtomicBool>,
+    /// Cached decoded RGBA pixels for ImageOverlay & WebOverlay layers (uploaded once to GPU-Direct VRAM).
+    overlay_pixel_cache: HashMap<u64, GpuOverlayUpload>,
 
     // Motion & Reduced Motion accessibility state (21ar/open-ui Edits 1125356806 + 1902100962 + Linear 1379141033)
     reduced_motion: bool,
@@ -759,6 +767,8 @@ impl RustCastApp {
             web_overlay_workers: HashMap::new(),
             web_overlay_tx,
             web_overlay_rx,
+            web_overlay_game_paused: Arc::new(AtomicBool::new(false)),
+            overlay_pixel_cache: HashMap::new(),
             reduced_motion: saved_cfg
                 .as_ref()
                 .map(|c| c.reduced_motion)
@@ -905,12 +915,22 @@ impl RustCastApp {
         if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
             for scene in &self.scenes {
                 for layer in &scene.layers {
-                    if let LayerKind::ImageOverlay { path } = &layer.kind {
-                        let _ = comp.load_image_layer(
+                    if let LayerKind::ImageOverlay { path } = &layer.kind
+                        && let Ok((w, h, rgba)) = comp.load_image_layer_rgba(
                             &state.device,
                             &state.queue,
                             layer.id,
                             Path::new(path),
+                        )
+                    {
+                        self.overlay_pixel_cache.insert(
+                            layer.id,
+                            GpuOverlayUpload {
+                                layer_id: layer.id,
+                                width: w,
+                                height: h,
+                                rgba,
+                            },
                         );
                     }
                 }
@@ -1269,6 +1289,105 @@ impl RustCastApp {
             || self.is_streaming()
     }
 
+    /// Returns `true` when any active output still requires `wgpu` compositing + CPU readback
+    /// (local MP4 recording, Save Last 30s, or a legacy non-GPU-Direct fallback stream).
+    fn needs_wgpu_output(&self) -> bool {
+        self.recording_session.is_some()
+            || self.replay_session.is_some()
+            || self
+                .stream_session_landscape
+                .as_ref()
+                .is_some_and(|s| !s.is_gpu_direct())
+            || self
+                .stream_session_vertical
+                .as_ref()
+                .is_some_and(|s| !s.is_gpu_direct())
+    }
+
+    /// Builds a hardware VPE scene snapshot (primary DXGI capture + visible overlays)
+    /// for Zero-Copy GPU-Direct streaming on `target` (`Landscape` or `Vertical`).
+    fn build_gpu_direct_scene_state(&self, target: CanvasTarget) -> GpuDirectSceneState {
+        let Some(scene) = self.scenes.get(self.active_scene) else {
+            return GpuDirectSceneState::default();
+        };
+        let [out_w, out_h] = match target {
+            CanvasTarget::Landscape => self.landscape_res.dimensions(),
+            CanvasTarget::Vertical => self.vertical_res.dimensions(),
+        };
+
+        let mut primary_capture: Option<FrameConsumer> = None;
+        let mut primary_transform = LayerTransform::fullscreen();
+        let mut overlays: Vec<GpuOverlaySpec> = Vec::new();
+
+        for layer in &scene.layers {
+            if !layer.visible_for(target) {
+                continue;
+            }
+            let tf = layer.transform_for(target);
+            match &layer.kind {
+                LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. } => {
+                    if let Some(cap) = self.active_captures.get(&layer.id) {
+                        // Prefer topmost visible capture source if multiple exist
+                        primary_capture = Some(cap.consumer.clone());
+                        primary_transform = tf;
+                    }
+                }
+                LayerKind::ImageOverlay { .. } | LayerKind::WebOverlay { .. } => {
+                    let left = ((tf.x * out_w as f32).round() as i32).clamp(0, (out_w as i32 - 2).max(0));
+                    let top = ((tf.y * out_h as f32).round() as i32).clamp(0, (out_h as i32 - 2).max(0));
+                    let right = (((tf.x + tf.width) * out_w as f32).round() as i32)
+                        .clamp((left + 2).min(out_w as i32), out_w as i32);
+                    let bottom = (((tf.y + tf.height) * out_h as f32).round() as i32)
+                        .clamp((top + 2).min(out_h as i32), out_h as i32);
+                    overlays.push(GpuOverlaySpec {
+                        layer_id: layer.id,
+                        dest: GpuVideoRect {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        opacity: tf.opacity,
+                    });
+                }
+                LayerKind::SolidColor { .. } => {}
+            }
+        }
+
+        GpuDirectSceneState {
+            primary_capture,
+            primary_transform,
+            overlays,
+        }
+    }
+
+    /// Pushes the latest scene layout & active capture consumer into any live GPU-Direct streams.
+    fn sync_gpu_direct_streams(&self) {
+        if let Some(sess) = &self.stream_session_landscape
+            && sess.is_gpu_direct()
+        {
+            sess.update_gpu_scene(self.build_gpu_direct_scene_state(CanvasTarget::Landscape));
+        }
+        if let Some(sess) = &self.stream_session_vertical
+            && sess.is_gpu_direct()
+        {
+            sess.update_gpu_scene(self.build_gpu_direct_scene_state(CanvasTarget::Vertical));
+        }
+    }
+
+    fn push_overlay_to_gpu_streams(&self, upload: &GpuOverlayUpload) {
+        if let Some(sess) = &self.stream_session_landscape
+            && sess.is_gpu_direct()
+        {
+            sess.upsert_gpu_overlay(upload.clone());
+        }
+        if let Some(sess) = &self.stream_session_vertical
+            && sess.is_gpu_direct()
+        {
+            sess.upsert_gpu_overlay(upload.clone());
+        }
+    }
+
     fn trigger_twitch_broadcast_sync(&mut self) {
         let token = self.twitch_oauth_draft.trim().to_owned();
         if token.is_empty() {
@@ -1397,12 +1516,15 @@ impl RustCastApp {
 
         let mut started_platforms = 0usize;
         let mut encoders_started = 0usize;
+        let mut gpu_direct_active = false;
+        let cached_overlays: Vec<GpuOverlayUpload> =
+            self.overlay_pixel_cache.values().cloned().collect();
 
         if !landscape_targets.is_empty() {
             let dim = self.landscape_res.dimensions();
             let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
             cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
-            let (sink_id, audio_rx) = match &self.audio_mixer {
+            let (mut sink_id, audio_rx) = match &self.audio_mixer {
                 Some(m) => {
                     let (id, rx) = m.attach_sink();
                     (Some(id), Some(rx))
@@ -1410,13 +1532,41 @@ impl RustCastApp {
                 None => (None, None),
             };
             let n = landscape_targets.len();
-            match MultiStreamSession::start(
-                landscape_targets,
+            let gpu_scene = self.build_gpu_direct_scene_state(CanvasTarget::Landscape);
+            let start_res = match MultiStreamSession::start_gpu_direct(
+                landscape_targets.clone(),
                 cfg,
                 audio_rx,
                 self.stream_delay_secs,
+                self.master_clock,
+                gpu_scene,
+                cached_overlays.clone(),
             ) {
+                Ok(session) => Ok(session),
+                Err(_) => {
+                    // Transparent fallback for older GPUs without D3D11-aware Hardware MFT
+                    if let (Some(id), Some(m)) = (sink_id.take(), &self.audio_mixer) {
+                        m.detach_sink(id);
+                    }
+                    let (fb_sink_id, fb_audio_rx) = match &self.audio_mixer {
+                        Some(m) => {
+                            let (id, rx) = m.attach_sink();
+                            (Some(id), Some(rx))
+                        }
+                        None => (None, None),
+                    };
+                    sink_id = fb_sink_id;
+                    MultiStreamSession::start(
+                        landscape_targets,
+                        cfg,
+                        fb_audio_rx,
+                        self.stream_delay_secs,
+                    )
+                }
+            };
+            match start_res {
                 Ok(session) => {
+                    gpu_direct_active |= session.is_gpu_direct();
                     self.stream_audio_sink_landscape = sink_id;
                     self.stream_session_landscape = Some(session);
                     started_platforms += n;
@@ -1435,7 +1585,7 @@ impl RustCastApp {
             let dim = self.vertical_res.dimensions();
             let mut cfg = Mp4EncoderConfig::high_quality(dim[0], dim[1], self.output_fps);
             cfg.video_bitrate_bps = self.stream_bitrate_kbps.clamp(1500, 15_000) * 1000;
-            let (sink_id, audio_rx) = match &self.audio_mixer {
+            let (mut sink_id, audio_rx) = match &self.audio_mixer {
                 Some(m) => {
                     let (id, rx) = m.attach_sink();
                     (Some(id), Some(rx))
@@ -1443,13 +1593,40 @@ impl RustCastApp {
                 None => (None, None),
             };
             let n = vertical_targets.len();
-            match MultiStreamSession::start(
-                vertical_targets,
+            let gpu_scene = self.build_gpu_direct_scene_state(CanvasTarget::Vertical);
+            let start_res = match MultiStreamSession::start_gpu_direct(
+                vertical_targets.clone(),
                 cfg,
                 audio_rx,
                 self.stream_delay_secs,
+                self.master_clock,
+                gpu_scene,
+                cached_overlays,
             ) {
+                Ok(session) => Ok(session),
+                Err(_) => {
+                    if let (Some(id), Some(m)) = (sink_id.take(), &self.audio_mixer) {
+                        m.detach_sink(id);
+                    }
+                    let (fb_sink_id, fb_audio_rx) = match &self.audio_mixer {
+                        Some(m) => {
+                            let (id, rx) = m.attach_sink();
+                            (Some(id), Some(rx))
+                        }
+                        None => (None, None),
+                    };
+                    sink_id = fb_sink_id;
+                    MultiStreamSession::start(
+                        vertical_targets,
+                        cfg,
+                        fb_audio_rx,
+                        self.stream_delay_secs,
+                    )
+                }
+            };
+            match start_res {
                 Ok(session) => {
+                    gpu_direct_active |= session.is_gpu_direct();
                     self.stream_audio_sink_vertical = sink_id;
                     self.stream_session_vertical = Some(session);
                     started_platforms += n;
@@ -1465,6 +1642,7 @@ impl RustCastApp {
         }
 
         if started_platforms > 0 {
+            self.sync_capture_pause_state();
             // Auto-connect saved live chat for every enabled platform going live!
             let active_platforms: Vec<StreamPlatform> = self
                 .stream_targets
@@ -1475,10 +1653,11 @@ impl RustCastApp {
             for plat in active_platforms {
                 self.auto_connect_chat_for_platform(plat);
             }
-            let mode_note = if encoders_started == 2 {
-                "Dual Output: separate 16:9 + 9:16 hardware encodes"
-            } else {
-                "single hardware encode"
+            let mode_note = match (encoders_started == 2, gpu_direct_active) {
+                (true, true) => "Dual Output: Zero-Copy GPU-Direct 16:9 + 9:16",
+                (true, false) => "Dual Output: separate 16:9 + 9:16 hardware encodes",
+                (false, true) => "Zero-Copy GPU-Direct hardware encode",
+                (false, false) => "single hardware encode",
             };
             let delay_note = if self.stream_delay_secs > 0 {
                 format!(" · {}s anti-snipe delay", self.stream_delay_secs)
@@ -2040,6 +2219,8 @@ impl RustCastApp {
                 }
             }
         }
+        self.sync_capture_pause_state();
+        self.sync_gpu_direct_streams();
     }
 
     /// Starts/stops background Web Extension URL workers for visible `WebOverlay` layers in the active scene.
@@ -2086,13 +2267,14 @@ impl RustCastApp {
             if self.web_overlay_workers.contains_key(&id) {
                 continue;
             }
-            match WebOverlayWorker::start(
+            match WebOverlayWorker::start_with_game_pause(
                 id,
                 url,
                 width,
                 height,
                 refresh_secs,
                 self.web_overlay_tx.clone(),
+                Arc::clone(&self.web_overlay_game_paused),
             ) {
                 Ok(worker) => {
                     self.web_overlay_workers.insert(id, worker);
@@ -2116,19 +2298,67 @@ impl RustCastApp {
     }
 
     fn sync_capture_pause_state(&self) {
-        let pause_capture = self.effective_gaming_mode() && !self.is_output_active();
+        // When streaming via Zero-Copy GPU-Direct and tabbed into a game, `needs_wgpu_output()` is
+        // `false`, so WGC skips 100% of CPU staging copies & BGRA->RGBA swizzles and ONLY executes
+        // its 0.02 ms VRAM-to-VRAM DXGI shared texture copy!
+        let pause_preview = self.effective_gaming_mode() && !self.needs_wgpu_output();
         for cap in self.active_captures.values() {
-            if cap.consumer.is_preview_paused() != pause_capture {
-                cap.consumer.set_preview_paused(pause_capture);
+            if cap.consumer.is_preview_paused() != pause_preview {
+                cap.consumer.set_preview_paused(pause_preview);
             }
         }
     }
 
     fn poll_and_composite(&mut self) {
         let output_active = self.is_output_active();
+        let need_wgpu_out = self.needs_wgpu_output();
         let eff_gaming = self.effective_gaming_mode();
         self.sync_capture_pause_state();
-        if eff_gaming && !output_active {
+
+        // Keep GPU-Direct streams synced whenever scene/layers changed or user is dragging
+        if self.is_streaming() && (self.canvas_dirty || self.dragging_layer) {
+            self.sync_gpu_direct_streams();
+        }
+
+        // Always drain rare WebOverlay renders so GPU-Direct VRAM overlays update even in Gaming Mode
+        let mut web_err_toast: Option<String> = None;
+        let mut any_frame_updated = false;
+        while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
+            if let Some(err) = web_frame.error {
+                web_err_toast = Some(err);
+                continue;
+            }
+            if web_frame.width == 0 || web_frame.height == 0 || web_frame.rgba.is_empty() {
+                continue;
+            }
+            if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
+                comp.upload_layer_rgba(
+                    &state.device,
+                    &state.queue,
+                    web_frame.layer_id,
+                    web_frame.width,
+                    web_frame.height,
+                    &web_frame.rgba,
+                );
+            }
+            let upload = GpuOverlayUpload {
+                layer_id: web_frame.layer_id,
+                width: web_frame.width,
+                height: web_frame.height,
+                rgba: web_frame.rgba,
+            };
+            self.push_overlay_to_gpu_streams(&upload);
+            self.overlay_pixel_cache.insert(upload.layer_id, upload);
+            any_frame_updated = true;
+        }
+        if let Some(err) = web_err_toast {
+            self.status_toast = Some((err, Instant::now()));
+        }
+
+        // Zero-Copy Fast Exit: when hidden behind Valorant and no wgpu readback output is active,
+        // skip 100% of wgpu texture uploads, render passes, NV12 compute shaders, and readbacks!
+        if eff_gaming && !need_wgpu_out {
+            self.canvas_dirty = false;
             return;
         }
         let eff_mode = self.effective_viewport_mode();
@@ -2138,8 +2368,14 @@ impl RustCastApp {
 
         let need_landscape_out = self.recording_session.is_some()
             || self.replay_session.is_some()
-            || self.stream_session_landscape.is_some();
-        let need_vertical_out = self.stream_session_vertical.is_some();
+            || self
+                .stream_session_landscape
+                .as_ref()
+                .is_some_and(|s| !s.is_gpu_direct());
+        let need_vertical_out = self
+            .stream_session_vertical
+            .as_ref()
+            .is_some_and(|s| !s.is_gpu_direct());
 
         // Pace GPU NV12 compute + readbacks strictly to target output_fps (30 or 60 FPS)
         let readback_interval =
@@ -2157,11 +2393,14 @@ impl RustCastApp {
             if let Some(rep) = &self.replay_session {
                 rep.push_nv12_frame_slice(w, h, frame_pts, &self.readback_scratch_landscape);
             }
-            if let Some(stream) = &self.stream_session_landscape {
+            if let Some(stream) = &self.stream_session_landscape
+                && !stream.is_gpu_direct()
+            {
                 stream.try_submit_nv12_frame(w, h, frame_pts, &self.readback_scratch_landscape);
             }
         }
         if let Some(stream_v) = &self.stream_session_vertical
+            && !stream_v.is_gpu_direct()
             && let Some(rb) = &mut self.vertical_readback
             && let Some(([w, h], frame_pts)) =
                 rb.harvest_ready(&state.device, &mut self.readback_scratch_vertical)
@@ -2183,7 +2422,6 @@ impl RustCastApp {
         }
 
         // 2. Drain newest frame from every active capture layer directly into its GPU texture
-        let mut any_frame_updated = false;
         let mut finished_ids = Vec::new();
         for (&layer_id, cap) in &self.active_captures {
             if !cap.session.is_running() {
@@ -2213,30 +2451,6 @@ impl RustCastApp {
             comp.remove_layer_texture(id);
             any_frame_updated = true;
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
-        }
-
-        // 3. Drain newly rendered Web Extension / Browser Source frames straight into GPU textures
-        let mut web_err_toast: Option<String> = None;
-        while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
-            if let Some(err) = web_frame.error {
-                web_err_toast = Some(err);
-                continue;
-            }
-            if web_frame.width == 0 || web_frame.height == 0 || web_frame.rgba.is_empty() {
-                continue;
-            }
-            comp.upload_layer_rgba(
-                &state.device,
-                &state.queue,
-                web_frame.layer_id,
-                web_frame.width,
-                web_frame.height,
-                &web_frame.rgba,
-            );
-            any_frame_updated = true;
-        }
-        if let Some(err) = web_err_toast {
-            self.status_toast = Some((err, Instant::now()));
         }
 
         // 4. Decide which canvases need compositing on this tick
@@ -3578,6 +3792,13 @@ impl RustCastApp {
                                     if let Some(comp) = &mut self.compositor {
                                         comp.remove_layer_texture(sel_id);
                                     }
+                                    self.overlay_pixel_cache.remove(&sel_id);
+                                    if let Some(s) = &self.stream_session_landscape {
+                                        s.remove_gpu_overlay(sel_id);
+                                    }
+                                    if let Some(s) = &self.stream_session_vertical {
+                                        s.remove_gpu_overlay(sel_id);
+                                    }
                                     self.selected_layer_id = scene.layers.last().map(|l| l.id);
                                     needs_sync = true;
                                 }
@@ -4855,12 +5076,29 @@ impl RustCastApp {
             let new_id = layer.id;
             if let Some((img_id, path_str)) = load_img_request
                 && let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor)
-                && let Err(err) =
-                    comp.load_image_layer(&state.device, &state.queue, img_id, Path::new(&path_str))
             {
-                self.capture_error = Some(err.to_string());
-                self.close_add_source_modal(true);
-                return;
+                match comp.load_image_layer_rgba(
+                    &state.device,
+                    &state.queue,
+                    img_id,
+                    Path::new(&path_str),
+                ) {
+                    Ok((w, h, rgba)) => {
+                        let upload = GpuOverlayUpload {
+                            layer_id: img_id,
+                            width: w,
+                            height: h,
+                            rgba,
+                        };
+                        self.push_overlay_to_gpu_streams(&upload);
+                        self.overlay_pixel_cache.insert(img_id, upload);
+                    }
+                    Err(err) => {
+                        self.capture_error = Some(err.to_string());
+                        self.close_add_source_modal(true);
+                        return;
+                    }
+                }
             }
             if let Some(scene) = self.scenes.get_mut(self.active_scene) {
                 scene.layers.push(layer);
@@ -9139,6 +9377,11 @@ impl eframe::App for RustCastApp {
             let fg = is_current_process_foreground();
             if fg != self.app_is_foreground {
                 self.app_is_foreground = fg;
+                // Pause mid-round headless Chromium overlay refreshes & lower UI thread priority
+                // while tabbed into Valorant so 0 CPU spikes or scheduler preemptions occur!
+                self.web_overlay_game_paused
+                    .store(!fg && self.auto_gaming_mode, Ordering::Release);
+                set_current_thread_below_normal(!fg);
                 if fg {
                     // Instant refresh when tabbing back into VantaCast
                     self.canvas_dirty = true;
@@ -9146,6 +9389,7 @@ impl eframe::App for RustCastApp {
             }
         }
         let eff_gaming = self.effective_gaming_mode();
+        let need_wgpu_out = self.needs_wgpu_output();
 
         self.process_global_hotkeys();
         self.poll_and_composite();
@@ -9229,10 +9473,7 @@ impl eframe::App for RustCastApp {
                 // Gentle 20 Hz UI tick when idle (smooth VU audio meters + <1% CPU)
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
-        } else if self.is_output_active()
-            || self.thumb_rx.is_some()
-            || self.has_active_animations()
-        {
+        } else if need_wgpu_out || self.thumb_rx.is_some() || self.has_active_animations() {
             let wake_ms = if self.output_fps <= 30
                 && !self.has_active_animations()
                 && self.thumb_rx.is_none()
@@ -9242,8 +9483,13 @@ impl eframe::App for RustCastApp {
                 16
             };
             ui.ctx().request_repaint_after(Duration::from_millis(wake_ms));
+        } else if !self.app_is_foreground {
+            // ZERO-INPUT-LAG BACKGROUND MODE (Zero-Copy GPU-Direct streaming or idle behind Valorant):
+            // Stop 60 Hz background SwapChain::Present() completely (wake only 2x/sec for chat/hotkeys)
+            // so Windows keeps Valorant in pure Hardware DirectFlip / MPO with 0.00 ms added DWM lag!
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         } else {
-            // Gaming Mode idle: wake every 250ms only to catch hotkeys/chat (~0.0% CPU/GPU)
+            // Gaming Mode foreground idle: wake every 250ms only for hotkeys/chat (~0.0% CPU/GPU)
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
     }

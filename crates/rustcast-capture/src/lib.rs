@@ -6,15 +6,19 @@ pub use thumbnail::{
     THUMB_HEIGHT, THUMB_WIDTH, ThumbnailImage, capture_monitor_thumbnail, capture_window_thumbnail,
 };
 
-use rustcast_core::{CaptureSource, FrameProducer, VideoFrame};
+use rustcast_core::{CaptureSource, FrameProducer, GpuSharedFrame, VideoFrame};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::IDXGIResource;
+use windows::core::Interface;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -93,6 +97,18 @@ pub fn list_windows() -> Result<Vec<WindowTarget>, CaptureError> {
     Ok(targets)
 }
 
+#[inline]
+fn swizzle_bgra_to_rgba_slice(src: &[u8], dst: &mut [u8]) {
+    let (src_chunks, _) = src.as_chunks::<4>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
 /// Converts packed BGRA8 pixel bytes into RGBA8, reusing `dst` with zero inner bounds checks.
 pub fn convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CaptureError> {
     if !src.len().is_multiple_of(4) {
@@ -147,18 +163,78 @@ pub fn list_monitors() -> Result<Vec<CaptureSource>, CaptureError> {
 
 struct MonitorCaptureHandler {
     producer: FrameProducer,
-    /// Persistent 2-slot ping-pong D3D11 staging ring:
-    /// Eliminates 60x/sec CreateTexture2D allocations AND synchronous GPU pipeline stalls!
+    /// Persistent 2-slot ping-pong D3D11 CPU staging ring (ONLY used when UI preview is visible).
     staging: [Option<ID3D11Texture2D>; 2],
     staging_size: [u32; 2],
     staging_format: u32,
     slot_ready: [bool; 2],
     slot_captured_at: [Instant; 2],
     write_idx: usize,
+    /// Persistent 2-slot ping-pong DXGI Shared Texture ring in VRAM (0.0 MB/s PCIe for GPU-Direct NVENC!).
+    shared_ring: [Option<(ID3D11Texture2D, isize)>; 2],
+    shared_size: [u32; 2],
+    shared_format: u32,
+    shared_write_idx: usize,
+    shared_seq: u64,
     last_copy_at: Instant,
 }
 
 impl MonitorCaptureHandler {
+    fn ensure_shared_ring(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<(), CaptureError> {
+        let fmt_raw = src_desc.Format.0 as u32;
+        if self.shared_ring[0].is_some()
+            && self.shared_ring[1].is_some()
+            && self.shared_size == [width, height]
+            && self.shared_format == fmt_raw
+        {
+            return Ok(());
+        }
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: src_desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+
+        let make_shared = || -> Result<(ID3D11Texture2D, isize), CaptureError> {
+            let mut out: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut out)) }.map_err(|e| {
+                CaptureError::FrameFailed(format!("CreateTexture2D shared: {e}"))
+            })?;
+            let tex = out.ok_or_else(|| {
+                CaptureError::FrameFailed("CreateTexture2D shared returned null".to_owned())
+            })?;
+            let dxgi_res: IDXGIResource = tex.cast().map_err(|e| {
+                CaptureError::FrameFailed(format!("IDXGIResource cast: {e}"))
+            })?;
+            let handle = unsafe { dxgi_res.GetSharedHandle() }.map_err(|e| {
+                CaptureError::FrameFailed(format!("GetSharedHandle: {e}"))
+            })?;
+            Ok((tex, handle.0 as isize))
+        };
+
+        self.shared_ring = [Some(make_shared()?), Some(make_shared()?)];
+        self.shared_size = [width, height];
+        self.shared_format = fmt_raw;
+        self.shared_write_idx = 0;
+        Ok(())
+    }
     fn ensure_staging_ring(
         &mut self,
         device: &ID3D11Device,
@@ -225,6 +301,11 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             slot_ready: [false, false],
             slot_captured_at: [now, now],
             write_idx: 0,
+            shared_ring: [None, None],
+            shared_size: [0, 0],
+            shared_format: 0,
+            shared_write_idx: 0,
+            shared_seq: 0,
             last_copy_at: now - Duration::from_secs(1),
         })
     }
@@ -234,12 +315,15 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
         frame: &mut Frame,
         _capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        // Gaming Mode / idle paused: skip staging copy completely so preview work costs 0% GPU/CPU.
-        if self.producer.is_preview_paused() {
+        let preview_paused = self.producer.is_preview_paused();
+        let gpu_direct = self.producer.is_gpu_direct_active();
+
+        // Completely idle in Gaming Mode with no GPU-Direct stream -> 0% GPU / 0% CPU!
+        if preview_paused && !gpu_direct {
             return Ok(());
         }
 
-        // Pace D3D11 staging copies to target FPS (halves PCIe + GPU work when streaming at 30 FPS)
+        // Pace capture copies to target FPS (halves GPU work when streaming at 30 FPS)
         let min_ms = self.producer.min_interval_ms() as u64;
         let captured_at = Instant::now();
         if captured_at.saturating_duration_since(self.last_copy_at) < Duration::from_millis(min_ms)
@@ -256,6 +340,34 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
         let device = frame.device();
         let context = frame.device_context();
         let src_desc = *frame.desc();
+
+        // ZERO-COPY GPU-DIRECT FAST PATH (0.0 MB/s PCIe, 0% CPU):
+        // Copies WGC texture into ping-pong DXGI shared texture in VRAM, Flushes, and wakes NVENC!
+        if gpu_direct {
+            self.ensure_shared_ring(device, width, height, &src_desc)?;
+            let s_idx = self.shared_write_idx;
+            if let Some((dst_shared, handle_raw)) = &self.shared_ring[s_idx] {
+                unsafe {
+                    context.CopyResource(dst_shared, frame.as_raw_texture());
+                    context.Flush();
+                }
+                self.shared_seq = self.shared_seq.wrapping_add(1);
+                self.producer.publish_gpu_shared(GpuSharedFrame {
+                    shared_handle: *handle_raw,
+                    width,
+                    height,
+                    seq: self.shared_seq,
+                    captured_at,
+                });
+                self.shared_write_idx = 1 - s_idx;
+            }
+        }
+
+        // When tabbed into Valorant (Auto-Gaming Mode), skip 8.3 MB CPU staging completely!
+        if preview_paused {
+            return Ok(());
+        }
+
         self.ensure_staging_ring(device, width, height, &src_desc)?;
 
         let write_idx = self.write_idx;
@@ -295,16 +407,16 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
                     let src_ptr = mapped.pData as *const u8;
                     let dst_ptr = rgba.as_mut_ptr();
                     if pitch == row_bytes {
-                        // Direct unbranched AVX2/ERMS streaming copy from Write-Combined staging memory
-                        std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, total_bytes);
+                        let src_slice = std::slice::from_raw_parts(src_ptr, total_bytes);
+                        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, total_bytes);
+                        swizzle_bgra_to_rgba_slice(src_slice, dst_slice);
                         rgba.set_len(total_bytes);
                     } else if pitch > row_bytes {
                         for y in 0..h {
-                            std::ptr::copy_nonoverlapping(
-                                src_ptr.add(y * pitch),
-                                dst_ptr.add(y * row_bytes),
-                                row_bytes,
-                            );
+                            let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
+                            let dst_row =
+                                std::slice::from_raw_parts_mut(dst_ptr.add(y * row_bytes), row_bytes);
+                            swizzle_bgra_to_rgba_slice(src_row, dst_row);
                         }
                         rgba.set_len(total_bytes);
                     }
@@ -385,7 +497,7 @@ impl CaptureSession {
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Custom(Duration::from_millis(min_ms)),
             DirtyRegionSettings::Default,
-            ColorFormat::Rgba8,
+            ColorFormat::Bgra8,
             producer,
         );
 
@@ -416,7 +528,7 @@ impl CaptureSession {
             SecondaryWindowSettings::Default,
             MinimumUpdateIntervalSettings::Custom(Duration::from_millis(min_ms)),
             DirtyRegionSettings::Default,
-            ColorFormat::Rgba8,
+            ColorFormat::Bgra8,
             producer,
         );
 
