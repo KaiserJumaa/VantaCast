@@ -1,13 +1,14 @@
 //! Universal Web Extension / OBS Browser Source URL overlay worker.
 //!
-//! Brings ANY external web tracker or stream widget URL (Tracker.gg Valorant overlay,
-//! StreamElements, Streamlabs, Pulsoid, Spotify Now Playing, custom HTML) onto the
-//! RustCast `wgpu` canvas using Windows' built-in Microsoft Edge headless renderer with
-//! true transparent PNG alpha (`--default-background-color=00000000`) and ZERO bundled Chromium!
+//! Brings ANY external web tracker or stream widget URL (kbouu Valorant Rank Overlay,
+//! Tracker.gg, StreamElements, Streamlabs, Pulsoid, Spotify Now Playing, custom HTML) onto
+//! VantaCast's `wgpu` canvas using Windows' system Chromium browser (Edge / Chrome / Brave)
+//! in isolated headless mode with true transparent PNG alpha (`--default-background-color=00000000`)
+//! and ZERO bundled Chromium bloat.
 
 use crate::ExtensionError;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,13 +21,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A decoded transparent RGBA frame produced by a web overlay URL.
+/// A decoded transparent RGBA frame (or render diagnostic error) produced by a web overlay URL.
 #[derive(Debug, Clone)]
 pub struct WebOverlayFrame {
     pub layer_id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub error: Option<String>,
 }
 
 /// Validates and normalizes an external overlay URL (`http://` or `https://`).
@@ -48,28 +50,40 @@ pub fn validate_overlay_url(raw: &str) -> Result<String, ExtensionError> {
     Ok(trimmed.to_owned())
 }
 
-/// Locates Windows' built-in Microsoft Edge executable (zero bundled browser bloat).
+/// Locates a system Chromium-based browser executable (Edge -> Chrome -> Brave) on any Windows PC.
 pub fn find_system_edge_exe() -> Option<PathBuf> {
-    let candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
     ];
-    candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app);
+        candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+        candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+        candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
-/// Opens a clean borderless Edge `--app` window for 60 FPS animated widgets that can be
-/// captured directly via RustCast's native Window Capture.
+/// Opens a clean borderless `--app` window for 60 FPS animated widgets that can be
+/// captured directly via VantaCast's native Window Capture.
 pub fn launch_live_overlay_window(url: &str, width: u32, height: u32) -> Result<(), ExtensionError> {
     let valid_url = validate_overlay_url(url)?;
-    let edge = find_system_edge_exe()
-        .ok_or_else(|| ExtensionError::Render("Microsoft Edge not found on this PC".to_owned()))?;
+    let browser = find_system_edge_exe().ok_or_else(|| {
+        ExtensionError::Render(
+            "No Chromium browser (Microsoft Edge, Chrome, or Brave) found on this PC".to_owned(),
+        )
+    })?;
 
-    let mut cmd = Command::new(edge);
-    cmd.arg(format!("--app={valid_url}"))
-        .arg(format!("--window-size={},{}", width.clamp(240, 1920), height.clamp(120, 1080)));
+    let mut cmd = Command::new(browser);
+    cmd.arg(format!("--app={valid_url}")).arg(format!(
+        "--window-size={},{}",
+        width.clamp(240, 1920),
+        height.clamp(120, 1080)
+    ));
     cmd.spawn()
         .map_err(|e| ExtensionError::Render(format!("failed to launch overlay window: {e}")))?;
     Ok(())
@@ -92,8 +106,10 @@ impl WebOverlayWorker {
         frame_tx: Sender<WebOverlayFrame>,
     ) -> Result<Self, ExtensionError> {
         let valid_url = validate_overlay_url(&url)?;
-        let edge = find_system_edge_exe().ok_or_else(|| {
-            ExtensionError::Render("Microsoft Edge runtime not found for web overlays".to_owned())
+        let browser = find_system_edge_exe().ok_or_else(|| {
+            ExtensionError::Render(
+                "No Edge/Chrome/Brave runtime found for web overlays".to_owned(),
+            )
         })?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -108,7 +124,7 @@ impl WebOverlayWorker {
             .name(format!("rustcast-web-ext-{layer_id}"))
             .spawn(move || {
                 run_web_overlay_loop(
-                    layer_id, edge, valid_url, w, h, interval, frame_tx, refresh_rx, stop_bg,
+                    layer_id, browser, valid_url, w, h, interval, frame_tx, refresh_rx, stop_bg,
                 );
             })
             .map_err(|e| ExtensionError::Render(e.to_string()))?;
@@ -142,10 +158,15 @@ impl Drop for WebOverlayWorker {
     }
 }
 
+/// Returns a portable per-user temp cache folder that works on ANY Windows PC (C:, D:, etc.).
+pub fn resolve_web_overlay_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("vantacast_web_cache")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_web_overlay_loop(
     layer_id: u64,
-    edge_exe: PathBuf,
+    browser_exe: PathBuf,
     url: String,
     width: u32,
     height: u32,
@@ -154,50 +175,117 @@ fn run_web_overlay_loop(
     refresh_rx: Receiver<()>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let cache_dir = PathBuf::from(r"D:\Projects\rustcast\recordings\.web_ext_cache");
+    let cache_dir = resolve_web_overlay_cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
+    let pid = std::process::id();
+    let profile_dir = cache_dir.join(format!("profile_{pid}_{layer_id}"));
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let mut reported_error = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let out_png = cache_dir.join(format!("ext_{layer_id}_{stamp}.png"));
+        let out_png = cache_dir.join(format!("ext_{pid}_{layer_id}_{stamp}.png"));
 
-        let mut cmd = Command::new(&edge_exe);
+        let mut cmd = Command::new(&browser_exe);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-extensions")
+            .arg("--disable-background-timer-throttling")
             .arg("--hide-scrollbars")
+            .arg("--force-device-scale-factor=1")
             .arg("--default-background-color=00000000")
-            .arg("--virtual-time-budget=4000")
+            .arg("--run-all-compositor-stages-before-draw")
+            .arg("--virtual-time-budget=6000")
+            .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--window-size={width},{height}"))
             .arg(format!("--screenshot={}", out_png.display()))
-            .arg(&url);
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        if let Ok(status) = cmd.status()
-            && status.success()
-            && let Ok(img) = image::open(&out_png)
-        {
-            let rgba = img.to_rgba8();
-            let (iw, ih) = rgba.dimensions();
-            let _ = frame_tx.send(WebOverlayFrame {
-                layer_id,
-                width: iw,
-                height: ih,
-                rgba: rgba.into_raw(),
-            });
+        let mut succeeded = false;
+        match cmd.status() {
+            Ok(status) if status.success() => {
+                if let Ok(img) = image::open(&out_png) {
+                    let rgba = img.to_rgba8();
+                    let (iw, ih) = rgba.dimensions();
+                    let _ = frame_tx.send(WebOverlayFrame {
+                        layer_id,
+                        width: iw,
+                        height: ih,
+                        rgba: rgba.into_raw(),
+                        error: None,
+                    });
+                    succeeded = true;
+                    reported_error = false;
+                } else if !reported_error {
+                    reported_error = true;
+                    let _ = frame_tx.send(WebOverlayFrame {
+                        layer_id,
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                        error: Some(
+                            "Web overlay browser exited without producing a frame — retrying..."
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+            Ok(status) => {
+                if !reported_error {
+                    reported_error = true;
+                    let _ = frame_tx.send(WebOverlayFrame {
+                        layer_id,
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                        error: Some(format!(
+                            "Web overlay renderer returned exit code {:?} — retrying...",
+                            status.code()
+                        )),
+                    });
+                }
+            }
+            Err(err) => {
+                if !reported_error {
+                    reported_error = true;
+                    let _ = frame_tx.send(WebOverlayFrame {
+                        layer_id,
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                        error: Some(format!("Failed to launch overlay browser: {err}")),
+                    });
+                }
+            }
         }
         let _ = std::fs::remove_file(&out_png);
 
-        let next_tick = Instant::now() + interval;
+        // Retry quickly (3s) if first capture failed, otherwise use normal refresh interval
+        let wait_dur = if succeeded {
+            interval
+        } else {
+            Duration::from_secs(3)
+        };
+        let next_tick = Instant::now() + wait_dur;
         while Instant::now() < next_tick && !stop_flag.load(Ordering::Acquire) {
             if refresh_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
                 break;
             }
         }
     }
+
+    let _ = std::fs::remove_dir_all(&profile_dir);
 }
 
 #[cfg(test)]
@@ -214,5 +302,11 @@ mod tests {
         assert!(validate_overlay_url("").is_err());
         assert!(validate_overlay_url("file:///C:/secret.txt").is_err());
         assert!(validate_overlay_url("https://bad url.com").is_err());
+    }
+
+    #[test]
+    fn portable_cache_dir_lives_under_os_temp_dir() {
+        let dir = resolve_web_overlay_cache_dir();
+        assert!(dir.starts_with(std::env::temp_dir()));
     }
 }

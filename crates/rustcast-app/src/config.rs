@@ -1,5 +1,8 @@
-//! Automatic JSON persistence for RustCast scenes, imported overlays, audio tracks,
-//! stream targets, chat settings, and hotkeys on `D:\Projects\rustcast\config\studio.json`.
+//! Automatic JSON persistence for VantaCast scenes, imported overlays, audio tracks,
+//! stream targets, chat settings, stream delay, and hotkeys.
+//!
+//! Keeps `D:\Projects\rustcast` automatically when running from the local dev workspace,
+//! and stores portable `config/studio.json` + `recordings/` next to `VantaCast.exe` on any other PC.
 
 use rustcast_audio::AudioDeviceKind;
 use rustcast_core::{CanvasPreset, CanvasTarget, LandscapeResolution, Scene, VerticalResolution};
@@ -11,7 +14,35 @@ fn default_output_fps() -> u32 {
     60
 }
 
-pub const DEFAULT_CONFIG_PATH: &str = r"D:\Projects\rustcast\config\studio.json";
+/// Resolves the portable root folder for `config/` and `recordings/`:
+/// - Inside a Cargo workspace (`.../target/{release,debug}/VantaCast.exe`), uses the repo root
+///   (e.g. `D:\Projects\rustcast`) so dev & release builds share the same studio config on `D:`.
+/// - When distributed as a standalone `VantaCast.exe` (e.g. to a friend's PC), uses the folder
+///   containing `VantaCast.exe` (falling back to `%LOCALAPPDATA%\VantaCast` if unavailable).
+pub fn resolve_data_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if let Some(target_dir) = exe_dir.parent()
+            && target_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+            && let Some(repo_root) = target_dir.parent()
+            && repo_root.join("Cargo.toml").exists()
+        {
+            return repo_root.to_path_buf();
+        }
+        return exe_dir.to_path_buf();
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app).join("VantaCast");
+    }
+    PathBuf::from(".")
+}
+
+pub fn default_recordings_dir() -> PathBuf {
+    resolve_data_root().join("recordings")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedAudioTrack {
@@ -271,6 +302,8 @@ pub struct StudioConfig {
     pub hotkeys_enabled: bool,
     pub stream_bitrate_kbps: u32,
     #[serde(default)]
+    pub stream_delay_secs: u32,
+    #[serde(default)]
     pub broadcast: BroadcastInfo,
     pub scenes: Vec<Scene>,
     pub active_scene: usize,
@@ -295,7 +328,7 @@ pub struct StudioConfig {
 
 impl StudioConfig {
     pub fn default_path() -> PathBuf {
-        PathBuf::from(DEFAULT_CONFIG_PATH)
+        resolve_data_root().join("config").join("studio.json")
     }
 
     pub fn load_from(path: &Path) -> Option<Self> {
@@ -330,6 +363,7 @@ mod tests {
             show_creator_rail: true,
             hotkeys_enabled: true,
             stream_bitrate_kbps: 6000,
+            stream_delay_secs: 30,
             broadcast: BroadcastInfo {
                 same_for_all: false,
                 title: "Valorant Ranked to Immortal".to_owned(),

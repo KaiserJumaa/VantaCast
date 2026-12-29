@@ -33,6 +33,9 @@ pub struct RecordingSession {
     output_path: PathBuf,
     started_at: Instant,
     video_tx: Option<SyncSender<VideoJob>>,
+    /// Recycled RGBA frame pool returned by the recorder worker -> 0 heap allocs/sec at 1080p60!
+    recycle_rx: Receiver<Vec<u8>>,
+    recycle_tx: SyncSender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
     video_frames: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
@@ -48,6 +51,8 @@ impl RecordingSession {
         audio_rx: Option<Receiver<MixedAudioPacket>>,
     ) -> Result<Self, OutputError> {
         let (video_tx, video_rx) = mpsc::sync_channel::<VideoJob>(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        let recycle_bg = recycle_tx.clone();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), OutputError>>(1);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -94,11 +99,15 @@ impl RecordingSession {
                     }
 
                     match video_rx.recv_timeout(Duration::from_millis(12)) {
-                        Ok(job) => {
+                        Ok(mut job) => {
                             if job.width == config.width && job.height == config.height {
                                 let t0 = Instant::now();
-                                if rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf)
-                                    .is_ok()
+                                let conv_res =
+                                    rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf);
+                                // Recycle RGBA buffer immediately after NV12 conversion!
+                                job.rgba.clear();
+                                let _ = recycle_bg.try_send(job.rgba);
+                                if conv_res.is_ok()
                                     && writer
                                         .write_video_nv12(&nv12_buf, job.pts_us, frame_dur_us)
                                         .is_ok()
@@ -112,6 +121,9 @@ impl RecordingSession {
                                     enc_ms_bg.store(ema_ms.to_bits(), Ordering::Relaxed);
                                     vf_bg.fetch_add(1, Ordering::Relaxed);
                                 }
+                            } else {
+                                job.rgba.clear();
+                                let _ = recycle_bg.try_send(job.rgba);
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -145,6 +157,8 @@ impl RecordingSession {
                 output_path,
                 started_at: Instant::now(),
                 video_tx: Some(video_tx),
+                recycle_rx,
+                recycle_tx,
                 stop_flag,
                 video_frames,
                 dropped_frames,
@@ -175,10 +189,25 @@ impl RecordingSession {
                 rgba,
             }) {
                 Ok(()) => {}
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                Err(TrySendError::Full(mut dropped)) | Err(TrySendError::Disconnected(mut dropped)) => {
+                    dropped.rgba.clear();
+                    let _ = self.recycle_tx.try_send(dropped.rgba);
                     self.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+    }
+
+    /// Zero-allocation slice enqueue: copies into a recycled heap buffer (0 `malloc`/`free`/sec at 1080p60).
+    pub fn push_video_frame_slice(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
+        if self.video_tx.is_some() {
+            let mut buf = self
+                .recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(rgba.len()));
+            buf.clear();
+            buf.extend_from_slice(rgba);
+            self.push_video_frame(width, height, pts_us, buf);
         }
     }
 

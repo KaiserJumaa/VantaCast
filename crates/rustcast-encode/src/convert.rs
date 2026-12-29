@@ -36,45 +36,46 @@ pub fn rgba_to_nv12(
 
     let (y_plane, uv_plane) = nv12_out.split_at_mut(y_len);
 
-    // Process 2x2 pixel blocks so Y and subsampled UV are computed in a single cache-friendly pass.
+    // Process 2x2 pixel blocks using exact slice chunks (zero bounds checks -> LLVM SIMD auto-vectorization).
+    // BT.709 studio-swing coefficients are mathematically bounded for R,G,B in 0..=255:
+    //   Y in [16, 235], U in [16, 240], V in [16, 240] — no per-pixel branches or clamps needed.
+    let row_rgba_bytes = w * 4;
     for row_pair in 0..(h / 2) {
         let y0 = row_pair * 2;
-        let y1 = y0 + 1;
-        let row0_rgba = &rgba[(y0 * w * 4)..((y0 + 1) * w * 4)];
-        let row1_rgba = &rgba[(y1 * w * 4)..((y1 + 1) * w * 4)];
-        let (row0_y, row1_y) = y_plane[(y0 * w)..((y1 + 1) * w)].split_at_mut(w);
+        let row0_rgba = &rgba[(y0 * row_rgba_bytes)..((y0 + 1) * row_rgba_bytes)];
+        let row1_rgba = &rgba[((y0 + 1) * row_rgba_bytes)..((y0 + 2) * row_rgba_bytes)];
+        let (row0_y, row1_y) = y_plane[(y0 * w)..((y0 + 2) * w)].split_at_mut(w);
         let uv_row = &mut uv_plane[(row_pair * w)..((row_pair + 1) * w)];
 
-        for col_pair in 0..(w / 2) {
-            let x0 = col_pair * 2;
-            let x1 = x0 + 1;
-            let p00 = x0 * 4;
-            let p01 = x1 * 4;
+        let (r0_chunks, _) = row0_rgba.as_chunks::<8>();
+        let (r1_chunks, _) = row1_rgba.as_chunks::<8>();
+        let (y0_chunks, _) = row0_y.as_chunks_mut::<2>();
+        let (y1_chunks, _) = row1_y.as_chunks_mut::<2>();
+        let (uv_chunks, _) = uv_row.as_chunks_mut::<2>();
 
-            let (r00, g00, b00) = (row0_rgba[p00] as i32, row0_rgba[p00 + 1] as i32, row0_rgba[p00 + 2] as i32);
-            let (r01, g01, b01) = (row0_rgba[p01] as i32, row0_rgba[p01 + 1] as i32, row0_rgba[p01 + 2] as i32);
-            let (r10, g10, b10) = (row1_rgba[p00] as i32, row1_rgba[p00 + 1] as i32, row1_rgba[p00 + 2] as i32);
-            let (r11, g11, b11) = (row1_rgba[p01] as i32, row1_rgba[p01 + 1] as i32, row1_rgba[p01 + 2] as i32);
+        for ((((px0, px1), y0_pair), y1_pair), uv_pair) in r0_chunks
+            .iter()
+            .zip(r1_chunks.iter())
+            .zip(y0_chunks.iter_mut())
+            .zip(y1_chunks.iter_mut())
+            .zip(uv_chunks.iter_mut())
+        {
+            let (r00, g00, b00) = (px0[0] as i32, px0[1] as i32, px0[2] as i32);
+            let (r01, g01, b01) = (px0[4] as i32, px0[5] as i32, px0[6] as i32);
+            let (r10, g10, b10) = (px1[0] as i32, px1[1] as i32, px1[2] as i32);
+            let (r11, g11, b11) = (px1[4] as i32, px1[5] as i32, px1[6] as i32);
 
-            // BT.709 limited range: Y = ((47*R + 157*G + 16*B + 128) >> 8) + 16
-            row0_y[x0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            row0_y[x1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            row1_y[x0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            row1_y[x1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y0_pair[0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as u8;
+            y0_pair[1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16) as u8;
+            y1_pair[0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16) as u8;
+            y1_pair[1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16) as u8;
 
-            // Average 2x2 block RGB for smooth chroma subsampling
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            // BT.709 limited range:
-            // U = ((-26*R - 87*G + 112*B + 128) >> 8) + 128
-            // V = ((112*R - 102*G - 10*B + 128) >> 8) + 128
-            let u = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
-            let v = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
-
-            uv_row[x0] = u;
-            uv_row[x1] = v;
+            uv_pair[0] = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
+            uv_pair[1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128) as u8;
         }
     }
 
@@ -120,6 +121,18 @@ mod tests {
         rgba_to_nv12(&white, 4, 2, &mut nv12).expect("valid 4x2 frame");
         assert!(nv12[..8].iter().all(|&y| y == 235));
         assert!(nv12[8..].iter().all(|&uv| (uv as i32 - 128).abs() <= 1));
+
+        // Verify all 8 RGB color cube corners stay strictly inside studio swing [16..=235] / [16..=240]
+        for r in [0u8, 255] {
+            for g in [0u8, 255] {
+                for b in [0u8, 255] {
+                    let frame: Vec<u8> = (0..4).flat_map(|_| [r, g, b, 255]).collect();
+                    rgba_to_nv12(&frame, 2, 2, &mut nv12).expect("valid 2x2 color");
+                    assert!(nv12[..4].iter().all(|&y| (16..=235).contains(&y)));
+                    assert!(nv12[4..].iter().all(|&uv| (16..=240).contains(&uv)));
+                }
+            }
+        }
     }
 
     #[test]

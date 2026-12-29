@@ -55,7 +55,11 @@ pub enum CaptureError {
 /// Returns true if a window title should appear in the Window Capture picker.
 pub fn should_include_window_title(title: &str) -> bool {
     let trimmed = title.trim();
-    !trimmed.is_empty() && trimmed != "RustCast" && trimmed != "Program Manager"
+    !trimmed.is_empty()
+        && trimmed != "RustCast"
+        && trimmed != "VantaCast"
+        && trimmed != "VantaCast Chat HUD"
+        && trimmed != "Program Manager"
 }
 
 /// Lists capturable top-level Windows apps and games.
@@ -81,19 +85,19 @@ pub fn list_windows() -> Result<Vec<WindowTarget>, CaptureError> {
     Ok(targets)
 }
 
-/// Converts packed BGRA8 pixel bytes into RGBA8, reusing `dst` to avoid reallocations.
+/// Converts packed BGRA8 pixel bytes into RGBA8, reusing `dst` with zero inner bounds checks.
 pub fn convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CaptureError> {
     if !src.len().is_multiple_of(4) {
         return Err(CaptureError::InvalidPixelBufferLength(src.len()));
     }
-    dst.clear();
-    dst.reserve(src.len());
-    let (chunks, _) = src.as_chunks::<4>();
-    for px in chunks {
-        dst.push(px[2]);
-        dst.push(px[1]);
-        dst.push(px[0]);
-        dst.push(px[3]);
+    dst.resize(src.len(), 0);
+    let (src_chunks, _) = src.as_chunks::<4>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
     }
     Ok(())
 }

@@ -725,11 +725,14 @@ fn draw_platform_icon_aa(
 fn draw_unlocked_placement_frame(dst: &mut [u8], width: usize, height: usize) {
     let w = width as i32;
     let h = height as i32;
-    // Faint dark tint so every pixel inside is clickable for smooth dragging
-    for y in 0..h {
-        for x in 0..w {
-            blend_over_premul_bgra(dst, width, height, x, y, 10, 14, 22, 56);
-        }
+    // Fast direct premultiplied fill so every pixel inside is clickable for smooth dragging
+    // Unpremul (10, 14, 22, 56) -> premul BGRA [5, 3, 2, 56]
+    let (dst_px, _) = dst.as_chunks_mut::<4>();
+    for px in dst_px {
+        px[0] = 5;
+        px[1] = 3;
+        px[2] = 2;
+        px[3] = 56;
     }
     // Crisp 1px dashed cyan perimeter border
     for x in 0..w {
@@ -745,9 +748,16 @@ fn draw_unlocked_placement_frame(dst: &mut [u8], width: usize, height: usize) {
         }
     }
     // Subtle header tint strip
-    for y in 1..22.min(h) {
-        for x in 1..(w - 1).max(1) {
-            blend_over_premul_bgra(dst, width, height, x, y, 14, 20, 30, 145);
+    let hdr_h = 22.min(h) as usize;
+    for y in 1..hdr_h {
+        let row = &mut dst[(y * width + 1) * 4..(y * width + width.saturating_sub(1)) * 4];
+        let (row_px, _) = row.as_chunks_mut::<4>();
+        for px in row_px {
+            // Premul (14, 20, 30, 145) -> BGRA [17, 11, 8, 145]
+            px[0] = 17;
+            px[1] = 11;
+            px[2] = 8;
+            px[3] = 145;
         }
     }
     // Highlighted bottom-right diagonal resize grip (3 crisp cyan bars)

@@ -8,6 +8,7 @@
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
     BroadcastInfo, ChatHudConfig, SavedAudioTrack, SavedStreamTarget, StudioConfig,
+    default_recordings_dir,
 };
 use crate::connect;
 use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
@@ -166,6 +167,8 @@ pub struct RustCastApp {
     vertical_readback: Option<CanvasReadback>,
     readback_scratch_landscape: Vec<u8>,
     readback_scratch_vertical: Vec<u8>,
+    last_landscape_readback: Instant,
+    last_vertical_readback: Instant,
     landscape_res: LandscapeResolution,
     vertical_res: VerticalResolution,
     output_fps: u32,
@@ -184,6 +187,7 @@ pub struct RustCastApp {
     replay_temp_path: Option<PathBuf>,
     stream_targets: Vec<StreamTarget>,
     stream_bitrate_kbps: u32,
+    stream_delay_secs: u32,
     stream_session_landscape: Option<MultiStreamSession>,
     stream_audio_sink_landscape: Option<u64>,
     stream_session_vertical: Option<MultiStreamSession>,
@@ -313,7 +317,7 @@ impl RustCastApp {
 
         let master_clock = MasterClock::new();
         let hw_encoder_name = detect_hardware_h264_encoder();
-        let recordings_dir = PathBuf::from(r"D:\Projects\rustcast\recordings");
+        let recordings_dir = default_recordings_dir();
         let _ = std::fs::create_dir_all(&recordings_dir);
         let audio_mixer = AudioMixer::start(master_clock).ok();
 
@@ -585,6 +589,10 @@ impl RustCastApp {
             .as_ref()
             .map(|c| c.stream_bitrate_kbps)
             .unwrap_or(6000);
+        let stream_delay_secs = saved_cfg
+            .as_ref()
+            .map(|c| c.stream_delay_secs.min(300))
+            .unwrap_or(0);
         let show_creator_rail = saved_cfg
             .as_ref()
             .map(|c| c.show_creator_rail)
@@ -639,6 +647,8 @@ impl RustCastApp {
             vertical_readback,
             readback_scratch_landscape: Vec::new(),
             readback_scratch_vertical: Vec::new(),
+            last_landscape_readback: Instant::now() - Duration::from_secs(1),
+            last_vertical_readback: Instant::now() - Duration::from_secs(1),
             landscape_res,
             vertical_res,
             output_fps,
@@ -655,6 +665,7 @@ impl RustCastApp {
             replay_temp_path: None,
             stream_targets,
             stream_bitrate_kbps,
+            stream_delay_secs,
             stream_session_landscape: None,
             stream_audio_sink_landscape: None,
             stream_session_vertical: None,
@@ -866,6 +877,7 @@ impl RustCastApp {
             show_creator_rail: self.show_creator_rail,
             hotkeys_enabled: self.hotkeys.is_enabled(),
             stream_bitrate_kbps: self.stream_bitrate_kbps,
+            stream_delay_secs: self.stream_delay_secs,
             broadcast: self.broadcast_info.clone(),
             scenes: self.scenes.clone(),
             active_scene: self.active_scene,
@@ -1281,7 +1293,12 @@ impl RustCastApp {
                 None => (None, None),
             };
             let n = landscape_targets.len();
-            match MultiStreamSession::start(landscape_targets, cfg, audio_rx) {
+            match MultiStreamSession::start(
+                landscape_targets,
+                cfg,
+                audio_rx,
+                self.stream_delay_secs,
+            ) {
                 Ok(session) => {
                     self.stream_audio_sink_landscape = sink_id;
                     self.stream_session_landscape = Some(session);
@@ -1309,7 +1326,12 @@ impl RustCastApp {
                 None => (None, None),
             };
             let n = vertical_targets.len();
-            match MultiStreamSession::start(vertical_targets, cfg, audio_rx) {
+            match MultiStreamSession::start(
+                vertical_targets,
+                cfg,
+                audio_rx,
+                self.stream_delay_secs,
+            ) {
                 Ok(session) => {
                     self.stream_audio_sink_vertical = sink_id;
                     self.stream_session_vertical = Some(session);
@@ -1331,11 +1353,17 @@ impl RustCastApp {
             } else {
                 "single hardware encode"
             };
+            let delay_note = if self.stream_delay_secs > 0 {
+                format!(" · {}s anti-snipe delay", self.stream_delay_secs)
+            } else {
+                String::new()
+            };
             self.toast(format!(
-                "Multi-stream live ({} platform{}, {})",
+                "Multi-stream started ({} platform{}, {}{})",
                 started_platforms,
                 if started_platforms == 1 { "" } else { "s" },
-                if encoders_started == 2 { "Dual 16:9 + 9:16" } else { "Single Canvas" }
+                if encoders_started == 2 { "Dual 16:9 + 9:16" } else { "Single Canvas" },
+                delay_note,
             ));
             self.push_activity(UnifiedActivityEvent {
                 platform: ChatPlatform::System,
@@ -1434,6 +1462,23 @@ impl RustCastApp {
                 StreamPlatform::Custom => ChatPlatform::System,
             };
             match &t.state {
+                TargetState::BufferingDelay {
+                    remaining_secs: _,
+                    total_secs,
+                } => {
+                    if !matches!(prev, Some(TargetState::BufferingDelay { .. })) {
+                        self.push_activity(UnifiedActivityEvent {
+                            platform: chat_plat,
+                            kind: ActivityKind::System,
+                            user: t.name.clone(),
+                            action: format!(
+                                "Buffering {}s anti-snipe stream delay (0 ms game lag)",
+                                total_secs
+                            ),
+                            age: "now".to_owned(),
+                        });
+                    }
+                }
                 TargetState::Live => {
                     self.push_activity(UnifiedActivityEvent {
                         platform: chat_plat,
@@ -1776,7 +1821,7 @@ impl RustCastApp {
             .layers
             .iter()
             .filter_map(|l| {
-                if !l.visible {
+                if !l.visible && !l.visible_vertical {
                     return None;
                 }
                 if let LayerKind::WebOverlay {
@@ -1889,7 +1934,15 @@ impl RustCastApp {
         }
 
         // Drain newly rendered Web Extension / Browser Source frames straight into GPU textures
+        let mut web_err_toast: Option<String> = None;
         while let Ok(web_frame) = self.web_overlay_rx.try_recv() {
+            if let Some(err) = web_frame.error {
+                web_err_toast = Some(err);
+                continue;
+            }
+            if web_frame.width == 0 || web_frame.height == 0 || web_frame.rgba.is_empty() {
+                continue;
+            }
             comp.upload_layer_rgba(
                 &state.device,
                 &state.queue,
@@ -1899,6 +1952,9 @@ impl RustCastApp {
                 &web_frame.rgba,
             );
             any_frame_updated = true;
+        }
+        if let Some(err) = web_err_toast {
+            self.status_toast = Some((err, Instant::now()));
         }
 
         let need_landscape = eff_mode != ViewportMode::VerticalOnly
@@ -1922,13 +1978,20 @@ impl RustCastApp {
             self.canvas_dirty = false;
         }
 
+        // Pace GPU readbacks strictly to target output_fps (prevents over-submitting on 144Hz/240Hz/360Hz monitors
+        // and halves DMA + NV12 + NVENC work when streaming at 30 FPS).
+        let readback_interval =
+            Duration::from_micros((1_000_000u64 / self.output_fps.max(1) as u64).saturating_sub(1500));
+
         // Non-blocking double-buffered GPU readback for Landscape (Recording, Save Last 30s, Twitch/YT/Kick RTMP)
         let need_landscape_readback = self.recording_session.is_some()
             || self.replay_session.is_some()
             || self.stream_session_landscape.is_some();
         if need_landscape_readback
+            && self.last_landscape_readback.elapsed() >= readback_interval
             && let Some(rb) = &mut self.landscape_readback
         {
+            self.last_landscape_readback = Instant::now();
             let pts_us = self.master_clock.now_pts_us();
             if let Some(([w, h], frame_pts)) = rb.step(
                 &state.device,
@@ -1938,19 +2001,19 @@ impl RustCastApp {
                 &mut self.readback_scratch_landscape,
             ) {
                 if let Some(rec) = &self.recording_session {
-                    rec.push_video_frame(
+                    rec.push_video_frame_slice(
                         w,
                         h,
                         frame_pts,
-                        self.readback_scratch_landscape.clone(),
+                        &self.readback_scratch_landscape,
                     );
                 }
                 if let Some(rep) = &self.replay_session {
-                    rep.push_video_frame(
+                    rep.push_video_frame_slice(
                         w,
                         h,
                         frame_pts,
-                        self.readback_scratch_landscape.clone(),
+                        &self.readback_scratch_landscape,
                     );
                 }
                 if let Some(stream) = &self.stream_session_landscape {
@@ -1966,8 +2029,10 @@ impl RustCastApp {
 
         // Non-blocking double-buffered GPU readback for Vertical 9:16 (TikTok Live RTMP)
         if let Some(stream_v) = &self.stream_session_vertical
+            && self.last_vertical_readback.elapsed() >= readback_interval
             && let Some(rb) = &mut self.vertical_readback
         {
+            self.last_vertical_readback = Instant::now();
             let pts_us = self.master_clock.now_pts_us();
             if let Some(([w, h], frame_pts)) = rb.step(
                 &state.device,
@@ -2138,6 +2203,9 @@ impl RustCastApp {
                     if self.is_streaming() {
                         let mut live_n = 0usize;
                         let mut reconn_n = 0usize;
+                        let mut delay_rem_max = 0u32;
+                        let mut delay_tot_max = 0u32;
+                        let mut active_delay_secs = 0u32;
                         let mut total_n = 0usize;
                         let mut secs_total = 0u32;
                         for sess in [
@@ -2149,10 +2217,18 @@ impl RustCastApp {
                         {
                             let st = sess.stats();
                             secs_total = secs_total.max(st.elapsed_secs as u32);
+                            active_delay_secs = active_delay_secs.max(st.delay_secs);
                             total_n += st.targets.len();
                             for t in &st.targets {
                                 match t.state {
                                     TargetState::Live => live_n += 1,
+                                    TargetState::BufferingDelay {
+                                        remaining_secs,
+                                        total_secs,
+                                    } => {
+                                        delay_rem_max = delay_rem_max.max(remaining_secs);
+                                        delay_tot_max = delay_tot_max.max(total_secs);
+                                    }
                                     TargetState::Reconnecting(_) | TargetState::Error(_) => {
                                         reconn_n += 1;
                                     }
@@ -2167,13 +2243,19 @@ impl RustCastApp {
                         } else {
                             ""
                         };
+                        let delay_tag = if active_delay_secs > 0 {
+                            format!(" · {}s DELAY", active_delay_secs)
+                        } else {
+                            String::new()
+                        };
                         let (pill_text, pill_col) = if live_n > 0 && reconn_n == 0 {
                             (
                                 format!(
-                                    "{}LIVE {}/{} · {:02}:{:02}",
+                                    "{}LIVE {}/{}{} · {:02}:{:02}",
                                     dual_tag,
                                     live_n,
                                     total_n,
+                                    delay_tag,
                                     secs_total / 60,
                                     secs_total % 60
                                 ),
@@ -2182,13 +2264,24 @@ impl RustCastApp {
                         } else if live_n > 0 {
                             (
                                 format!(
-                                    "{}LIVE {}/{} ({} DROP) · {:02}:{:02}",
+                                    "{}LIVE {}/{} ({} DROP){} · {:02}:{:02}",
                                     dual_tag,
                                     live_n,
                                     total_n,
                                     reconn_n,
+                                    delay_tag,
                                     secs_total / 60,
                                     secs_total % 60
+                                ),
+                                theme::WARN,
+                            )
+                        } else if delay_tot_max > 0 {
+                            (
+                                format!(
+                                    "{}DELAY BUFFERING {}s / {}s",
+                                    dual_tag,
+                                    delay_tot_max.saturating_sub(delay_rem_max),
+                                    delay_tot_max
                                 ),
                                 theme::WARN,
                             )
@@ -2634,6 +2727,15 @@ impl RustCastApp {
                                             t.platform.short_code(),
                                             tag,
                                             t.bitrate_kbps
+                                        ),
+                                        TargetState::BufferingDelay {
+                                            remaining_secs,
+                                            total_secs: _,
+                                        } => format!(
+                                            "{}({}) Delay {}s",
+                                            t.platform.short_code(),
+                                            tag,
+                                            remaining_secs
                                         ),
                                         TargetState::Connecting => {
                                             format!("{}({}) Connecting", t.platform.short_code(), tag)
@@ -5640,6 +5742,82 @@ impl RustCastApp {
                             ) {
                                 self.set_output_fps(if idx == 1 { 60 } else { 30 });
                             }
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            let est_mb = (self.stream_delay_secs as f32
+                                * (self.stream_bitrate_kbps as f32 / 8.0))
+                                / 1024.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("STREAM DELAY (ANTI-SNIPE)")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let badge = if self.stream_delay_secs == 0 {
+                                            "Off · Live".to_owned()
+                                        } else {
+                                            format!(
+                                                "{}s · ~{:.0} MB RAM",
+                                                self.stream_delay_secs,
+                                                est_mb.max(1.0)
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(badge).monospace().size(10.5).color(
+                                                if self.stream_delay_secs > 0 {
+                                                    theme::ACCENT
+                                                } else {
+                                                    theme::MUTED
+                                                },
+                                            ),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for &(lbl, secs) in
+                                    &[("Off", 0u32), ("15s", 15), ("30s", 30), ("60s", 60)]
+                                {
+                                    let sel = self.stream_delay_secs == secs;
+                                    if ui.selectable_label(sel, lbl).clicked() {
+                                        self.stream_delay_secs = secs;
+                                        let _ = self.save_studio_config();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let mut d_f = self.stream_delay_secs as f32;
+                            let d_txt = if self.stream_delay_secs == 0 {
+                                "Off".to_owned()
+                            } else {
+                                format!("{}s", self.stream_delay_secs)
+                            };
+                            if widgets::ruler_slider(
+                                ui,
+                                "Custom Delay",
+                                &mut d_f,
+                                0.0..=300.0,
+                                0.0,
+                                &d_txt,
+                                theme::ACCENT,
+                            ) {
+                                self.stream_delay_secs = d_f.round() as u32;
+                                let _ = self.save_studio_config();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Queues compressed video in RAM — 0 ms game input lag.",
+                                )
+                                .size(10.0)
+                                .color(theme::MUTED),
+                            );
                         });
                     });
             });
@@ -7215,23 +7393,32 @@ impl RustCastApp {
                                     .any(|t| t.enabled && t.canvas == CanvasTarget::Vertical);
                                 let ldim = self.landscape_res.dimensions();
                                 let vdim = self.vertical_res.dimensions();
+                                let delay_str = if self.stream_delay_secs == 0 {
+                                    "Delay: Off".to_owned()
+                                } else {
+                                    let mb = (self.stream_delay_secs as f32
+                                        * (self.stream_bitrate_kbps as f32 / 8.0))
+                                        / 1024.0;
+                                    format!("Delay: {}s (~{:.0} MB RAM)", self.stream_delay_secs, mb.max(1.0))
+                                };
                                 let out_summary = match (enabled_land, enabled_vert) {
                                     (true, true) => format!(
-                                        "Dual Output: 16:9 {}x{} + 9:16 {}x{} @ {}fps · {} kbps",
+                                        "Dual Output: 16:9 {}x{} + 9:16 {}x{} @ {}fps · {} kbps · {}",
                                         ldim[0],
                                         ldim[1],
                                         vdim[0],
                                         vdim[1],
                                         self.output_fps,
-                                        self.stream_bitrate_kbps
+                                        self.stream_bitrate_kbps,
+                                        delay_str
                                     ),
                                     (false, true) => format!(
-                                        "Vertical Output: 9:16 {}x{} @ {}fps · {} kbps",
-                                        vdim[0], vdim[1], self.output_fps, self.stream_bitrate_kbps
+                                        "Vertical Output: 9:16 {}x{} @ {}fps · {} kbps · {}",
+                                        vdim[0], vdim[1], self.output_fps, self.stream_bitrate_kbps, delay_str
                                     ),
                                     _ => format!(
-                                        "Landscape Output: 16:9 {}x{} @ {}fps · {} kbps",
-                                        ldim[0], ldim[1], self.output_fps, self.stream_bitrate_kbps
+                                        "Landscape Output: 16:9 {}x{} @ {}fps · {} kbps · {}",
+                                        ldim[0], ldim[1], self.output_fps, self.stream_bitrate_kbps, delay_str
                                     ),
                                 };
                                 egui::Frame::new()
@@ -7253,6 +7440,27 @@ impl RustCastApp {
                                                 .size(10.5)
                                                 .color(theme::MUTED),
                                         );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Anti-Snipe Delay:")
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                            for &(lbl, secs) in &[
+                                                ("Off", 0u32),
+                                                ("15s", 15),
+                                                ("30s", 30),
+                                                ("60s", 60),
+                                                ("120s", 120),
+                                            ] {
+                                                let sel = self.stream_delay_secs == secs;
+                                                if ui.selectable_label(sel, lbl).clicked() {
+                                                    self.stream_delay_secs = secs;
+                                                    let _ = self.save_studio_config();
+                                                }
+                                            }
+                                        });
                                         if any_mic_muted {
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
@@ -8145,7 +8353,15 @@ impl eframe::App for RustCastApp {
             || self.thumb_rx.is_some()
             || self.has_active_animations()
         {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            let wake_ms = if self.output_fps <= 30
+                && !self.has_active_animations()
+                && self.thumb_rx.is_none()
+            {
+                32
+            } else {
+                16
+            };
+            ui.ctx().request_repaint_after(Duration::from_millis(wake_ms));
         } else {
             // Gaming Mode idle: wake every 250ms only to catch hotkeys/chat (~0.0% CPU/GPU)
             ui.ctx().request_repaint_after(Duration::from_millis(250));

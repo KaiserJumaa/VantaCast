@@ -23,6 +23,7 @@ use rustcast_encode::{
     build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
     rgba_to_nv12,
 };
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +31,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Maximum supported built-in anti-stream-snipe delay (5 minutes).
+pub const MAX_STREAM_DELAY_SECS: u32 = 300;
 
 /// Supported RTMP/RTMPS streaming platforms with built-in ingest presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,6 +109,8 @@ pub struct StreamTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetState {
     Idle,
+    /// Holding compressed H.264/AAC packets in RAM before going live (anti-stream-snipe delay).
+    BufferingDelay { remaining_secs: u32, total_secs: u32 },
     Connecting,
     Live,
     Reconnecting(String),
@@ -131,6 +137,9 @@ pub struct MultiStreamStats {
     pub elapsed_secs: f32,
     pub encoded_video_frames: u64,
     pub dropped_encoder_frames: u64,
+    pub delay_secs: u32,
+    pub delay_buffered_secs: f32,
+    pub delay_ram_mb: f32,
     pub targets: Vec<TargetTelemetry>,
 }
 
@@ -332,6 +341,83 @@ enum FanoutPacket {
     },
 }
 
+impl FanoutPacket {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::VideoSeqHeader(b) | Self::AudioSeqHeader(b) => b.len(),
+            Self::Video {
+                seq_header,
+                flv_data,
+                ..
+            } => flv_data.len() + seq_header.as_ref().map_or(0, |b| b.len()),
+            Self::Audio { flv_data, .. } => flv_data.len(),
+        }
+    }
+}
+
+/// Zero-copy compressed packet FIFO that holds encoded H.264 + AAC packets in RAM for an exact
+/// anti-stream-snipe delay without adding a single millisecond of in-game input lag.
+struct DelayPacketQueue {
+    delay: Duration,
+    queue: VecDeque<(Instant, FanoutPacket)>,
+    total_bytes: usize,
+}
+
+impl DelayPacketQueue {
+    fn new(delay_secs: u32) -> Self {
+        Self {
+            delay: Duration::from_secs(delay_secs.min(MAX_STREAM_DELAY_SECS) as u64),
+            queue: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        !self.delay.is_zero()
+    }
+
+    fn push(&mut self, now: Instant, pkt: FanoutPacket) {
+        self.total_bytes = self.total_bytes.saturating_add(pkt.payload_bytes());
+        self.queue.push_back((now + self.delay, pkt));
+    }
+
+    /// Pops all packets whose scheduled release instant has arrived.
+    fn pop_ready(&mut self, now: Instant, out: &mut Vec<FanoutPacket>) {
+        while let Some((release_at, _)) = self.queue.front() {
+            if *release_at <= now {
+                if let Some((_, pkt)) = self.queue.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(pkt.payload_bytes());
+                    out.push(pkt);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Returns milliseconds remaining until the oldest queued packet releases (`0` if ready or empty).
+    fn remaining_ms(&self, now: Instant) -> u64 {
+        match self.queue.front() {
+            Some((release_at, _)) => release_at.saturating_duration_since(now).as_millis() as u64,
+            None => self.delay.as_millis() as u64,
+        }
+    }
+
+    /// Approximate depth of media currently buffered in the delay FIFO (in milliseconds).
+    fn buffered_ms(&self, now: Instant) -> u64 {
+        if self.queue.is_empty() {
+            0
+        } else {
+            let rem = self.remaining_ms(now);
+            (self.delay.as_millis() as u64).saturating_sub(rem)
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 struct TargetSharedState {
     id: u64,
     name: String,
@@ -381,22 +467,31 @@ struct VideoFrameJob {
 pub struct MultiStreamSession {
     started_at: Instant,
     encoder_name: String,
+    delay_secs: u32,
     video_tx: Option<SyncSender<VideoFrameJob>>,
+    /// Recycled 8 MB RGBA frame pool returned by the encoder thread -> 0 heap allocs/sec at 1080p60!
+    recycle_rx: Receiver<Vec<u8>>,
+    recycle_tx: SyncSender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
     encoded_video_frames: Arc<AtomicU64>,
     dropped_encoder_frames: Arc<AtomicU64>,
+    delay_buffered_ms: Arc<AtomicU64>,
+    delay_ram_bytes: Arc<AtomicU64>,
     target_states: Vec<Arc<TargetSharedState>>,
     encoder_worker: Option<JoinHandle<()>>,
     target_workers: Vec<JoinHandle<()>>,
 }
 
 impl MultiStreamSession {
-    /// Starts encoding once and fanning out to all enabled `targets`.
+    /// Starts encoding once and fanning out to all enabled `targets` with an optional
+    /// built-in compressed-packet stream delay (`0..=300` seconds).
     pub fn start(
         targets: Vec<StreamTarget>,
         config: Mp4EncoderConfig,
         audio_rx: Option<Receiver<MixedAudioPacket>>,
+        delay_secs: u32,
     ) -> Result<Self, OutputError> {
+        let delay_secs = delay_secs.min(MAX_STREAM_DELAY_SECS);
         let enabled_targets: Vec<StreamTarget> =
             targets.into_iter().filter(|t| t.enabled).collect();
         if enabled_targets.is_empty() {
@@ -415,6 +510,10 @@ impl MultiStreamSession {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_keyframe_flag = Arc::new(AtomicBool::new(true));
+        let delay_ready_flag = Arc::new(AtomicBool::new(delay_secs == 0));
+        let delay_remaining_ms = Arc::new(AtomicU64::new((delay_secs as u64) * 1000));
+        let delay_buffered_ms = Arc::new(AtomicU64::new(0));
+        let delay_ram_bytes = Arc::new(AtomicU64::new(0));
         let encoded_video_frames = Arc::new(AtomicU64::new(0));
         let dropped_encoder_frames = Arc::new(AtomicU64::new(0));
 
@@ -439,12 +538,20 @@ impl MultiStreamSession {
         };
 
         for (target, endpoint) in parsed_targets {
-            let (tx, rx) = mpsc::sync_channel::<FanoutPacket>(180);
+            let (tx, rx) = mpsc::sync_channel::<FanoutPacket>(240);
+            let initial_state = if delay_secs > 0 {
+                TargetState::BufferingDelay {
+                    remaining_secs: delay_secs,
+                    total_secs: delay_secs,
+                }
+            } else {
+                TargetState::Connecting
+            };
             let shared = Arc::new(TargetSharedState {
                 id: target.id,
                 name: target.name.clone(),
                 platform: target.platform,
-                state: Mutex::new(TargetState::Connecting),
+                state: Mutex::new(initial_state),
                 bytes_sent: AtomicU64::new(0),
                 video_frames_sent: AtomicU64::new(0),
                 dropped_packets: AtomicU64::new(0),
@@ -455,22 +562,40 @@ impl MultiStreamSession {
 
             let stop_bg = Arc::clone(&stop_flag);
             let kf_bg = Arc::clone(&force_keyframe_flag);
+            let delay_ready_bg = Arc::clone(&delay_ready_flag);
+            let delay_rem_bg = Arc::clone(&delay_remaining_ms);
             let meta_bg = metadata.clone();
             let worker_name = format!("rustcast-rtmp-{}", target.id);
             let handle = thread::Builder::new()
                 .name(worker_name)
                 .spawn(move || {
-                    run_rtmp_target_loop(endpoint, meta_bg, rx, stop_bg, kf_bg, shared);
+                    run_rtmp_target_loop(
+                        endpoint,
+                        meta_bg,
+                        rx,
+                        stop_bg,
+                        kf_bg,
+                        delay_ready_bg,
+                        delay_rem_bg,
+                        delay_secs,
+                        shared,
+                    );
                 })
                 .map_err(|e| OutputError::Thread(e.to_string()))?;
             target_workers.push(handle);
         }
 
-        // Spawn the SINGLE shared encoder worker
+        // Spawn the SINGLE shared encoder worker with recycled RGBA frame buffer pool
         let (video_tx, video_rx) = mpsc::sync_channel::<VideoFrameJob>(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        let recycle_enc = recycle_tx.clone();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, OutputError>>(1);
         let stop_enc = Arc::clone(&stop_flag);
         let kf_enc = Arc::clone(&force_keyframe_flag);
+        let delay_ready_enc = Arc::clone(&delay_ready_flag);
+        let delay_rem_enc = Arc::clone(&delay_remaining_ms);
+        let delay_buf_enc = Arc::clone(&delay_buffered_ms);
+        let delay_ram_enc = Arc::clone(&delay_ram_bytes);
         let vf_enc = Arc::clone(&encoded_video_frames);
 
         let encoder_worker = thread::Builder::new()
@@ -502,13 +627,29 @@ impl MultiStreamSession {
                     config.audio_sample_rate,
                     config.audio_channels,
                 ));
-                broadcast_packet(&target_senders, FanoutPacket::AudioSeqHeader(aac_seq));
+                broadcast_packet(
+                    &target_senders,
+                    FanoutPacket::AudioSeqHeader(aac_seq.clone()),
+                );
 
                 let frame_dur_us = 1_000_000u64 / (config.fps.max(1) as u64);
                 let mut nv12_buf = Vec::new();
                 let mut pcm_buf = Vec::new();
                 let mut base_pts_us: Option<u64> = None;
                 let mut last_avc_seq: Option<Bytes> = None;
+                let mut delay_fifo = DelayPacketQueue::new(delay_secs);
+                let mut ready_batch: Vec<FanoutPacket> = Vec::with_capacity(32);
+
+                let emit_or_queue = |fifo: &mut DelayPacketQueue,
+                                     now: Instant,
+                                     pkt: FanoutPacket,
+                                     senders: &[(SyncSender<FanoutPacket>, Arc<TargetSharedState>)]| {
+                    if fifo.is_enabled() {
+                        fifo.push(now, pkt);
+                    } else {
+                        broadcast_packet(senders, pkt);
+                    }
+                };
 
                 loop {
                     if let Some(rx) = &audio_rx {
@@ -522,15 +663,18 @@ impl MultiStreamSession {
                             if let Ok(encoded_pkts) =
                                 aac.encode_pcm_i16(&pcm_buf, pkt.pts_us, dur_us)
                             {
+                                let now = Instant::now();
                                 for epkt in encoded_pkts {
                                     let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
                                     let flv = build_flv_audio_frame(&epkt.raw_aac);
-                                    broadcast_packet(
-                                        &target_senders,
+                                    emit_or_queue(
+                                        &mut delay_fifo,
+                                        now,
                                         FanoutPacket::Audio {
                                             timestamp_ms: ts_ms,
                                             flv_data: flv,
                                         },
+                                        &target_senders,
                                     );
                                 }
                             }
@@ -538,13 +682,19 @@ impl MultiStreamSession {
                     }
 
                     match video_rx.recv_timeout(Duration::from_millis(12)) {
-                        Ok(job) => {
+                        Ok(mut job) => {
                             if job.width != config.width || job.height != config.height {
+                                job.rgba.clear();
+                                let _ = recycle_enc.try_send(job.rgba);
                                 continue;
                             }
                             let origin = *base_pts_us.get_or_insert(job.pts_us);
-                            if rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf).is_err()
-                            {
+                            let conv_res =
+                                rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf);
+                            // Immediately recycle the RGBA heap buffer before waiting on hardware NVENC!
+                            job.rgba.clear();
+                            let _ = recycle_enc.try_send(job.rgba);
+                            if conv_res.is_err() {
                                 continue;
                             }
                             // Honor on-demand keyframe requests from newly connected / reconnected RTMP targets
@@ -555,6 +705,7 @@ impl MultiStreamSession {
                             if let Ok(encoded_pkts) =
                                 h264.encode_nv12(&nv12_buf, job.pts_us, frame_dur_us)
                             {
+                                let now = Instant::now();
                                 for epkt in encoded_pkts {
                                     if (last_avc_seq.is_none() || epkt.is_keyframe)
                                         && let Some((sps, pps)) = extract_sps_pps(&epkt.annex_b)
@@ -574,8 +725,9 @@ impl MultiStreamSession {
                                     }
                                     let ts_ms = (epkt.pts_us.saturating_sub(origin) / 1000) as u32;
                                     let flv = build_flv_video_frame(&avcc, epkt.is_keyframe);
-                                    broadcast_packet(
-                                        &target_senders,
+                                    emit_or_queue(
+                                        &mut delay_fifo,
+                                        now,
                                         FanoutPacket::Video {
                                             timestamp_ms: ts_ms,
                                             is_keyframe: epkt.is_keyframe,
@@ -586,6 +738,7 @@ impl MultiStreamSession {
                                             },
                                             flv_data: flv,
                                         },
+                                        &target_senders,
                                     );
                                     vf_enc.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -597,6 +750,37 @@ impl MultiStreamSession {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    // Service compressed delay FIFO on every loop tick
+                    if delay_fifo.is_enabled() {
+                        let now = Instant::now();
+                        let rem_ms = delay_fifo.remaining_ms(now);
+                        delay_rem_enc.store(rem_ms, Ordering::Relaxed);
+                        delay_buf_enc.store(delay_fifo.buffered_ms(now), Ordering::Relaxed);
+                        delay_ram_enc.store(delay_fifo.total_bytes() as u64, Ordering::Relaxed);
+
+                        // Wake RTMP target threads ~1.5s before first delayed packet pops so TCP/TLS
+                        // handshake completes right as the first delayed IDR keyframe arrives!
+                        if !delay_ready_enc.load(Ordering::Acquire) && rem_ms <= 1500 {
+                            if let Some(vseq) = &last_avc_seq {
+                                broadcast_packet(
+                                    &target_senders,
+                                    FanoutPacket::VideoSeqHeader(vseq.clone()),
+                                );
+                            }
+                            broadcast_packet(
+                                &target_senders,
+                                FanoutPacket::AudioSeqHeader(aac_seq.clone()),
+                            );
+                            delay_ready_enc.store(true, Ordering::Release);
+                        }
+
+                        ready_batch.clear();
+                        delay_fifo.pop_ready(now, &mut ready_batch);
+                        for pkt in ready_batch.drain(..) {
+                            broadcast_packet(&target_senders, pkt);
+                        }
                     }
                 }
             })
@@ -627,26 +811,40 @@ impl MultiStreamSession {
         Ok(Self {
             started_at: Instant::now(),
             encoder_name,
+            delay_secs,
             video_tx: Some(video_tx),
+            recycle_rx,
+            recycle_tx,
             stop_flag,
             encoded_video_frames,
             dropped_encoder_frames,
+            delay_buffered_ms,
+            delay_ram_bytes,
             target_states,
             encoder_worker: Some(encoder_worker),
             target_workers,
         })
     }
 
-    /// Submits one composited RGBA frame without ever blocking the caller/UI thread.
+    /// Submits one composited RGBA frame with ZERO per-frame heap allocations (reuses pooled buffers)
+    /// and without ever blocking the caller/UI thread.
     pub fn try_submit_video_frame(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
         if let Some(tx) = &self.video_tx {
+            let mut buf = self
+                .recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(rgba.len()));
+            buf.clear();
+            buf.extend_from_slice(rgba);
             let job = VideoFrameJob {
                 width,
                 height,
                 pts_us,
-                rgba: rgba.to_vec(),
+                rgba: buf,
             };
-            if let Err(TrySendError::Full(_)) = tx.try_send(job) {
+            if let Err(TrySendError::Full(mut dropped)) = tx.try_send(job) {
+                dropped.rgba.clear();
+                let _ = self.recycle_tx.try_send(dropped.rgba);
                 self.dropped_encoder_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -659,6 +857,10 @@ impl MultiStreamSession {
             elapsed_secs: self.started_at.elapsed().as_secs_f32(),
             encoded_video_frames: self.encoded_video_frames.load(Ordering::Relaxed),
             dropped_encoder_frames: self.dropped_encoder_frames.load(Ordering::Relaxed),
+            delay_secs: self.delay_secs,
+            delay_buffered_secs: self.delay_buffered_ms.load(Ordering::Relaxed) as f32 / 1000.0,
+            delay_ram_mb: self.delay_ram_bytes.load(Ordering::Relaxed) as f32
+                / (1024.0 * 1024.0),
             targets: self.target_states.iter().map(|s| s.snapshot()).collect(),
         }
     }
@@ -697,16 +899,39 @@ fn broadcast_packet(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_rtmp_target_loop(
     ep: ParsedRtmpEndpoint,
     metadata: StreamMetadata,
     rx: Receiver<FanoutPacket>,
     stop_flag: Arc<AtomicBool>,
     force_keyframe_flag: Arc<AtomicBool>,
+    delay_ready_flag: Arc<AtomicBool>,
+    delay_remaining_ms: Arc<AtomicU64>,
+    delay_total_secs: u32,
     shared: Arc<TargetSharedState>,
 ) {
     let mut cached_video_seq: Option<Bytes> = None;
     let mut cached_audio_seq: Option<Bytes> = None;
+
+    // Wait while compressed delay FIFO fills so Twitch/YouTube never time out an idle RTMP socket!
+    while !stop_flag.load(Ordering::Acquire) && !delay_ready_flag.load(Ordering::Acquire) {
+        let rem_secs = delay_remaining_ms
+            .load(Ordering::Relaxed)
+            .div_ceil(1000)
+            .min(delay_total_secs as u64) as u32;
+        shared.set_state(TargetState::BufferingDelay {
+            remaining_secs: rem_secs,
+            total_secs: delay_total_secs,
+        });
+        if let Ok(pkt) = rx.recv_timeout(Duration::from_millis(120)) {
+            match pkt {
+                FanoutPacket::VideoSeqHeader(b) => cached_video_seq = Some(b),
+                FanoutPacket::AudioSeqHeader(b) => cached_audio_seq = Some(b),
+                _ => {}
+            }
+        }
+    }
 
     while !stop_flag.load(Ordering::Acquire) {
         shared.set_state(TargetState::Connecting);
@@ -1170,5 +1395,43 @@ mod tests {
 
         let aframe = build_flv_audio_frame(&[0xDE, 0xAD]);
         assert_eq!(&aframe[..], &[0xAF, 0x01, 0xDE, 0xAD]);
+    }
+
+    #[test]
+    fn delay_packet_queue_holds_and_releases_in_order_with_accurate_ram_bytes() {
+        let mut fifo = DelayPacketQueue::new(15);
+        assert!(fifo.is_enabled());
+        let t0 = Instant::now();
+
+        fifo.push(
+            t0,
+            FanoutPacket::Video {
+                timestamp_ms: 0,
+                is_keyframe: true,
+                seq_header: Some(Bytes::from_static(&[1, 2, 3, 4])),
+                flv_data: Bytes::from_static(&[0x17, 0x01, 0, 0, 0, 99]),
+            },
+        );
+        fifo.push(
+            t0 + Duration::from_secs(1),
+            FanoutPacket::Audio {
+                timestamp_ms: 1000,
+                flv_data: Bytes::from_static(&[0xAF, 0x01, 7, 8, 9]),
+            },
+        );
+        assert_eq!(fifo.total_bytes(), 15);
+
+        let mut out = Vec::new();
+        fifo.pop_ready(t0 + Duration::from_secs(10), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(fifo.remaining_ms(t0 + Duration::from_secs(10)), 5000);
+
+        fifo.pop_ready(t0 + Duration::from_secs(15), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(fifo.total_bytes(), 5);
+
+        fifo.pop_ready(t0 + Duration::from_secs(16), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(fifo.total_bytes(), 0);
     }
 }
