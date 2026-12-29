@@ -3811,17 +3811,29 @@ impl RustCastApp {
 
                                             let mut changed = false;
                                             let is_mic = track.kind == AudioDeviceKind::InputMic;
+                                            let max_chars = if is_mic { 22 } else { 30 };
+                                            let short_label: String =
+                                                if selected_label.chars().count() > max_chars {
+                                                    let mut s: String = selected_label
+                                                        .chars()
+                                                        .take(max_chars.saturating_sub(3))
+                                                        .collect();
+                                                    s.push_str("...");
+                                                    s
+                                                } else {
+                                                    selected_label
+                                                };
                                             ui.horizontal(|ui| {
                                                 let combo_w = if is_mic {
-                                                    (ui.available_width() - 56.0).max(80.0)
+                                                    (inner_w - 58.0).max(80.0)
                                                 } else {
-                                                    (ui.available_width() - 2.0).max(100.0)
+                                                    (inner_w - 6.0).max(100.0)
                                                 };
                                                 egui::ComboBox::from_id_salt(("audio_dev", track.id))
                                                     .width(combo_w)
                                                     .truncate()
                                                     .selected_text(
-                                                        RichText::new(selected_label)
+                                                        RichText::new(short_label)
                                                             .size(11.0)
                                                             .color(theme::MUTED),
                                                     )
