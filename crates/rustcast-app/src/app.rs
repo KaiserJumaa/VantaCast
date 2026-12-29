@@ -5,6 +5,15 @@
 //! - Live Windows WASAPI multi-track audio mixer (multiple outputs + multiple mics)
 //! - Gaming Mode (0% UI GPU preview pause) + Collapsible Creator/Chat rail
 
+mod ui_docks;
+mod ui_privacy;
+mod ui_rail;
+mod ui_top_bar;
+
+use crate::alerts::{
+    ALERT_OVERLAY_LAYER_ID, ActivityFilter, AlertTickUpdate, StreamAlertQueue, alert_dest_rect,
+    is_viewer_interaction,
+};
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
     BroadcastInfo, ChatHudConfig, SavedAudioTrack, SavedStreamTarget, StudioConfig,
@@ -18,6 +27,7 @@ use crate::hotkeys::{
 };
 use crate::icons::{self, IconKind};
 use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
+use crate::privacy::PrivacyShieldConfig;
 use crate::widgets::{self, StudioButtonStyle};
 use crate::{layout, theme};
 use eframe::egui::{
@@ -235,6 +245,8 @@ pub struct RustCastApp {
     active_captures: HashMap<u64, ActiveCapture>,
     metrics: PipelineMetrics,
     capture_error: Option<String>,
+    capture_error_is_critical: bool,
+    capture_error_at: Option<Instant>,
 
     // Performance & UI toggles
     gaming_mode: bool,
@@ -251,6 +263,7 @@ pub struct RustCastApp {
     scenes: Vec<Scene>,
     active_scene: usize,
     selected_layer_id: Option<u64>,
+    source_drag_id: Option<u64>,
     undo_history: UndoHistory,
     dragging_layer: bool,
     canvas_drag_mode: CanvasDragMode,
@@ -319,10 +332,9 @@ pub struct RustCastApp {
     show_hud_popover: bool,
     hud_popover_anchor: Pos2,
     hud_popover_spring: Spring1D,
-    privacy_shield_enabled: bool,
-    privacy_shield_game: String,
+    privacy_shield: PrivacyShieldConfig,
+    privacy_add_draft: String,
     show_privacy_popover: bool,
-    privacy_popover_anchor: Pos2,
     locked_reject_spring: Spring1D,
     toast_spring: Spring1D,
 
@@ -347,9 +359,12 @@ pub struct RustCastApp {
     kick_channel_draft: String,
     show_tikfinity_confirm_modal: bool,
     activities: Vec<UnifiedActivityEvent>,
+    activity_filter: ActivityFilter,
+    alert_queue: StreamAlertQueue,
+    alert_preview_tex: Option<TextureHandle>,
+    test_alert_cycle: usize,
     chat_messages: Vec<UnifiedChatMessage>,
     chat_draft: String,
-    alert_until: Option<Instant>,
 }
 
 impl RustCastApp {
@@ -754,6 +769,8 @@ impl RustCastApp {
             capturing_enabled: false,
             active_captures: HashMap::new(),
             metrics: PipelineMetrics::new(60),
+            capture_error_is_critical: capture_error.is_some(),
+            capture_error_at: capture_error.as_ref().map(|_| Instant::now()),
             capture_error,
             gaming_mode: false,
             auto_gaming_mode,
@@ -771,6 +788,7 @@ impl RustCastApp {
             scenes,
             active_scene,
             selected_layer_id,
+            source_drag_id: None,
             dragging_layer: false,
             canvas_drag_mode: CanvasDragMode::None,
             canvas_drag_aspect: 16.0 / 9.0,
@@ -865,17 +883,18 @@ impl RustCastApp {
             show_hud_popover: false,
             hud_popover_anchor: Pos2::new(660.0, 46.0),
             hud_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
-            privacy_shield_enabled: saved_cfg
+            privacy_shield: saved_cfg
                 .as_ref()
-                .map(|c| c.privacy_shield_enabled)
-                .unwrap_or(false),
-            privacy_shield_game: saved_cfg
-                .as_ref()
-                .map(|c| c.privacy_shield_game.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "VALORANT".to_owned()),
+                .map(|c| {
+                    PrivacyShieldConfig::from_saved(
+                        c.privacy_shield_enabled,
+                        &c.privacy_shield_game,
+                        c.privacy_shield_allowed.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+            privacy_add_draft: String::new(),
             show_privacy_popover: false,
-            privacy_popover_anchor: Pos2::new(760.0, 46.0),
             locked_reject_spring: Spring1D::new(0.0, SpringConfig::bounce()),
             toast_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             audio_mixer,
@@ -895,22 +914,16 @@ impl RustCastApp {
             youtube_channel_draft,
             kick_channel_draft,
             show_tikfinity_confirm_modal: false,
-            activities: vec![
-                UnifiedActivityEvent {
-                    platform: ChatPlatform::System,
-                    kind: ActivityKind::System,
-                    user: "Engine".to_owned(),
-                    action: "Hardware GPU compositor ready".to_owned(),
-                    age: "now".to_owned(),
-                },
-                UnifiedActivityEvent {
-                    platform: ChatPlatform::System,
-                    kind: ActivityKind::System,
-                    user: "Chat".to_owned(),
-                    action: "Click Link to connect Twitch, TikTok, YT, or Kick".to_owned(),
-                    age: "now".to_owned(),
-                },
-            ],
+            activities: Vec::new(),
+            activity_filter: ActivityFilter::All,
+            alert_queue: StreamAlertQueue::new(
+                saved_cfg
+                    .as_ref()
+                    .map(|c| c.on_stream_alerts)
+                    .unwrap_or(true),
+            ),
+            alert_preview_tex: None,
+            test_alert_cycle: 0,
             chat_messages: vec![UnifiedChatMessage {
                 platform: ChatPlatform::System,
                 author: "VantaCast".to_owned(),
@@ -919,7 +932,6 @@ impl RustCastApp {
                 body: "Unified Twitch + TikTok + YouTube + Kick live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
             }],
             chat_draft: String::new(),
-            alert_until: None,
         };
 
         // Reload saved ImageOverlay textures & start saved WebOverlay workers
@@ -1093,8 +1105,15 @@ impl RustCastApp {
             reduced_motion: self.reduced_motion,
             auto_gaming_mode: self.auto_gaming_mode,
             chat_hud: self.chat_hud_cfg.clone(),
-            privacy_shield_enabled: self.privacy_shield_enabled,
-            privacy_shield_game: self.privacy_shield_game.clone(),
+            privacy_shield_enabled: self.privacy_shield.enabled,
+            privacy_shield_game: self
+                .privacy_shield
+                .allowed_sources
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "VALORANT".to_owned()),
+            privacy_shield_allowed: self.privacy_shield.allowed_sources.clone(),
+            on_stream_alerts: self.alert_queue.is_enabled(),
         };
         cfg.save_to(&StudioConfig::default_path())
     }
@@ -1192,10 +1211,10 @@ impl RustCastApp {
                 if self.selected_monitor >= self.monitors.len() {
                     self.selected_monitor = 0;
                 }
-                self.capture_error = None;
+                self.clear_capture_error();
             }
             Err(err) => {
-                self.capture_error = Some(err.to_string());
+                self.set_capture_notice(err.to_string(), true);
             }
         }
         self.windows = list_windows().unwrap_or_default();
@@ -1479,18 +1498,18 @@ impl RustCastApp {
             }
         }
 
-        let privacy_shield_game = if self.privacy_shield_enabled
-            && !self.privacy_shield_game.trim().is_empty()
+        if let Some(alert_spec) = self
+            .alert_queue
+            .active_vpe_spec([out_w, out_h], !self.app_is_foreground)
         {
-            Some(self.privacy_shield_game.trim().to_owned())
-        } else {
-            None
-        };
+            overlays.push(alert_spec);
+        }
 
         GpuDirectSceneState {
             primary_capture,
             dxgi_monitor_index,
-            privacy_shield_game,
+            privacy_shield_enabled: self.privacy_shield.enabled,
+            privacy_shield_allowed: self.privacy_shield.allowed_sources.clone(),
             primary_transform,
             overlays,
         }
@@ -1652,8 +1671,11 @@ impl RustCastApp {
         let mut started_platforms = 0usize;
         let mut encoders_started = 0usize;
         let mut gpu_direct_active = false;
-        let cached_overlays: Vec<GpuOverlayUpload> =
+        let mut cached_overlays: Vec<GpuOverlayUpload> =
             self.overlay_pixel_cache.values().cloned().collect();
+        if let Some(active_alert) = self.alert_queue.active_upload() {
+            cached_overlays.push(active_alert.clone());
+        }
 
         if !landscape_targets.is_empty() {
             let dim = self.landscape_res.dimensions();
@@ -1711,7 +1733,7 @@ impl RustCastApp {
                     if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
                         m.detach_sink(id);
                     }
-                    self.capture_error = Some(format!("16:9 stream start failed: {err}"));
+                    self.set_capture_notice(format!("16:9 stream start failed: {err}"), true);
                 }
             }
         }
@@ -1771,7 +1793,10 @@ impl RustCastApp {
                     if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
                         m.detach_sink(id);
                     }
-                    self.capture_error = Some(format!("9:16 vertical stream start failed: {err}"));
+                    self.set_capture_notice(
+                        format!("9:16 vertical stream start failed: {err}"),
+                        true,
+                    );
                 }
             }
         }
@@ -1854,7 +1879,7 @@ impl RustCastApp {
                     self.overlay_pixel_cache.insert(id, upload);
                 }
                 Err(err) => {
-                    self.capture_error = Some(err.to_string());
+                    self.set_capture_notice(err.to_string(), true);
                     return false;
                 }
             }
@@ -1949,8 +1974,11 @@ impl RustCastApp {
             }
             None => (None, None),
         };
-        let cached_overlays: Vec<GpuOverlayUpload> =
+        let mut cached_overlays: Vec<GpuOverlayUpload> =
             self.overlay_pixel_cache.values().cloned().collect();
+        if let Some(active_alert) = self.alert_queue.active_upload() {
+            cached_overlays.push(active_alert.clone());
+        }
         let gpu_scene = self.build_gpu_direct_scene_state(CanvasTarget::Landscape);
 
         let start_res = match MultiStreamSession::start_gpu_direct(
@@ -2006,7 +2034,7 @@ impl RustCastApp {
                 if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
                     m.detach_sink(id);
                 }
-                self.capture_error = Some(format!("Private test stream failed: {err}"));
+                self.set_capture_notice(format!("Private test stream failed: {err}"), true);
             }
         }
     }
@@ -2055,10 +2083,101 @@ impl RustCastApp {
         }
     }
 
+    fn set_capture_notice(&mut self, msg: impl Into<String>, critical: bool) {
+        self.capture_error = Some(msg.into());
+        self.capture_error_is_critical = critical;
+        self.capture_error_at = Some(Instant::now());
+    }
+
+    fn clear_capture_error(&mut self) {
+        self.capture_error = None;
+        self.capture_error_is_critical = false;
+        self.capture_error_at = None;
+    }
+
+    fn remove_layer_by_id(&mut self, layer_id: u64) {
+        if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+            scene.layers.retain(|l| l.id != layer_id);
+            if let Some(comp) = &mut self.compositor {
+                comp.remove_layer_texture(layer_id);
+            }
+            self.overlay_pixel_cache.remove(&layer_id);
+            if let Some(s) = &self.stream_session_landscape {
+                s.remove_gpu_overlay(layer_id);
+            }
+            if let Some(s) = &self.stream_session_vertical {
+                s.remove_gpu_overlay(layer_id);
+            }
+            if self.selected_layer_id == Some(layer_id) {
+                self.selected_layer_id = scene.layers.last().map(|l| l.id);
+            }
+            self.canvas_dirty = true;
+        }
+    }
+
+    fn clear_active_alert_overlay(&mut self) {
+        self.alert_preview_tex = None;
+        if let Some(s) = &self.stream_session_landscape {
+            s.remove_gpu_overlay(ALERT_OVERLAY_LAYER_ID);
+        }
+        if let Some(s) = &self.stream_session_vertical {
+            s.remove_gpu_overlay(ALERT_OVERLAY_LAYER_ID);
+        }
+        self.sync_gpu_direct_streams();
+    }
+
+    fn tick_stream_alerts(&mut self, ctx: &egui::Context) {
+        match self.alert_queue.tick(Instant::now()) {
+            AlertTickUpdate::None => {}
+            AlertTickUpdate::Activated(upload) => {
+                self.push_overlay_to_gpu_streams(&upload);
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [upload.width as usize, upload.height as usize],
+                    &upload.rgba,
+                );
+                self.alert_preview_tex = Some(ctx.load_texture(
+                    "active_stream_alert_banner",
+                    img,
+                    TextureOptions::LINEAR,
+                ));
+                self.sync_gpu_direct_streams();
+            }
+            AlertTickUpdate::OpacityChanged => {
+                self.sync_gpu_direct_streams();
+            }
+            AlertTickUpdate::Cleared => {
+                self.clear_active_alert_overlay();
+            }
+        }
+    }
+
+    fn any_chat_connected(&self) -> bool {
+        matches!(
+            self.chat_manager.twitch_status(),
+            PlatformConnectionState::Connected(_)
+        ) || matches!(
+            self.chat_manager.youtube_status(),
+            PlatformConnectionState::Connected(_)
+        ) || matches!(
+            self.chat_manager.kick_status(),
+            PlatformConnectionState::Connected(_)
+        ) || matches!(
+            self.chat_manager.tiktok_status(),
+            PlatformConnectionState::Connected(_)
+        )
+    }
+
     fn push_activity(&mut self, ev: UnifiedActivityEvent) {
+        // Keep the Creator Alerts/Activity Feed 100% pure viewer interactions (Follows, Subs,
+        // Gift Subs, Bits, Donations, TikTok Gifts, Raids) — internal system status events
+        // never pollute viewer alerts!
+        if !is_viewer_interaction(&ev) {
+            return;
+        }
+        self.alert_queue.enqueue(ev.clone());
         self.activities.insert(0, ev);
-        if self.activities.len() > 30 {
-            self.activities.truncate(30);
+        if self.activities.len() > 50 {
+            self.activities.truncate(50);
         }
     }
 
@@ -2317,7 +2436,7 @@ impl RustCastApp {
                 if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
                     m.detach_sink(id);
                 }
-                self.capture_error = Some(format!("Failed to start recording: {err}"));
+                self.set_capture_notice(format!("Failed to start recording: {err}"), true);
             }
         }
     }
@@ -2346,7 +2465,7 @@ impl RustCastApp {
                     });
                 }
                 Err(err) => {
-                    self.capture_error = Some(format!("Recording finalize error: {err}"));
+                    self.set_capture_notice(format!("Recording finalize error: {err}"), true);
                 }
             }
         }
@@ -2381,7 +2500,7 @@ impl RustCastApp {
                 if let (Some(id), Some(m)) = (sink_id, &self.audio_mixer) {
                     m.detach_sink(id);
                 }
-                self.capture_error = Some(format!("Clip buffer error: {err}"));
+                self.set_capture_notice(format!("Clip buffer error: {err}"), true);
             }
         }
     }
@@ -2421,7 +2540,7 @@ impl RustCastApp {
                     if let Some(p) = temp_path {
                         let _ = std::fs::remove_file(p);
                     }
-                    self.capture_error = Some(format!("Clip save failed: {err}"));
+                    self.set_capture_notice(format!("Clip save failed: {err}"), true);
                 }
             }
         } else {
@@ -2445,7 +2564,7 @@ impl RustCastApp {
 
     fn start_capture(&mut self) {
         self.capturing_enabled = true;
-        self.capture_error = None;
+        self.clear_capture_error();
         self.metrics.reset();
         self.sync_scene_captures();
     }
@@ -2549,7 +2668,7 @@ impl RustCastApp {
                         .insert(layer_id, ActiveCapture { session, consumer });
                 }
                 Err(err) => {
-                    self.capture_error = Some(err.to_string());
+                    self.set_capture_notice(err.to_string(), true);
                 }
             }
         }
@@ -2614,7 +2733,7 @@ impl RustCastApp {
                     self.web_overlay_workers.insert(id, worker);
                 }
                 Err(err) => {
-                    self.capture_error = Some(format!("Web extension overlay error: {err}"));
+                    self.set_capture_notice(format!("Web extension overlay error: {err}"), true);
                 }
             }
         }
@@ -2785,6 +2904,8 @@ impl RustCastApp {
             comp.remove_layer_texture(id);
             any_frame_updated = true;
             self.capture_error = Some("A capture target closed or disconnected.".to_owned());
+            self.capture_error_is_critical = false;
+            self.capture_error_at = Some(Instant::now());
         }
 
         // 4. Decide which canvases need compositing on this tick
@@ -3007,1758 +3128,6 @@ impl RustCastApp {
         if disconnected {
             self.thumb_rx = None;
         }
-    }
-
-    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::LINE))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    // Brand + clear live status pills (STREAM / REC / CAPTURE / CLIP)
-                    icons::draw(ui, IconKind::Bolt, 16.0, theme::ACCENT);
-                    ui.label(RichText::new("VantaCast").strong().size(15.0).color(theme::INK));
-
-                    if self.is_streaming() {
-                        let mut live_n = 0usize;
-                        let mut reconn_n = 0usize;
-                        let mut delay_rem_max = 0u32;
-                        let mut delay_tot_max = 0u32;
-                        let mut active_delay_secs = 0u32;
-                        let mut total_n = 0usize;
-                        let mut secs_total = 0u32;
-                        for sess in [
-                            self.stream_session_landscape.as_ref(),
-                            self.stream_session_vertical.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            let st = sess.stats();
-                            secs_total = secs_total.max(st.elapsed_secs as u32);
-                            active_delay_secs = active_delay_secs.max(st.delay_secs);
-                            total_n += st.targets.len();
-                            for t in &st.targets {
-                                match t.state {
-                                    TargetState::Live => live_n += 1,
-                                    TargetState::BufferingDelay {
-                                        remaining_secs,
-                                        total_secs,
-                                    } => {
-                                        delay_rem_max = delay_rem_max.max(remaining_secs);
-                                        delay_tot_max = delay_tot_max.max(total_secs);
-                                    }
-                                    TargetState::Reconnecting(_) | TargetState::Error(_) => {
-                                        reconn_n += 1;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        let dual_tag = if self.stream_session_landscape.is_some()
-                            && self.stream_session_vertical.is_some()
-                        {
-                            "DUAL "
-                        } else {
-                            ""
-                        };
-                        let delay_tag = if active_delay_secs > 0 {
-                            format!(" · {}s DELAY", active_delay_secs)
-                        } else {
-                            String::new()
-                        };
-                        let (pill_text, pill_col) = if live_n > 0 && reconn_n == 0 {
-                            (
-                                format!(
-                                    "{}LIVE {}/{}{} · {:02}:{:02}",
-                                    dual_tag,
-                                    live_n,
-                                    total_n,
-                                    delay_tag,
-                                    secs_total / 60,
-                                    secs_total % 60
-                                ),
-                                theme::LIVE,
-                            )
-                        } else if live_n > 0 {
-                            (
-                                format!(
-                                    "{}LIVE {}/{} ({} DROP){} · {:02}:{:02}",
-                                    dual_tag,
-                                    live_n,
-                                    total_n,
-                                    reconn_n,
-                                    delay_tag,
-                                    secs_total / 60,
-                                    secs_total % 60
-                                ),
-                                theme::WARN,
-                            )
-                        } else if delay_tot_max > 0 {
-                            (
-                                format!(
-                                    "{}DELAY BUFFERING {}s / {}s",
-                                    dual_tag,
-                                    delay_tot_max.saturating_sub(delay_rem_max),
-                                    delay_tot_max
-                                ),
-                                theme::WARN,
-                            )
-                        } else if reconn_n > 0 {
-                            (
-                                format!(
-                                    "RECONNECTING ({}/{}) · {:02}:{:02}",
-                                    reconn_n,
-                                    total_n,
-                                    secs_total / 60,
-                                    secs_total % 60
-                                ),
-                                theme::WARN,
-                            )
-                        } else {
-                            (
-                                format!(
-                                    "{}CONNECTING ({}) · {:02}:{:02}",
-                                    dual_tag,
-                                    total_n,
-                                    secs_total / 60,
-                                    secs_total % 60
-                                ),
-                                theme::WARN,
-                            )
-                        };
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(
-                                pill_col.r(),
-                                pill_col.g(),
-                                pill_col.b(),
-                                38,
-                            ))
-                            .stroke(Stroke::new(1.0, pill_col))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    icons::status_dot(ui, 3.5, pill_col);
-                                    ui.label(
-                                        RichText::new(pill_text)
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(Color32::WHITE),
-                                    );
-                                });
-                            });
-                    }
-
-                    if let Some(rec) = &self.recording_session {
-                        let secs_total = rec.stats().elapsed_secs as u32;
-                        let mins = secs_total / 60;
-                        let secs = secs_total % 60;
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 38))
-                            .stroke(Stroke::new(1.0, theme::LIVE))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    icons::status_dot(ui, 3.5, theme::LIVE);
-                                    ui.label(
-                                        RichText::new(format!("REC {:02}:{:02}", mins, secs))
-                                            .monospace()
-                                            .strong()
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(252, 165, 165)),
-                                    );
-                                });
-                            });
-                    } else if self.is_capturing() {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
-                            .stroke(Stroke::new(1.0, theme::OK))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    icons::status_dot(ui, 3.5, theme::OK);
-                                    ui.label(
-                                        RichText::new("LIVE PREVIEW")
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(theme::OK),
-                                    );
-                                });
-                            });
-                    }
-
-                    if let Some(rep) = &self.replay_session {
-                        let secs = (rep.stats().elapsed_secs as u32).min(30);
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
-                            .stroke(Stroke::new(1.0, theme::WARN))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("CLIP READY · {}s", secs))
-                                        .monospace()
-                                        .strong()
-                                        .size(11.0)
-                                        .color(theme::WARN),
-                                );
-                            });
-                    }
-
-                    ui.add_space(4.0);
-
-                    // Primary Monitor quick selector
-                    let current_label = self
-                        .monitors
-                        .get(self.selected_monitor)
-                        .map(|m| m.name.as_str())
-                        .unwrap_or("No Display");
-
-                    let mut monitor_changed = false;
-                    egui::ComboBox::from_id_salt("monitor_picker")
-                        .width(164.0)
-                        .truncate()
-                        .selected_text(current_label)
-                        .show_ui(ui, |ui| {
-                            for (idx, mon) in self.monitors.iter().enumerate() {
-                                if ui
-                                    .selectable_value(&mut self.selected_monitor, idx, &mon.name)
-                                    .changed()
-                                {
-                                    monitor_changed = true;
-                                }
-                            }
-                        });
-                    if monitor_changed {
-                        let new_idx = self.selected_monitor;
-                        if let Some(scene) = self.scenes.get_mut(self.active_scene) {
-                            for layer in &mut scene.layers {
-                                if let LayerKind::DisplayCapture { monitor_index } = &mut layer.kind
-                                {
-                                    *monitor_index = new_idx;
-                                    if let Some(cap) = self.active_captures.remove(&layer.id) {
-                                        cap.session.stop();
-                                    }
-                                }
-                            }
-                        }
-                        self.sync_scene_captures();
-                    }
-
-                    if ui.button("Refresh").clicked() {
-                        self.refresh_devices();
-                        self.toast("Refreshed displays, windows, and audio devices");
-                    }
-
-                    // Clean single-screen 16:9 / 9:16 switcher + optional Dual Preview toggle
-                    // (Dual view also activates automatically when live-streaming to both 16:9 & TikTok 9:16)
-                    ui.add_space(4.0);
-                    let eff_mode = self.effective_viewport_mode();
-                    let is_dual_active = eff_mode == ViewportMode::Dual;
-                    let single_idx = if eff_mode == ViewportMode::VerticalOnly {
-                        1
-                    } else {
-                        0
-                    };
-                    if let Some(chosen_idx) = widgets::segmented_control(
-                        ui,
-                        "viewport_mode_seg",
-                        Some(IconKind::Monitor),
-                        &["16:9", "9:16"],
-                        single_idx,
-                        self.viewport_mode_spring.value,
-                        28.0,
-                        42.0,
-                    ) {
-                        let next = if chosen_idx == 1 {
-                            ViewportMode::VerticalOnly
-                        } else {
-                            ViewportMode::LandscapeOnly
-                        };
-                        self.set_viewport_mode(next);
-                    }
-
-                    ui.add_space(2.0);
-                    let dual_preview_on = self.viewport_mode == ViewportMode::Dual;
-                    if widgets::top_pill_button(
-                        ui,
-                        IconKind::Sidebar,
-                        "Dual",
-                        is_dual_active.then_some(theme::ACCENT),
-                    )
-                    .on_hover_text(
-                        "Preview both Twitch (16:9) & TikTok (9:16) screens side-by-side (also auto-shows when live on TikTok)",
-                    )
-                    .clicked()
-                    {
-                        if dual_preview_on {
-                            self.set_viewport_mode(ViewportMode::LandscapeOnly);
-                        } else {
-                            self.set_viewport_mode(ViewportMode::Dual);
-                        }
-                    }
-
-                    ui.add_space(2.0);
-                    let ldim = self.landscape_res.dimensions();
-                    let badge_label = match eff_mode {
-                        ViewportMode::Dual => format!(
-                            "{}/{} · {}p",
-                            self.landscape_res.short_label(),
-                            self.vertical_res.short_label(),
-                            self.output_fps
-                        ),
-                        ViewportMode::LandscapeOnly => {
-                            format!("{}x{} · {} FPS", ldim[0], ldim[1], self.output_fps)
-                        }
-                        ViewportMode::VerticalOnly => format!(
-                            "{} {} FPS",
-                            self.vertical_res.short_label(),
-                            self.output_fps
-                        ),
-                    };
-                    let out_btn = widgets::top_pill_button(
-                        ui,
-                        IconKind::Gear,
-                        &badge_label,
-                        self.show_output_popover.then_some(theme::ACCENT),
-                    )
-                    .on_hover_text("Customize 16:9 & 9:16 output resolution and frame rate");
-                    if out_btn.clicked() {
-                        self.output_popover_anchor =
-                            Pos2::new(out_btn.rect.left(), out_btn.rect.bottom() + 6.0);
-                        self.show_output_popover = !self.show_output_popover;
-                        self.output_popover_spring.set_target(
-                            if self.show_output_popover { 1.0 } else { 0.0 },
-                            self.reduced_motion,
-                        );
-                    }
-
-                    // 1-Click Fast Connect Channel button (Twitch / TikTok / YouTube / Kick)
-                    ui.add_space(2.0);
-                    let any_chat_live = matches!(
-                        self.chat_manager.twitch_status(),
-                        PlatformConnectionState::Connected(_)
-                    ) || matches!(
-                        self.chat_manager.youtube_status(),
-                        PlatformConnectionState::Connected(_)
-                    ) || matches!(
-                        self.chat_manager.kick_status(),
-                        PlatformConnectionState::Connected(_)
-                    ) || matches!(
-                        self.chat_manager.tiktok_status(),
-                        PlatformConnectionState::Connected(_)
-                    );
-                    let connect_btn = widgets::top_pill_button(
-                        ui,
-                        IconKind::Globe,
-                        "Connect",
-                        if self.show_fast_connect_popover {
-                            Some(theme::ACCENT)
-                        } else if any_chat_live {
-                            Some(theme::OK)
-                        } else {
-                            None
-                        },
-                    )
-                    .on_hover_text(
-                        "Fast-connect Twitch, TikTok, YouTube & Kick chat (zero auth code) or jump straight to Stream Key settings",
-                    );
-                    if connect_btn.clicked() {
-                        if self.show_fast_connect_popover {
-                            self.close_fast_connect();
-                        } else {
-                            self.open_fast_connect(
-                                FastConnectTab::QuickChat,
-                                Some(Pos2::new(
-                                    connect_btn.rect.left(),
-                                    connect_btn.rect.bottom() + 6.0,
-                                )),
-                            );
-                        }
-                    }
-
-                    // 1-Monitor Transparent Click-Through In-Game Chat HUD button
-                    ui.add_space(2.0);
-                    let hud_btn = widgets::top_pill_button(
-                        ui,
-                        IconKind::Eye,
-                        if self.chat_hud_cfg.enabled {
-                            "Chat HUD: On"
-                        } else {
-                            "Chat HUD"
-                        },
-                        if self.chat_hud_cfg.enabled {
-                            Some(theme::OK)
-                        } else if self.show_hud_popover {
-                            Some(theme::ACCENT)
-                        } else {
-                            None
-                        },
-                    )
-                    .on_hover_text(
-                        "1-monitor see-through click-through in-game chat overlay (0% game input steal)",
-                    );
-                    if hud_btn.clicked() {
-                        self.hud_popover_anchor =
-                            Pos2::new(hud_btn.rect.left(), hud_btn.rect.bottom() + 6.0);
-                        self.show_hud_popover = !self.show_hud_popover;
-                        if self.show_hud_popover {
-                            self.show_output_popover = false;
-                            self.output_popover_spring.set_target(0.0, self.reduced_motion);
-                            self.show_framing_popover = false;
-                            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
-                            self.close_fast_connect();
-                        }
-                        self.hud_popover_spring.set_target(
-                            if self.show_hud_popover { 1.0 } else { 0.0 },
-                            self.reduced_motion,
-                        );
-                        if self.show_hud_popover {
-                            self.show_privacy_popover = false;
-                        }
-                    }
-
-                    // Privacy Shield (Game-Only) for Primary Display: hides Discord/Chrome/Desktop on Alt-Tab!
-                    ui.add_space(2.0);
-                    let priv_lbl = if self.privacy_shield_enabled {
-                        "Privacy: On"
-                    } else {
-                        "Privacy"
-                    };
-                    let priv_btn = widgets::top_pill_button(
-                        ui,
-                        IconKind::Lock,
-                        priv_lbl,
-                        if self.privacy_shield_enabled {
-                            Some(theme::OK)
-                        } else if self.show_privacy_popover {
-                            Some(theme::ACCENT)
-                        } else {
-                            None
-                        },
-                    )
-                    .on_hover_text(
-                        "Privacy Shield (Game-Only): stream Primary Display at max FPS while automatically hiding Discord, Chrome, and desktop tabs when you Alt-Tab out of your game",
-                    );
-                    if priv_btn.clicked() {
-                        self.privacy_popover_anchor =
-                            Pos2::new(priv_btn.rect.left(), priv_btn.rect.bottom() + 6.0);
-                        self.show_privacy_popover = !self.show_privacy_popover;
-                        if self.show_privacy_popover {
-                            self.show_hud_popover = false;
-                            self.hud_popover_spring.set_target(0.0, self.reduced_motion);
-                            self.show_output_popover = false;
-                            self.output_popover_spring.set_target(0.0, self.reduced_motion);
-                            self.show_framing_popover = false;
-                            self.framing_popover_spring.set_target(0.0, self.reduced_motion);
-                            self.close_fast_connect();
-                            self.windows = list_windows().unwrap_or_default();
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Creator Rail toggle
-                        if widgets::top_pill_button(
-                            ui,
-                            IconKind::Sidebar,
-                            "Chat Rail",
-                            self.show_creator_rail.then_some(theme::ACCENT),
-                        )
-                        .clicked()
-                        {
-                            self.show_creator_rail = !self.show_creator_rail;
-                        }
-
-                        // Gaming Mode toggle (0% UI GPU steal)
-                        let gm_label = if self.gaming_mode {
-                            "Game Mode: On"
-                        } else {
-                            "Game Mode"
-                        };
-                        if widgets::top_pill_button(
-                            ui,
-                            if self.gaming_mode {
-                                IconKind::EyeOff
-                            } else {
-                                IconKind::Eye
-                            },
-                            gm_label,
-                            self.gaming_mode.then_some(theme::OK),
-                        )
-                        .on_hover_text("Pause UI preview & GPU compositing for 0% GPU impact while gaming")
-                        .clicked()
-                        {
-                            self.set_gaming_mode(!self.gaming_mode);
-                        }
-
-                        // Telemetry strip
-                        let dropped = self.total_dropped();
-                        egui::Frame::new()
-                            .fill(theme::ELEVATED)
-                            .stroke(Stroke::new(1.0, theme::LINE))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:5.1} FPS", self.metrics.fps()))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(if self.is_capturing() {
-                                                    theme::OK
-                                                } else {
-                                                    theme::MUTED
-                                                }),
-                                        );
-                                        ui.label(RichText::new("|").color(theme::LINE));
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{:4.1} ms",
-                                                self.metrics.avg_latency_ms()
-                                            ))
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(theme::INK),
-                                        );
-                                        ui.label(RichText::new("|").color(theme::LINE));
-                                        ui.label(
-                                            RichText::new(format!("DROP {}", dropped))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(if dropped == 0 {
-                                                    theme::MUTED
-                                                } else {
-                                                    theme::WARN
-                                                }),
-                                        );
-                                    },
-                                );
-                            });
-                    });
-                });
-            });
-    }
-
-    fn draw_status_bar(&self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::LINE))
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let dot_color = if self.test_stream_active {
-                        theme::WARN
-                    } else if self.is_streaming() || self.recording_session.is_some() {
-                        theme::LIVE
-                    } else if self.is_capturing() {
-                        theme::OK
-                    } else {
-                        theme::MUTED
-                    };
-                    icons::status_dot(ui, 3.5, dot_color);
-                    let status = if self.is_streaming() {
-                        let mut secs_total = 0u32;
-                        let mut summary: Vec<String> = Vec::new();
-                        let mut enc_name = self.hw_encoder_name.clone();
-                        for (tag, sess) in [
-                            ("16:9", self.stream_session_landscape.as_ref()),
-                            ("9:16", self.stream_session_vertical.as_ref()),
-                        ] {
-                            if let Some(s) = sess {
-                                let st = s.stats();
-                                secs_total = secs_total.max(st.elapsed_secs as u32);
-                                enc_name = st.encoder_name;
-                                for t in st.targets {
-                                    let entry = if self.test_stream_active {
-                                        format!(
-                                            "Private (No VOD) {:.0}k · {} frames",
-                                            t.bitrate_kbps, t.video_frames_sent
-                                        )
-                                    } else {
-                                        match &t.state {
-                                            TargetState::Live => format!(
-                                                "{}({}) Live {:.0}k",
-                                                t.platform.short_code(),
-                                                tag,
-                                                t.bitrate_kbps
-                                            ),
-                                            TargetState::BufferingDelay {
-                                                remaining_secs,
-                                                total_secs: _,
-                                            } => format!(
-                                                "{}({}) Delay {}s",
-                                                t.platform.short_code(),
-                                                tag,
-                                                remaining_secs
-                                            ),
-                                            TargetState::Connecting => {
-                                                format!("{}({}) Connecting", t.platform.short_code(), tag)
-                                            }
-                                            TargetState::Reconnecting(_) => {
-                                                format!("{}({}) Retrying", t.platform.short_code(), tag)
-                                            }
-                                            TargetState::Error(_) => {
-                                                format!("{}({}) Error", t.platform.short_code(), tag)
-                                            }
-                                            TargetState::Idle => {
-                                                format!("{}({}) Idle", t.platform.short_code(), tag)
-                                            }
-                                        }
-                                    };
-                                    summary.push(entry);
-                                }
-                            }
-                        }
-                        let mins = secs_total / 60;
-                        let secs = secs_total % 60;
-                        let prefix = if self.test_stream_active {
-                            "TEST STREAM"
-                        } else {
-                            "LIVE"
-                        };
-                        format!(
-                            "{} {:02}:{:02} · {} · {}",
-                            prefix,
-                            mins,
-                            secs,
-                            summary.join(" | "),
-                            enc_name
-                        )
-                    } else if let Some(rec) = &self.recording_session {
-                        let st = rec.stats();
-                        let mins = (st.elapsed_secs as u32) / 60;
-                        let secs = (st.elapsed_secs as u32) % 60;
-                        format!(
-                            "REC {:02}:{:02} · {} ({:.1} ms/frame · drop {})",
-                            mins, secs, self.hw_encoder_name, st.avg_encode_ms, st.dropped_frames
-                        )
-                    } else if self.replay_session.is_some() {
-                        format!("SAVE LAST 30S READY · {}", self.hw_encoder_name)
-                    } else if self.is_capturing() && self.gaming_mode {
-                        format!("CAPTURE ACTIVE · GAMING MODE · {}", self.hw_encoder_name)
-                    } else if self.is_capturing() {
-                        format!("GPU COMPOSITOR ACTIVE · {}", self.hw_encoder_name)
-                    } else {
-                        format!("IDLE · HW ENCODER: {}", self.hw_encoder_name)
-                    };
-                    ui.label(RichText::new(status).monospace().size(11.5).color(theme::MUTED));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ldim = self.landscape_res.dimensions();
-                        let vdim = self.vertical_res.dimensions();
-                        let res_text = match self.effective_viewport_mode() {
-                            ViewportMode::Dual => format!(
-                                "RAM {:.0} MB · 16:9 {}x{} + 9:16 {}x{} @ {}fps · Native Rust wgpu",
-                                self.ram_mb, ldim[0], ldim[1], vdim[0], vdim[1], self.output_fps
-                            ),
-                            ViewportMode::LandscapeOnly => format!(
-                                "RAM {:.0} MB · 16:9 {}x{} @ {}fps · Native Rust wgpu",
-                                self.ram_mb, ldim[0], ldim[1], self.output_fps
-                            ),
-                            ViewportMode::VerticalOnly => format!(
-                                "RAM {:.0} MB · 9:16 {}x{} @ {}fps · Native Rust wgpu",
-                                self.ram_mb, vdim[0], vdim[1], self.output_fps
-                            ),
-                        };
-                        ui.label(
-                            RichText::new(res_text)
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::MUTED),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn draw_creator_rail(&mut self, ui: &mut egui::Ui) {
-        if !self.show_creator_rail {
-            return;
-        }
-
-        egui::Panel::right("creator_rail")
-            .resizable(true)
-            .default_size(290.0)
-            .size_range(240.0..=420.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::LINE))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ui, |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                let rail_w = ui.available_width();
-                ui.set_max_width(rail_w);
-
-                // Activity Feed
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ACTIVITY FEED")
-                            .strong()
-                            .size(11.5)
-                            .color(theme::MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Test Alert").clicked() {
-                            self.alert_until = Some(Instant::now() + Duration::from_secs(3));
-                            self.push_activity(UnifiedActivityEvent {
-                                platform: ChatPlatform::Twitch,
-                                kind: ActivityKind::GiftSub,
-                                user: "TestViewer".to_owned(),
-                                action: "gifted 5 Tier 1 Subs!".to_owned(),
-                                age: "now".to_owned(),
-                            });
-                        }
-                    });
-                });
-                ui.separator();
-
-                let card_inner_w = (rail_w - 16.0).max(120.0);
-                for ev in self.activities.iter().take(4) {
-                    egui::Frame::new()
-                        .fill(theme::ELEVATED)
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.set_max_width(card_inner_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                icons::draw_chat_platform_logo(ui, ev.platform, 15.0);
-                                if ev.kind != ActivityKind::System {
-                                    icons::draw_activity_kind_icon(ui, ev.kind, 15.0);
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&ev.user)
-                                            .strong()
-                                            .size(11.5)
-                                            .color(theme::INK),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(&ev.age)
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(theme::MUTED),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&ev.action)
-                                        .size(11.0)
-                                        .color(theme::MUTED),
-                                )
-                                .wrap(),
-                            );
-                        });
-                }
-
-                ui.add_space(10.0);
-
-                // Unified Live Chat Header (Twitch + TikTok + YouTube + Kick logos & status dots + Link button)
-                let state_color = |s: &PlatformConnectionState| match s {
-                    PlatformConnectionState::Connected(_) => theme::OK,
-                    PlatformConnectionState::Connecting => theme::WARN,
-                    PlatformConnectionState::Error(_) => theme::LIVE,
-                    PlatformConnectionState::Disconnected => theme::MUTED,
-                };
-                let tw_col = state_color(&self.chat_manager.twitch_status());
-                let tt_col = state_color(&self.chat_manager.tiktok_status());
-                let yt_col = state_color(&self.chat_manager.youtube_status());
-                let kk_col = state_color(&self.chat_manager.kick_status());
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("LIVE CHAT")
-                            .strong()
-                            .size(11.5)
-                            .color(theme::MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let link_btn = ui
-                            .small_button("Link")
-                            .on_hover_text(
-                                "Fast-connect Twitch, TikTok, YouTube, or Kick live chat",
-                            );
-                        if link_btn.clicked() {
-                            self.open_fast_connect(
-                                FastConnectTab::QuickChat,
-                                Some(Pos2::new(
-                                    (link_btn.rect.left() - 360.0).max(16.0),
-                                    link_btn.rect.bottom() + 6.0,
-                                )),
-                            );
-                        }
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 13.0);
-                        icons::status_dot(ui, 2.5, kk_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 13.0);
-                        icons::status_dot(ui, 2.5, yt_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 13.0);
-                        icons::status_dot(ui, 2.5, tt_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 13.0);
-                        icons::status_dot(ui, 2.5, tw_col);
-                    });
-                });
-
-                // Platform filter pills: All | TW | TT | YT | Kick
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if widgets::filter_pill(ui, "All", self.chat_filter.is_none(), theme::ACCENT)
-                        .clicked()
-                    {
-                        self.chat_filter = None;
-                    }
-                    if widgets::filter_pill(
-                        ui,
-                        "TW",
-                        self.chat_filter == Some(ChatPlatform::Twitch),
-                        theme::TWITCH,
-                    )
-                    .clicked()
-                    {
-                        self.chat_filter = Some(ChatPlatform::Twitch);
-                    }
-                    if widgets::filter_pill(
-                        ui,
-                        "TT",
-                        self.chat_filter == Some(ChatPlatform::TikTok),
-                        theme::TIKTOK,
-                    )
-                    .clicked()
-                    {
-                        self.chat_filter = Some(ChatPlatform::TikTok);
-                    }
-                    if widgets::filter_pill(
-                        ui,
-                        "YT",
-                        self.chat_filter == Some(ChatPlatform::YouTube),
-                        theme::YOUTUBE,
-                    )
-                    .clicked()
-                    {
-                        self.chat_filter = Some(ChatPlatform::YouTube);
-                    }
-                    if widgets::filter_pill(
-                        ui,
-                        "Kick",
-                        self.chat_filter == Some(ChatPlatform::Kick),
-                        theme::KICK,
-                    )
-                    .clicked()
-                    {
-                        self.chat_filter = Some(ChatPlatform::Kick);
-                    }
-                });
-                ui.separator();
-
-                let input_height = 36.0;
-                let scroll_height = (ui.available_height() - input_height - 16.0).max(120.0);
-                let chat_inner_w = (rail_w - 18.0).max(120.0);
-
-                egui::Frame::new()
-                    .fill(theme::BG_DEEP)
-                    .stroke(Stroke::new(1.0, theme::LINE))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(chat_inner_w);
-                        ui.set_max_width(chat_inner_w);
-                        ui.set_min_height(scroll_height);
-                        egui::ScrollArea::vertical()
-                            .id_salt("live_chat_scroll")
-                            .auto_shrink([false, false])
-                            .min_scrolled_height(scroll_height)
-                            .max_height(scroll_height)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                let content_w = (chat_inner_w - 12.0).max(100.0);
-                                ui.set_width(content_w);
-                                ui.set_max_width(content_w);
-                                for msg in &self.chat_messages {
-                                    if let Some(filter) = self.chat_filter
-                                        && msg.platform != filter
-                                    {
-                                        continue;
-                                    }
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.set_max_width(content_w);
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        icons::draw_chat_platform_logo(ui, msg.platform, 15.0);
-                                        for &badge in &msg.badges {
-                                            icons::draw_chat_badge_icon(ui, badge, 15.0);
-                                        }
-                                        let author_col = Color32::from_rgb(
-                                            msg.author_rgb[0],
-                                            msg.author_rgb[1],
-                                            msg.author_rgb[2],
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{}:", msg.author))
-                                                .strong()
-                                                .size(12.0)
-                                                .color(author_col),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&msg.body)
-                                                    .size(12.0)
-                                                    .color(theme::INK),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            });
-                    });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let hint = if self.chat_manager.can_send_twitch() {
-                        "Send to Twitch chat..."
-                    } else {
-                        "Send local preview message..."
-                    };
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.chat_draft)
-                            .hint_text(hint)
-                            .desired_width((ui.available_width() - 62.0).max(60.0)),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Send").clicked() || enter) && !self.chat_draft.trim().is_empty()
-                    {
-                        let body = self.chat_draft.trim().to_owned();
-                        if self.chat_manager.can_send_twitch() {
-                            if let Err(err) = self.chat_manager.send_twitch_message(&body) {
-                                self.toast(err.to_string());
-                            } else {
-                                self.push_chat_message(UnifiedChatMessage {
-                                    platform: ChatPlatform::Twitch,
-                                    author: if self.twitch_username_draft.trim().is_empty() {
-                                        "You".to_owned()
-                                    } else {
-                                        self.twitch_username_draft.trim().to_owned()
-                                    },
-                                    author_rgb: [16, 185, 129],
-                                    badges: vec![ChatBadge::Broadcaster],
-                                    body,
-                                });
-                            }
-                        } else {
-                            self.push_chat_message(UnifiedChatMessage {
-                                platform: ChatPlatform::System,
-                                author: "You".to_owned(),
-                                author_rgb: [16, 185, 129],
-                                badges: Vec::new(),
-                                body,
-                            });
-                        }
-                        self.chat_draft.clear();
-                    }
-                });
-            });
-    }
-
-    fn draw_obs_bottom_docks(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("obs_docks")
-            .resizable(true)
-            .default_size(258.0)
-            .size_range(215.0..=350.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_DEEP)
-                    .inner_margin(egui::Margin::same(8)),
-            )
-            .show(ui, |ui| {
-                // Draw a crisp 1px top divider strictly bounded to obs_docks (never crossing into Live Chat!)
-                let outer_rect = ui.max_rect().expand(8.0);
-                ui.painter().hline(
-                    outer_rect.left()..=outer_rect.right(),
-                    outer_rect.top() + 0.5,
-                    Stroke::new(1.0, theme::LINE),
-                );
-
-                let bounds = ui.available_rect_before_wrap();
-                ui.set_clip_rect(bounds);
-                let avail_w = bounds.width().max(0.0);
-                let avail_h = bounds.height().max(0.0);
-                let gap = 8.0;
-                let [w_scenes, w_sources, w_audio, w_controls] =
-                    layout::compute_dock_widths(avail_w, gap);
-
-                let y0 = bounds.top();
-                let x0 = bounds.left();
-                let x1 = x0 + w_scenes + gap;
-                let x2 = x1 + w_sources + gap;
-                let x3 = x2 + w_audio + gap;
-                let r_scenes = Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w_scenes, avail_h));
-                let r_sources =
-                    Rect::from_min_size(Pos2::new(x1, y0), egui::vec2(w_sources, avail_h));
-                let r_audio = Rect::from_min_size(Pos2::new(x2, y0), egui::vec2(w_audio, avail_h));
-                let r_controls = Rect::from_min_max(
-                    Pos2::new(x3, y0),
-                    Pos2::new((x3 + w_controls).min(bounds.right()), bounds.bottom()),
-                );
-                // Reserve full dock area cleanly in parent layout
-                let _ = ui.allocate_exact_size(egui::vec2(avail_w, avail_h), egui::Sense::hover());
-
-                // Dock 1: Scenes (OBS style)
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(r_scenes)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(r_scenes);
-                        theme::dock_frame().show(ui, |ui| {
-                            let inner_w = (r_scenes.width() - 22.0).max(40.0);
-                            let inner_h = (r_scenes.height() - 22.0).max(100.0);
-                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                            ui.set_max_width(inner_w);
-
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("SCENES")
-                                            .strong()
-                                            .size(11.0)
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if widgets::icon_button(
-                                                ui,
-                                                IconKind::Minus,
-                                                "Remove Scene",
-                                            )
-                                            .clicked()
-                                                && self.scenes.len() > 1
-                                            {
-                                                self.scenes.remove(self.active_scene);
-                                                if self.active_scene >= self.scenes.len() {
-                                                    self.active_scene = self.scenes.len() - 1;
-                                                }
-                                                self.selected_layer_id = None;
-                                                self.sync_scene_captures();
-                                            }
-                                            if widgets::icon_button(ui, IconKind::Plus, "Add Scene")
-                                                .clicked()
-                                            {
-                                                let id = self.alloc_id();
-                                                let n = self.scenes.len() + 1;
-                                                self.scenes.push(Scene {
-                                                    id,
-                                                    name: format!("Scene {}", n),
-                                                    layers: Vec::new(),
-                                                });
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
-                                ui.spacing_mut().item_spacing.y = 4.0;
-
-                                let mut switch_to = None;
-                                egui::ScrollArea::vertical()
-                                    .id_salt("scenes_scroll")
-                                    .max_height((inner_h - 30.0).max(80.0))
-                                    .show(ui, |ui| {
-                                        for (idx, scene) in self.scenes.iter().enumerate() {
-                                            let hotkey = format!("F{}", idx + 1);
-                                            let selected = idx == self.active_scene;
-                                            if widgets::scene_row(ui, &scene.name, &hotkey, selected)
-                                                .clicked()
-                                            {
-                                                switch_to = Some(idx);
-                                            }
-                                        }
-                                    });
-                                if let Some(idx) = switch_to
-                                    && idx != self.active_scene
-                                {
-                                    self.active_scene = idx;
-                                    self.selected_layer_id = self
-                                        .scenes
-                                        .get(idx)
-                                        .and_then(|s| s.layers.last().map(|l| l.id));
-                                    self.sync_scene_captures();
-                                }
-                            });
-                        },
-                    );
-
-                // Dock 2: Sources (Real multi-layer GPU sources for the active scene!)
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(r_sources)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(r_sources);
-                        theme::dock_frame().show(ui, |ui| {
-                            let inner_w = (r_sources.width() - 22.0).max(40.0);
-                            let inner_h = (r_sources.height() - 22.0).max(100.0);
-                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                            ui.set_max_width(inner_w);
-
-                                let mut remove_selected = false;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("SOURCES")
-                                            .strong()
-                                            .size(11.0)
-                                            .color(theme::MUTED),
-                                    );
-                                    let active_tag_col = theme::INK;
-                                    ui.label(
-                                        RichText::new(self.active_canvas.short_label())
-                                            .monospace()
-                                            .strong()
-                                            .size(10.0)
-                                            .color(active_tag_col),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if widgets::icon_button(
-                                                ui,
-                                                IconKind::Minus,
-                                                "Remove Selected Source",
-                                            )
-                                            .clicked()
-                                            {
-                                                remove_selected = true;
-                                            }
-                                            let add_btn = widgets::icon_button(
-                                                ui,
-                                                IconKind::Plus,
-                                                "Add Source (Display, Game Window, Web Overlay, Image)",
-                                            );
-                                            if self.add_source_return_focus {
-                                                add_btn.request_focus();
-                                                self.add_source_return_focus = false;
-                                            }
-                                            if add_btn.clicked() {
-                                                self.open_add_source_modal();
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
-
-                                let mut needs_sync = false;
-                                if remove_selected
-                                    && let Some(sel_id) = self.selected_layer_id
-                                    && let Some(scene) = self.scenes.get_mut(self.active_scene)
-                                {
-                                    scene.layers.retain(|l| l.id != sel_id);
-                                    if let Some(comp) = &mut self.compositor {
-                                        comp.remove_layer_texture(sel_id);
-                                    }
-                                    self.overlay_pixel_cache.remove(&sel_id);
-                                    if let Some(s) = &self.stream_session_landscape {
-                                        s.remove_gpu_overlay(sel_id);
-                                    }
-                                    if let Some(s) = &self.stream_session_vertical {
-                                        s.remove_gpu_overlay(sel_id);
-                                    }
-                                    self.selected_layer_id = scene.layers.last().map(|l| l.id);
-                                    needs_sync = true;
-                                }
-
-                                let scroll_h = (inner_h - 30.0).max(80.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("sources_scroll")
-                                    .max_height(scroll_h)
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        if let Some(scene) = self.scenes.get_mut(self.active_scene)
-                                        {
-                                            // Display top-to-bottom (frontmost layer first, like OBS)
-                                            for layer in scene.layers.iter_mut().rev() {
-                                                let icon = match layer.kind {
-                                                    LayerKind::DisplayCapture { .. } => {
-                                                        IconKind::Monitor
-                                                    }
-                                                    LayerKind::WindowCapture { .. } => {
-                                                        IconKind::Camera
-                                                    }
-                                                    LayerKind::ImageOverlay { .. } => {
-                                                        IconKind::Image
-                                                    }
-                                                    LayerKind::WebOverlay { .. } => {
-                                                        IconKind::Globe
-                                                    }
-                                                    LayerKind::SolidColor { .. } => IconKind::Bolt,
-                                                };
-                                                let active_canvas = self.active_canvas;
-                                                let was_visible = layer.visible_for(active_canvas);
-                                                let mut vis = was_visible;
-                                                let is_selected =
-                                                    self.selected_layer_id == Some(layer.id);
-                                                let resp = widgets::source_row(
-                                                    ui,
-                                                    icon,
-                                                    &layer.name,
-                                                    is_selected,
-                                                    &mut vis,
-                                                    &mut layer.locked,
-                                                );
-                                                if resp.clicked() {
-                                                    self.selected_layer_id = Some(layer.id);
-                                                }
-                                                if vis != was_visible {
-                                                    *layer.visible_mut_for(active_canvas) = vis;
-                                                    self.canvas_dirty = true;
-                                                    needs_sync = true;
-                                                }
-                                            }
-                                            if scene.layers.is_empty() {
-                                                ui.label(
-                                                    RichText::new("No sources — click + to add")
-                                                        .size(12.0)
-                                                        .color(theme::MUTED),
-                                                );
-                                            }
-                                        }
-                                    });
-
-                                if needs_sync {
-                                    self.sync_scene_captures();
-                                }
-                            });
-                        },
-                    );
-
-                // Dock 3: Live WASAPI Audio Mixer
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(r_audio)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(r_audio);
-                        theme::dock_frame().show(ui, |ui| {
-                            let inner_w = (r_audio.width() - 22.0).max(40.0);
-                            let inner_h = (r_audio.height() - 22.0).max(100.0);
-                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                            ui.set_max_width(inner_w);
-
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("AUDIO MIXER")
-                                            .strong()
-                                            .size(11.0)
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("+ Audio")
-                                                .on_hover_text(
-                                                    "Add another desktop/output audio track",
-                                                )
-                                                .clicked()
-                                            {
-                                                let count = self
-                                                    .audio_tracks
-                                                    .iter()
-                                                    .filter(|t| {
-                                                        t.kind == AudioDeviceKind::OutputLoopback
-                                                    })
-                                                    .count()
-                                                    + 1;
-                                                let id = self.next_track_id;
-                                                self.next_track_id += 1;
-                                                let track = AudioTrackUi {
-                                                    id,
-                                                    label: format!("Audio Output {}", count),
-                                                    kind: AudioDeviceKind::OutputLoopback,
-                                                    selected_device_id: None,
-                                                    volume: 0.85,
-                                                    muted: false,
-                                                    noise_gate: false,
-                                                    smoothed_meter: 0.0,
-                                                };
-                                                if let Some(mixer) = &self.audio_mixer {
-                                                    mixer.add_track(
-                                                        track.id,
-                                                        track.kind,
-                                                        None,
-                                                        track.volume,
-                                                        track.noise_gate,
-                                                    );
-                                                }
-                                                self.audio_tracks.push(track);
-                                            }
-                                            if ui
-                                                .small_button("+ Mic")
-                                                .on_hover_text("Add another microphone input track")
-                                                .clicked()
-                                            {
-                                                let count = self
-                                                    .audio_tracks
-                                                    .iter()
-                                                    .filter(|t| t.kind == AudioDeviceKind::InputMic)
-                                                    .count()
-                                                    + 1;
-                                                let id = self.next_track_id;
-                                                self.next_track_id += 1;
-                                                let track = AudioTrackUi {
-                                                    id,
-                                                    label: format!("Microphone {}", count),
-                                                    kind: AudioDeviceKind::InputMic,
-                                                    selected_device_id: None,
-                                                    volume: 0.90,
-                                                    muted: false,
-                                                    noise_gate: true,
-                                                    smoothed_meter: 0.0,
-                                                };
-                                                if let Some(mixer) = &self.audio_mixer {
-                                                    mixer.add_track(
-                                                        track.id,
-                                                        track.kind,
-                                                        None,
-                                                        track.volume,
-                                                        track.noise_gate,
-                                                    );
-                                                }
-                                                self.audio_tracks.push(track);
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
-
-                                // Real-time Master Bus Output VU meter (combined mix)
-                                widgets::master_meter_bar(ui, self.master_meter);
-                                ui.add_space(4.0);
-
-                                let mut remove_idx: Option<usize> = None;
-                                let scroll_h = (inner_h - 48.0).max(80.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("audio_mixer_scroll")
-                                    .max_height(scroll_h)
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        let can_remove_any = self.audio_tracks.len() > 1;
-
-                                        for (idx, track) in self.audio_tracks.iter_mut().enumerate()
-                                        {
-                                            let icon = match track.kind {
-                                                AudioDeviceKind::OutputLoopback => {
-                                                    IconKind::Speaker
-                                                }
-                                                AudioDeviceKind::InputMic => IconKind::Mic,
-                                            };
-
-                                            let prev_vol = track.volume;
-                                            let prev_muted = track.muted;
-
-                                            if widgets::audio_channel_controls(
-                                                ui,
-                                                icon,
-                                                &track.label,
-                                                &mut track.volume,
-                                                &mut track.muted,
-                                                track.smoothed_meter,
-                                                can_remove_any && idx >= 2,
-                                            ) {
-                                                remove_idx = Some(idx);
-                                            }
-
-                                            if let Some(mixer) = &self.audio_mixer {
-                                                if (track.volume - prev_vol).abs() > 1e-4 {
-                                                    mixer.set_track_volume(track.id, track.volume);
-                                                }
-                                                if track.muted != prev_muted {
-                                                    mixer.set_track_muted(track.id, track.muted);
-                                                }
-                                            }
-
-                                            let devices = match track.kind {
-                                                AudioDeviceKind::OutputLoopback => {
-                                                    &self.output_devices
-                                                }
-                                                AudioDeviceKind::InputMic => &self.input_devices,
-                                            };
-                                            let selected_label = match &track.selected_device_id {
-                                                None => "System Default".to_owned(),
-                                                Some(id) => devices
-                                                    .iter()
-                                                    .find(|d| &d.id == id)
-                                                    .map(|d| d.name.clone())
-                                                    .unwrap_or_else(|| {
-                                                        "Selected Device".to_owned()
-                                                    }),
-                                            };
-
-                                            let mut changed = false;
-                                            let is_mic = track.kind == AudioDeviceKind::InputMic;
-                                            let max_chars = if is_mic { 22 } else { 30 };
-                                            let short_label: String =
-                                                if selected_label.chars().count() > max_chars {
-                                                    let mut s: String = selected_label
-                                                        .chars()
-                                                        .take(max_chars.saturating_sub(3))
-                                                        .collect();
-                                                    s.push_str("...");
-                                                    s
-                                                } else {
-                                                    selected_label
-                                                };
-                                            ui.horizontal(|ui| {
-                                                let combo_w = if is_mic {
-                                                    (inner_w - 58.0).max(80.0)
-                                                } else {
-                                                    (inner_w - 6.0).max(100.0)
-                                                };
-                                                egui::ComboBox::from_id_salt(("audio_dev", track.id))
-                                                    .width(combo_w)
-                                                    .truncate()
-                                                    .selected_text(
-                                                        RichText::new(short_label)
-                                                            .size(11.0)
-                                                            .color(theme::MUTED),
-                                                    )
-                                                    .show_ui(ui, |ui| {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut track.selected_device_id,
-                                                                None,
-                                                                "System Default",
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            changed = true;
-                                                        }
-                                                        for dev in devices {
-                                                            if ui
-                                                                .selectable_value(
-                                                                    &mut track.selected_device_id,
-                                                                    Some(dev.id.clone()),
-                                                                    &dev.name,
-                                                                )
-                                                                .changed()
-                                                            {
-                                                                changed = true;
-                                                            }
-                                                        }
-                                                    });
-
-                                                if is_mic {
-                                                    let gate_btn = egui::Button::new(
-                                                        RichText::new("Gate")
-                                                            .size(10.5)
-                                                            .color(if track.noise_gate {
-                                                                theme::OK
-                                                            } else {
-                                                                theme::MUTED
-                                                            }),
-                                                    )
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        if track.noise_gate {
-                                                            theme::OK
-                                                        } else {
-                                                            theme::LINE
-                                                        },
-                                                    ));
-                                                    if ui
-                                                        .add(gate_btn)
-                                                        .on_hover_text("Noise Gate (-38 dB): silences background fan & keyboard noise")
-                                                        .clicked()
-                                                    {
-                                                        track.noise_gate = !track.noise_gate;
-                                                        if let Some(mixer) = &self.audio_mixer {
-                                                            mixer.set_track_noise_gate(
-                                                                track.id,
-                                                                track.noise_gate,
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                            if changed && let Some(mixer) = &self.audio_mixer {
-                                                mixer.add_track(
-                                                    track.id,
-                                                    track.kind,
-                                                    track.selected_device_id.clone(),
-                                                    track.volume,
-                                                    track.noise_gate,
-                                                );
-                                                if track.muted {
-                                                    mixer.set_track_muted(track.id, true);
-                                                }
-                                            }
-                                            ui.add_space(4.0);
-                                        }
-                                    });
-
-                                if let Some(idx) = remove_idx {
-                                    let removed = self.audio_tracks.remove(idx);
-                                    if let Some(mixer) = &self.audio_mixer {
-                                        mixer.remove_track(removed.id);
-                                    }
-                                }
-                            });
-                        },
-                    );
-
-                // Dock 4: Controls
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(r_controls)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(r_controls);
-                        theme::dock_frame().show(ui, |ui| {
-                            let inner_w = (r_controls.width() - 22.0).max(40.0);
-                            let inner_h = (r_controls.height() - 22.0).max(100.0);
-                            ui.set_min_size(egui::vec2(inner_w, inner_h));
-                            ui.set_max_width(inner_w);
-
-                                ui.label(
-                                    RichText::new("CONTROLS")
-                                        .strong()
-                                        .size(11.0)
-                                        .color(theme::MUTED),
-                                );
-                                ui.separator();
-                                ui.spacing_mut().item_spacing.y = 4.0;
-
-                                // 1. Multi-Stream RTMP/RTMPS (Start Stream / Private Test Stream / Stop)
-                                let is_streaming = self.is_streaming();
-                                if is_streaming {
-                                    let mut secs_total = 0u32;
-                                    for sess in [
-                                        self.stream_session_landscape.as_ref(),
-                                        self.stream_session_vertical.as_ref(),
-                                    ]
-                                    .into_iter()
-                                    .flatten()
-                                    {
-                                        secs_total =
-                                            secs_total.max(sess.stats().elapsed_secs as u32);
-                                    }
-                                    let stop_label = if self.test_stream_active {
-                                        format!(
-                                            "Stop Test Stream · {:02}:{:02}",
-                                            secs_total / 60,
-                                            secs_total % 60
-                                        )
-                                    } else {
-                                        format!(
-                                            "End Stream · {:02}:{:02}",
-                                            secs_total / 60,
-                                            secs_total % 60
-                                        )
-                                    };
-                                    if widgets::studio_button(
-                                        ui,
-                                        &stop_label,
-                                        None,
-                                        StudioButtonStyle::Danger,
-                                        25.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.stop_stream();
-                                    }
-                                } else {
-                                    let mut open_go_live = false;
-                                    let mut run_private_test = false;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let test_w = 60.0;
-                                        let go_w = (ui.available_width() - test_w - 5.0).max(90.0);
-                                        ui.allocate_ui(egui::vec2(go_w, 25.0), |ui| {
-                                            if widgets::studio_button(
-                                                ui,
-                                                "Start Stream",
-                                                None,
-                                                StudioButtonStyle::Primary,
-                                                25.0,
-                                            )
-                                            .clicked()
-                                            {
-                                                open_go_live = true;
-                                            }
-                                        });
-                                        ui.allocate_ui(egui::vec2(test_w, 25.0), |ui| {
-                                            if widgets::studio_button(
-                                                ui,
-                                                "Test",
-                                                None,
-                                                StudioButtonStyle::Subtle,
-                                                25.0,
-                                            )
-                                            .on_hover_text(
-                                                "Private Test Stream: runs full GPU-Direct NVENC + audio load to test game FPS & input delay without going public or creating VODs",
-                                            )
-                                            .clicked()
-                                            {
-                                                run_private_test = true;
-                                            }
-                                        });
-                                    });
-                                    if open_go_live {
-                                        self.open_go_live_modal();
-                                    } else if run_private_test {
-                                        self.start_test_stream();
-                                    }
-                                }
-
-                                // 2. Hardware Local Recording
-                                let is_recording = self.recording_session.is_some();
-                                let rec_label = if let Some(rec) = &self.recording_session {
-                                    let secs_total = rec.stats().elapsed_secs as u32;
-                                    format!(
-                                        "Stop Recording · {:02}:{:02}",
-                                        secs_total / 60,
-                                        secs_total % 60
-                                    )
-                                } else {
-                                    "Start Recording".to_owned()
-                                };
-                                if widgets::studio_button(
-                                    ui,
-                                    &rec_label,
-                                    None,
-                                    if is_recording {
-                                        StudioButtonStyle::Danger
-                                    } else {
-                                        StudioButtonStyle::Subtle
-                                    },
-                                    24.0,
-                                )
-                                .clicked()
-                                {
-                                    if is_recording {
-                                        self.stop_recording();
-                                    } else {
-                                        self.start_recording();
-                                    }
-                                }
-
-                                // 3. Save Last 30s Instant Clip
-                                if let Some(rep) = &self.replay_session {
-                                    let secs = (rep.stats().elapsed_secs as u32).min(30);
-                                    let mut do_save = false;
-                                    let mut do_off = false;
-                                    ui.horizontal(|ui| {
-                                        let save_w = (ui.available_width() - 36.0).max(80.0);
-                                        ui.allocate_ui(egui::vec2(save_w, 24.0), |ui| {
-                                            if widgets::studio_button(
-                                                ui,
-                                                &format!("Save Last 30s ({}s)", secs),
-                                                None,
-                                                StudioButtonStyle::ActiveWarn,
-                                                24.0,
-                                            )
-                                            .clicked()
-                                            {
-                                                do_save = true;
-                                            }
-                                        });
-                                        if widgets::studio_button(
-                                            ui,
-                                            "Off",
-                                            None,
-                                            StudioButtonStyle::Subtle,
-                                            24.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            do_off = true;
-                                        }
-                                    });
-                                    if do_save {
-                                        self.save_replay_clip();
-                                    } else if do_off {
-                                        self.stop_replay_buffer_discard();
-                                        self.toast("Save Last 30s turned off");
-                                    }
-                                } else if widgets::studio_button(
-                                    ui,
-                                    "Enable Save Last 30s",
-                                    None,
-                                    StudioButtonStyle::Subtle,
-                                    24.0,
-                                )
-                                .clicked()
-                                {
-                                    self.arm_replay_buffer();
-                                }
-
-                                // 4. Capture Preview Toggle
-                                let capturing = self.capturing_enabled;
-                                if widgets::studio_button(
-                                    ui,
-                                    if capturing {
-                                        "Stop Capture"
-                                    } else {
-                                        "Start Capture"
-                                    },
-                                    None,
-                                    if capturing {
-                                        StudioButtonStyle::Danger
-                                    } else {
-                                        StudioButtonStyle::Subtle
-                                    },
-                                    24.0,
-                                )
-                                .clicked()
-                                {
-                                    if capturing {
-                                        self.stop_capture();
-                                    } else {
-                                        self.start_capture();
-                                    }
-                                }
-
-                                // 5. Settings (Multi-Stream + Unified Chat)
-                                if widgets::studio_button(
-                                    ui,
-                                    "Settings",
-                                    Some(IconKind::Gear),
-                                    StudioButtonStyle::Subtle,
-                                    24.0,
-                                )
-                                .clicked()
-                                {
-                                    self.show_settings_modal = true;
-                                }
-                            });
-                        },
-                    );
-            });
     }
 
     fn draw_add_source_modal(&mut self, ctx: &egui::Context) {
@@ -5386,7 +3755,7 @@ impl RustCastApp {
                                             self.ext_url_draft.clear();
                                         }
                                         Err(err) => {
-                                            self.capture_error = Some(err.to_string());
+                                            self.set_capture_notice(err.to_string(), true);
                                         }
                                     }
                                 }
@@ -5579,7 +3948,7 @@ impl RustCastApp {
                         self.overlay_pixel_cache.insert(img_id, upload);
                     }
                     Err(err) => {
-                        self.capture_error = Some(err.to_string());
+                        self.set_capture_notice(err.to_string(), true);
                         self.close_add_source_modal(true);
                         return;
                     }
@@ -6546,7 +4915,7 @@ impl RustCastApp {
             }
         }
 
-        if canvas_resp.clicked()
+        if (canvas_resp.clicked() || canvas_resp.secondary_clicked())
             && let Some(pos) = canvas_resp.interact_pointer_pos()
         {
             self.active_canvas = target;
@@ -6556,6 +4925,136 @@ impl RustCastApp {
                 && let Some(hit_idx) = scene.topmost_layer_at_for(nx, ny, target)
             {
                 self.selected_layer_id = Some(scene.layers[hit_idx].id);
+            }
+        }
+
+        // Right-click context menu directly on canvas layers for natural Z-ordering & actions
+        let mut ctx_action: Option<&'static str> = None;
+        if let Some(sel_id) = self.selected_layer_id
+            && let Some(scene) = self.scenes.get(self.active_scene)
+            && let Some((sel_idx, sel_layer)) = scene
+                .layers
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.id == sel_id)
+        {
+            let layer_name = sel_layer.name.clone();
+            let is_top = sel_idx + 1 >= scene.layers.len();
+            let is_bottom = sel_idx == 0;
+            let is_locked = sel_layer.locked;
+            let is_vis = sel_layer.visible_for(target);
+            canvas_resp.context_menu(|ui| {
+                ui.set_min_width(168.0);
+                ui.label(
+                    RichText::new(&layer_name)
+                        .strong()
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.separator();
+                if ui
+                    .add_enabled(!is_top, egui::Button::new("Bring to Front"))
+                    .clicked()
+                {
+                    ctx_action = Some("front");
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!is_top, egui::Button::new("Move Up"))
+                    .clicked()
+                {
+                    ctx_action = Some("up");
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!is_bottom, egui::Button::new("Move Down"))
+                    .clicked()
+                {
+                    ctx_action = Some("down");
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!is_bottom, egui::Button::new("Send to Back"))
+                    .clicked()
+                {
+                    ctx_action = Some("back");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Fit Full Screen").clicked() {
+                    ctx_action = Some("fit_full");
+                    ui.close();
+                }
+                if ui
+                    .button(if is_locked {
+                        "Unlock Source"
+                    } else {
+                        "Lock Source"
+                    })
+                    .clicked()
+                {
+                    ctx_action = Some("lock");
+                    ui.close();
+                }
+                if ui
+                    .button(if is_vis { "Hide Source" } else { "Show Source" })
+                    .clicked()
+                {
+                    ctx_action = Some("vis");
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button(RichText::new("Remove Source").color(theme::LIVE))
+                    .clicked()
+                {
+                    ctx_action = Some("remove");
+                    ui.close();
+                }
+            });
+        }
+        if let Some(act) = ctx_action
+            && let Some(sel_id) = self.selected_layer_id
+        {
+            let mut changed = false;
+            if let Some(scene) = self.scenes.get_mut(self.active_scene)
+                && let Some(idx) = scene.layers.iter().position(|l| l.id == sel_id)
+            {
+                match act {
+                    "front" => changed = scene.move_layer_to_front(idx).is_some(),
+                    "up" => changed = scene.move_layer_up(idx).is_some(),
+                    "down" => changed = scene.move_layer_down(idx).is_some(),
+                    "back" => changed = scene.move_layer_to_back(idx).is_some(),
+                    "fit_full" => {
+                        *scene.layers[idx].transform_mut_for(target) =
+                            if target == CanvasTarget::Landscape {
+                                LayerTransform::fullscreen_stretch()
+                            } else {
+                                LayerTransform::fullscreen()
+                            };
+                        changed = true;
+                    }
+                    "lock" => {
+                        scene.layers[idx].locked = !scene.layers[idx].locked;
+                        changed = true;
+                    }
+                    "vis" => {
+                        let cur = scene.layers[idx].visible_for(target);
+                        *scene.layers[idx].visible_mut_for(target) = !cur;
+                        changed = true;
+                    }
+                    "remove" => {
+                        self.remove_layer_by_id(sel_id);
+                        self.sync_scene_captures();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                self.canvas_dirty = true;
+                self.sync_gpu_direct_streams();
+                let _ = self.save_studio_config();
             }
         }
 
@@ -6902,6 +5401,33 @@ impl RustCastApp {
             }
         }
 
+        // Live preview of the native hardware-VPE On-Stream Alert Banner (exact 1:1 placement & fade)
+        if let (Some(tex), Some(spec)) = (
+            &self.alert_preview_tex,
+            self.alert_queue.active_vpe_spec(dim, false),
+        ) {
+            let cw = dim[0].max(1) as f32;
+            let ch = dim[1].max(1) as f32;
+            let d = alert_dest_rect(dim);
+            let dst = Rect::from_min_max(
+                Pos2::new(
+                    canvas_rect.left() + (d.left as f32 / cw) * canvas_rect.width(),
+                    canvas_rect.top() + (d.top as f32 / ch) * canvas_rect.height(),
+                ),
+                Pos2::new(
+                    canvas_rect.left() + (d.right as f32 / cw) * canvas_rect.width(),
+                    canvas_rect.top() + (d.bottom as f32 / ch) * canvas_rect.height(),
+                ),
+            );
+            let alpha = (spec.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            ui.painter().image(
+                tex.id(),
+                dst,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+            );
+        }
+
         // Hint overlay when idle — strictly clipped and center-wrapped inside canvas_rect
         if !self.capturing_enabled && canvas_rect.width() > 64.0 {
             let wrap_w = layout::compute_canvas_idle_wrap_width(canvas_rect.width());
@@ -7011,7 +5537,7 @@ impl RustCastApp {
                         ui.set_width(pop_w - 28.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Output Resolution & FPS")
+                                RichText::new("Display, Preview & Output")
                                     .strong()
                                     .size(13.5)
                                     .color(theme::INK),
@@ -7028,6 +5554,93 @@ impl RustCastApp {
                             );
                         });
                         ui.add_space(8.0);
+
+                        // Capture Display selector + Refresh + Dual Preview toggle (cleanly housed here to keep Top Bar uncluttered)
+                        ui.label(
+                            RichText::new("PRIMARY DISPLAY & PREVIEW")
+                                .strong()
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let current_label = self
+                                .monitors
+                                .get(self.selected_monitor)
+                                .map(|m| m.name.as_str())
+                                .unwrap_or("No Display");
+                            let mut monitor_changed = false;
+                            egui::ComboBox::from_id_salt("monitor_picker")
+                                .width((pop_w - 112.0).max(140.0))
+                                .truncate()
+                                .selected_text(current_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, mon) in self.monitors.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_monitor,
+                                                idx,
+                                                &mon.name,
+                                            )
+                                            .changed()
+                                        {
+                                            monitor_changed = true;
+                                        }
+                                    }
+                                });
+                            if monitor_changed {
+                                let new_idx = self.selected_monitor;
+                                if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+                                    for layer in &mut scene.layers {
+                                        if let LayerKind::DisplayCapture { monitor_index } =
+                                            &mut layer.kind
+                                        {
+                                            *monitor_index = new_idx;
+                                            if let Some(cap) = self.active_captures.remove(&layer.id)
+                                            {
+                                                cap.session.stop();
+                                            }
+                                        }
+                                    }
+                                }
+                                self.sync_scene_captures();
+                                self.sync_gpu_direct_streams();
+                            }
+                            if ui.small_button("Refresh").clicked() {
+                                self.refresh_devices();
+                                self.toast("Refreshed displays, windows, and audio devices");
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let dual_preview_on = self.viewport_mode == ViewportMode::Dual;
+                        let is_dual_active = self.effective_viewport_mode() == ViewportMode::Dual;
+                        if widgets::studio_button(
+                            ui,
+                            if is_dual_active {
+                                "Dual 16:9 + 9:16 Preview: On"
+                            } else {
+                                "Show Dual 16:9 + 9:16 Preview"
+                            },
+                            Some(IconKind::Sidebar),
+                            if is_dual_active {
+                                StudioButtonStyle::Primary
+                            } else {
+                                StudioButtonStyle::Subtle
+                            },
+                            26.0,
+                        )
+                        .clicked()
+                        {
+                            if dual_preview_on {
+                                self.set_viewport_mode(ViewportMode::LandscapeOnly);
+                            } else {
+                                self.set_viewport_mode(ViewportMode::Dual);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
 
                         let locked_out = self.is_streaming() || self.recording_session.is_some();
                         if locked_out {
@@ -9164,175 +7777,6 @@ impl RustCastApp {
         }
     }
 
-    /// Anchored popover for Privacy Shield (Game-Only) when using Primary Display capture.
-    fn draw_privacy_popover(&mut self, ctx: &egui::Context) {
-        if !self.show_privacy_popover {
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_privacy_popover = false;
-            return;
-        }
-        let vp = ctx.content_rect();
-        let mut dismiss = false;
-        egui::Area::new(egui::Id::unique("privacy_popover_scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(vp.min)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
-                if resp.clicked() {
-                    dismiss = true;
-                }
-            });
-        if dismiss {
-            self.show_privacy_popover = false;
-            return;
-        }
-
-        let pop_w = 340.0f32.min(vp.width() - 24.0);
-        let pop_x = self
-            .privacy_popover_anchor
-            .x
-            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
-        let pop_y = (self.privacy_popover_anchor.y).clamp(vp.top() + 36.0, vp.bottom() - 220.0);
-
-        let mut changed = false;
-        egui::Area::new(egui::Id::unique("privacy_popover_card"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(pop_x, pop_y))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::LINE_STRONG))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(pop_w - 28.0);
-                        ui.horizontal(|ui| {
-                            icons::draw(ui, IconKind::Lock, 15.0, theme::INK);
-                            ui.label(
-                                RichText::new("Privacy Shield (Game-Only)")
-                                    .strong()
-                                    .size(13.5)
-                                    .color(theme::INK),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Close").clicked() {
-                                        self.show_privacy_popover = false;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Use Primary Display for maximum FPS (single-device DXGI capture) while automatically hiding Discord, browser tabs, and desktop whenever you Alt-Tab out of your game.",
-                                )
-                                .size(11.0)
-                                .color(theme::MUTED),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(8.0);
-
-                        if widgets::studio_button(
-                            ui,
-                            if self.privacy_shield_enabled {
-                                "Privacy Shield: Enabled (Click to Turn Off)"
-                            } else {
-                                "Enable Privacy Shield (Game-Only)"
-                            },
-                            Some(IconKind::Lock),
-                            if self.privacy_shield_enabled {
-                                StudioButtonStyle::Primary
-                            } else {
-                                StudioButtonStyle::Subtle
-                            },
-                            30.0,
-                        )
-                        .clicked()
-                        {
-                            self.privacy_shield_enabled = !self.privacy_shield_enabled;
-                            changed = true;
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("ALLOWED GAME WINDOW TITLE")
-                                .strong()
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(4.0);
-                        let resp = ui.add_sized(
-                            egui::vec2(pop_w - 32.0, 28.0),
-                            egui::TextEdit::singleline(&mut self.privacy_shield_game)
-                                .hint_text("e.g. VALORANT"),
-                        );
-                        if resp.changed() {
-                            changed = true;
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                            for &preset in &["VALORANT", "Counter-Strike 2", "Overwatch", "Apex Legends"] {
-                                let sel = self.privacy_shield_game.eq_ignore_ascii_case(preset);
-                                if widgets::filter_pill(ui, preset, sel, theme::ACCENT).clicked() {
-                                    self.privacy_shield_game = preset.to_owned();
-                                    self.privacy_shield_enabled = true;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        if !self.windows.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("OPEN WINDOWS")
-                                    .strong()
-                                    .size(10.0)
-                                    .color(theme::MUTED),
-                            );
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                for win in self.windows.iter().take(6) {
-                                    let t = win.title.trim();
-                                    if t.is_empty() {
-                                        continue;
-                                    }
-                                    let short: String = if t.chars().count() > 20 {
-                                        let mut s: String = t.chars().take(18).collect();
-                                        s.push_str("..");
-                                        s
-                                    } else {
-                                        t.to_owned()
-                                    };
-                                    let sel = self.privacy_shield_game.eq_ignore_ascii_case(t);
-                                    if widgets::filter_pill(ui, &short, sel, theme::OK).clicked() {
-                                        self.privacy_shield_game = t.to_owned();
-                                        self.privacy_shield_enabled = true;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        }
-                    });
-            });
-
-        if changed {
-            self.sync_gpu_direct_streams();
-            let _ = self.save_studio_config();
-        }
-    }
-
     /// Compact anchored popover for configuring the 1-monitor transparent click-through In-Game Chat HUD.
     fn draw_hud_popover(&mut self, ctx: &egui::Context) {
         let anim_t = self.hud_popover_spring.value.clamp(0.0, 1.0);
@@ -9649,28 +8093,62 @@ impl RustCastApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
+                // Auto-dismiss non-critical notices (e.g. a closed capture window) after 10s
+                if self.capture_error.is_some()
+                    && !self.capture_error_is_critical
+                    && let Some(at) = self.capture_error_at
+                    && at.elapsed() >= Duration::from_secs(10)
+                {
+                    self.clear_capture_error();
+                }
+
+                let mut dismiss_err = false;
                 if let Some(err) = &self.capture_error {
+                    let (fill_col, border_col, text_col) = if self.capture_error_is_critical {
+                        (
+                            Color32::from_rgb(45, 16, 20),
+                            theme::LIVE,
+                            Color32::from_rgb(252, 165, 165),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(38, 30, 14),
+                            theme::WARN,
+                            Color32::from_rgb(253, 224, 152),
+                        )
+                    };
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(45, 16, 20))
-                        .stroke(Stroke::new(1.0, theme::LIVE))
-                        .corner_radius(CornerRadius::same(5))
+                        .fill(fill_col)
+                        .stroke(Stroke::new(1.0, border_col))
+                        .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(err).color(Color32::from_rgb(252, 165, 165)));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(err).size(12.0).color(text_col));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            dismiss_err = true;
+                                        }
+                                    },
+                                );
+                            });
                         });
                     ui.add_space(6.0);
                 }
+                if dismiss_err {
+                    self.clear_capture_error();
+                }
 
                 // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas(es)
-                let mut z_action: Option<(usize, bool)> = None;
                 let mut history_action: Option<bool> = None;
                 let mut refresh_web_id: Option<u64> = None;
                 let mut open_web_window: Option<(String, u32, u32)> = None;
                 let active_target = self.active_canvas;
                 if let Some(sel_id) = self.selected_layer_id
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
-                    && let Some((idx, layer)) =
-                        scene.layers.iter_mut().enumerate().find(|(_, l)| l.id == sel_id)
+                    && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == sel_id)
                 {
                     egui::Frame::new()
                         .fill(theme::SURFACE)
@@ -9678,12 +8156,20 @@ impl RustCastApp {
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                let short_name: String = if layer.name.chars().count() > 18 {
+                                    let mut s: String = layer.name.chars().take(16).collect();
+                                    s.push_str("..");
+                                    s
+                                } else {
+                                    layer.name.clone()
+                                };
                                 ui.label(
                                     RichText::new(format!(
                                         "[{}] {}",
                                         active_target.short_label(),
-                                        layer.name
+                                        short_name
                                     ))
                                     .monospace()
                                     .size(11.5)
@@ -9712,7 +8198,7 @@ impl RustCastApp {
                                 let frame_btn = widgets::top_pill_button(
                                     ui,
                                     IconKind::Monitor,
-                                    &format!("Frame: {}", cur_fit.label()),
+                                    cur_fit.label(),
                                     self.show_framing_popover.then_some(theme::ACCENT),
                                 )
                                 .on_hover_text(
@@ -9801,12 +8287,6 @@ impl RustCastApp {
                                     }
                                 });
 
-                                if ui.small_button("Up").on_hover_text("Bring Forward").clicked() {
-                                    z_action = Some((idx, true));
-                                }
-                                if ui.small_button("Down").on_hover_text("Send Back").clicked() {
-                                    z_action = Some((idx, false));
-                                }
                                 ui.separator();
                                 if ui
                                     .add_enabled(
@@ -9865,19 +8345,9 @@ impl RustCastApp {
                             self.toast("Opened live overlay window (capture via + Add Source)");
                         }
                         Err(err) => {
-                            self.capture_error = Some(err.to_string());
+                            self.set_capture_notice(err.to_string(), true);
                         }
                     }
-                }
-                if let Some((idx, up)) = z_action
-                    && let Some(scene) = self.scenes.get_mut(self.active_scene)
-                {
-                    if up {
-                        scene.move_layer_up(idx);
-                    } else {
-                        scene.move_layer_down(idx);
-                    }
-                    self.canvas_dirty = true;
                 }
                 if let Some(is_redo) = history_action {
                     if is_redo {
@@ -10016,36 +8486,6 @@ impl RustCastApp {
                     }
                 }
 
-                // Native test alert overlay (obsidian monochrome pill)
-                if let Some(until) = self.alert_until {
-                    if Instant::now() < until {
-                        let rect = ui.max_rect();
-                        let banner_pos = egui::pos2(rect.center().x - 125.0, rect.top() + 34.0);
-                        let banner_rect =
-                            Rect::from_min_size(banner_pos, egui::vec2(250.0, 32.0));
-                        ui.painter().rect_filled(
-                            banner_rect,
-                            8.0,
-                            Color32::from_rgba_unmultiplied(14, 14, 17, 242),
-                        );
-                        ui.painter().rect_stroke(
-                            banner_rect,
-                            8.0,
-                            Stroke::new(1.0, theme::ACCENT),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            banner_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "TEST ALERT · NEW FOLLOWER",
-                            egui::FontId::monospace(12.0),
-                            theme::INK,
-                        );
-                    } else {
-                        self.alert_until = None;
-                    }
-                }
-
                 // Bottom sliding confirmation tooltip (Apple 1304148941 monochrome pill)
                 if let Some((msg, until)) = &self.status_toast {
                     if Instant::now() < *until {
@@ -10119,6 +8559,7 @@ impl eframe::App for RustCastApp {
         self.drain_twitch_sync();
         self.drain_twitch_login_resolve();
         self.drain_chat_events();
+        self.tick_stream_alerts(ui.ctx());
         if self.chat_hud.sync(&mut self.chat_hud_cfg, &self.chat_messages) {
             let _ = self.save_studio_config();
         }
@@ -10246,6 +8687,8 @@ impl eframe::App for RustCastApp {
             if self.is_capturing()
                 || self.is_output_active()
                 || self.dragging_layer
+                || self.source_drag_id.is_some()
+                || self.alert_queue.is_active()
                 || self.thumb_rx.is_some()
                 || self.has_active_animations()
             {
@@ -10266,10 +8709,23 @@ impl eframe::App for RustCastApp {
             };
             ui.ctx().request_repaint_after(Duration::from_millis(wake_ms));
         } else if !self.app_is_foreground {
-            if self.chat_hud_cfg.enabled {
+            if let Some(rem) = self.alert_queue.remaining_duration() {
+                // Schedule ONE wake right when the active on-stream alert finishes to clear VRAM
+                self.bg_zero_hz_sleep.store(false, Ordering::Release);
+                ui.ctx()
+                    .request_repaint_after(rem.max(Duration::from_millis(250)));
+            } else if self.chat_hud_cfg.enabled {
                 // Floating Chat HUD enabled: light 1 Hz chat sync tick only
                 self.bg_zero_hz_sleep.store(false, Ordering::Release);
                 ui.ctx().request_repaint_after(Duration::from_millis(1000));
+            } else if self.is_streaming()
+                && self.alert_queue.is_enabled()
+                && self.any_chat_connected()
+            {
+                // On-stream alerts enabled while live with chat connected: gentle 1.5s check
+                // (switch Alerts to "Feed Only" for pure 0.00 Hz zero-Present sleep!)
+                self.bg_zero_hz_sleep.store(false, Ordering::Release);
+                ui.ctx().request_repaint_after(Duration::from_millis(1500));
             } else {
                 // TRUE 0.00 Hz ZERO-PRESENT SLEEP BEHIND VALORANT:
                 // Literally ZERO wgpu SwapChain::Present() calls while in-game!

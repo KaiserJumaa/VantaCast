@@ -38,20 +38,23 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_EVENT_FLAG_NO_WAIT,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFTEnumEx,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
+    MFStartup, MFSTARTUP_NOSOCKET, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
@@ -67,6 +70,18 @@ pub fn is_foreground_window_matching(allowed_title: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
+    is_foreground_window_in_allowlist(&[needle.to_owned()])
+}
+
+/// Ultra-fast (~1 microsecond) multi-source Privacy Shield check: returns `true` if the active
+/// foreground window title matches ANY entry in `allowed_titles` (case-insensitive substring).
+///
+/// If `allowed_titles` is empty (all entries blank), returns `false` so excluded windows stay private!
+pub fn is_foreground_window_in_allowlist(allowed_titles: &[String]) -> bool {
+    let has_any = allowed_titles.iter().any(|s| !s.trim().is_empty());
+    if !has_any {
+        return false;
+    }
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
@@ -77,11 +92,16 @@ pub fn is_foreground_window_matching(allowed_title: &str) -> bool {
         if len <= 0 {
             return false;
         }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        title
+        let title_lower = String::from_utf16_lossy(&buf[..len as usize])
             .trim()
-            .to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase())
+            .to_ascii_lowercase();
+        if title_lower.is_empty() {
+            return false;
+        }
+        allowed_titles.iter().any(|entry| {
+            let needle = entry.trim();
+            !needle.is_empty() && title_lower.contains(&needle.to_ascii_lowercase())
+        })
     }
 }
 
@@ -172,6 +192,7 @@ pub struct GpuDirectH264Encoder {
     device: ID3D11Device,
     vp_src_size: [u32; 2],
     out_size: [u32; 2],
+    vp_output_configured: bool,
     max_input_streams: usize,
     encoder_name: String,
     provides_samples: bool,
@@ -348,6 +369,7 @@ impl GpuDirectH264Encoder {
                         vp,
                         vp_src_size: [config.width, config.height],
                         out_size: [config.width, config.height],
+                        vp_output_configured: false,
                         max_input_streams,
                         cached_shared: HashMap::with_capacity(4),
                         dup: None,
@@ -750,6 +772,7 @@ impl GpuDirectH264Encoder {
         self.vp_enum = vp_enum;
         self.vp = vp;
         self.vp_src_size = src_size;
+        self.vp_output_configured = false;
         self.max_input_streams = max_streams;
 
         // Rebuild output views, cached shared input views & overlay input views against new enumerator
@@ -839,26 +862,29 @@ impl GpuDirectH264Encoder {
         let mut stream_count: usize = 1;
 
         unsafe {
-            // Configure BT.709 RGB full-range input -> BT.709 studio NV12 output on hardware VPE
+            // Configure BT.709 RGB full-range input -> BT.709 studio NV12 output on hardware VPE.
+            // Cached once per VideoProcessor lifetime (avoids 12+ redundant D3D11 driver calls/frame!).
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: (1 << 2), // YCbCr_Matrix = 1 (BT.709), RGB_Range = 0 (Full 0-255)
             };
-            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | (1 << 4), // BT.709 + Nominal_Range = 1 (16-235 studio swing)
-            };
-            self.video_context
-                .VideoProcessorSetOutputColorSpace(&self.vp, &out_cs);
-            self.video_context
-                .VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&out_rect));
-
-            self.video_context
-                .VideoProcessorSetStreamColorSpace(&self.vp, 0, &in_cs);
+            if !self.vp_output_configured {
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4), // BT.709 + Nominal_Range = 1 (16-235 studio swing)
+                };
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(&self.vp, &out_cs);
+                self.video_context
+                    .VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&out_rect));
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(&self.vp, 0, &in_cs);
+                self.video_context
+                    .VideoProcessorSetStreamAlpha(&self.vp, 0, false, 1.0);
+                self.vp_output_configured = true;
+            }
             self.video_context
                 .VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&game_src));
             self.video_context
                 .VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&game_dst));
-            self.video_context
-                .VideoProcessorSetStreamAlpha(&self.vp, 0, false, 1.0);
 
             // Attach visible overlays (e.g. Valorant Rank Overlay, images) with hardware alpha!
             for ov_spec in overlays.iter().take(max_overlays) {
@@ -1267,6 +1293,7 @@ unsafe fn configure_dxgi_h264_mft(
 
     if let Ok(attrs) = unsafe { mft.GetAttributes() } {
         let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+        let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         let d3d11_aware = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0);
         if d3d11_aware == 0 {
             return Err(EncodeError::MediaFoundation(format!(
@@ -1287,14 +1314,23 @@ unsafe fn configure_dxgi_h264_mft(
     let codec_api = mft.cast::<ICodecAPI>().ok();
 
     if let Some(api) = &codec_api {
+        // OBS 31 / Sunshine low-latency NVENC profile:
+        // - Zero B-frames (`DefaultBPictureCount = 0`) -> eliminates reorder latency & VRAM lookahead
+        // - Strict CBR (`RateControlMode = 0`, `MaxBitRate == MeanBitRate`) -> smooth Twitch ingest
+        // - Fast low-overhead speed/quality preset (`QualityVsSpeed = 33`, ~NVENC P3-P4)
         let low_lat = VARIANT::from(true);
         let rc_cbr = VARIANT::from(0u32);
+        let zero_b = VARIANT::from(0u32);
+        let q_vs_speed = VARIANT::from(33u32);
         let bitrate = VARIANT::from(config.video_bitrate_bps);
         let gop = VARIANT::from(config.fps.max(1) * 2);
         unsafe {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat);
+            let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b);
             let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_cbr);
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &bitrate);
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &q_vs_speed);
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
         }
     }

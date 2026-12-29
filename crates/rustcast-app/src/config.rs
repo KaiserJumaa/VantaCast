@@ -335,6 +335,10 @@ pub struct StudioConfig {
     pub privacy_shield_enabled: bool,
     #[serde(default = "default_privacy_game")]
     pub privacy_shield_game: String,
+    #[serde(default)]
+    pub privacy_shield_allowed: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub on_stream_alerts: bool,
 }
 
 impl StudioConfig {
@@ -453,6 +457,8 @@ mod tests {
             chat_hud: ChatHudConfig::default(),
             privacy_shield_enabled: true,
             privacy_shield_game: "VALORANT".to_owned(),
+            privacy_shield_allowed: vec!["VALORANT".to_owned(), "Discord".to_owned()],
+            on_stream_alerts: true,
         };
 
         let tmp = std::env::temp_dir().join("rustcast_config_test.json");

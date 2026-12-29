@@ -450,7 +450,8 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
     let scene = GpuDirectSceneState {
         primary_capture: Some(consumer.clone()),
         dxgi_monitor_index: Some(0),
-        privacy_shield_game: None,
+        privacy_shield_enabled: false,
+        privacy_shield_allowed: Vec::new(),
         primary_transform: LayerTransform::fullscreen_stretch(),
         overlays: vec![GpuOverlaySpec {
             layer_id: 42,

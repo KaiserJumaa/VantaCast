@@ -22,10 +22,10 @@ use rustcast_core::{
     MixedAudioPacket,
 };
 use rustcast_encode::{
-    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, LiveAacEncoder,
-    LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into, build_aac_audio_specific_config,
-    build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le, is_foreground_window_matching,
-    lower_current_thread_priority, rgba_to_nv12,
+    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, HighResTimer,
+    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into,
+    build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
+    is_foreground_window_in_allowlist, lower_current_thread_priority, rgba_to_nv12,
 };
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -496,10 +496,11 @@ pub struct GpuDirectSceneState {
     /// When the primary source is a Display Capture, enables single-device DXGI Desktop Duplication
     /// directly inside `GpuDirectH264Encoder` (0 WGC thread, 0 cross-device Flush!).
     pub dxgi_monitor_index: Option<usize>,
-    /// Optional Privacy Shield target window title (e.g. "VALORANT"): whenever the foreground window
-    /// does NOT match, immediately encodes the obsidian Privacy Shield VRAM card instead of the desktop
-    /// so Discord DMs, Chrome tabs, and desktop windows NEVER leak on stream!
-    pub privacy_shield_game: Option<String>,
+    /// When `privacy_shield_enabled` is `true`, ONLY foreground windows matching an entry in
+    /// `privacy_shield_allowed` (e.g. `["VALORANT", "Discord"]`) are shown on stream; all other
+    /// windows immediately display the obsidian Privacy Shield VRAM card with 0 leaked frames!
+    pub privacy_shield_enabled: bool,
+    pub privacy_shield_allowed: Vec<String>,
     /// Transform & fit/crop settings for the primary capture layer on this output canvas.
     pub primary_transform: LayerTransform,
     /// Ordered visible overlay placements (bottom-to-top) blended on hardware VPE.
@@ -511,7 +512,8 @@ impl Default for GpuDirectSceneState {
         Self {
             primary_capture: None,
             dxgi_monitor_index: None,
-            privacy_shield_game: None,
+            privacy_shield_enabled: false,
+            privacy_shield_allowed: Vec::new(),
             primary_transform: LayerTransform::fullscreen(),
             overlays: Vec::new(),
         }
@@ -1230,6 +1232,15 @@ impl MultiStreamSession {
                 let mut last_seq: u64 = 0;
                 let mut last_shared: Option<GpuSharedFrame> = None;
                 let mut last_encode_at = Instant::now() - frame_interval;
+                let mut next_frame_deadline = Instant::now();
+                let hi_res_timer = HighResTimer::new();
+                let sleep_accurate = |dur: Duration| {
+                    if let Some(t) = &hi_res_timer {
+                        t.sleep(dur);
+                    } else {
+                        thread::sleep(dur);
+                    }
+                };
 
                 let emit_or_queue = |fifo: &mut DelayPacketQueue,
                                      now: Instant,
@@ -1291,10 +1302,8 @@ impl MultiStreamSession {
                         .map(|g| g.clone())
                         .unwrap_or_default();
 
-                    let privacy_blocked = scene.privacy_shield_game.as_deref().is_some_and(|allowed| {
-                        let trimmed = allowed.trim();
-                        !trimmed.is_empty() && !is_foreground_window_matching(trimmed)
-                    });
+                    let privacy_blocked = scene.privacy_shield_enabled
+                        && !is_foreground_window_in_allowlist(&scene.privacy_shield_allowed);
                     let use_dxgi_dup = !privacy_blocked
                         && !dxgi_dup_disabled
                         && scene.dxgi_monitor_index.is_some();
@@ -1324,13 +1333,55 @@ impl MultiStreamSession {
                     }
 
                     // 4. Acquire & encode video frame (Privacy Shield OR Single-Device DXGI Dup OR WGC Shared)
+                    // Uses OBS/Sunshine High-Resolution Waitable Timer pacing: sleep until exact
+                    // `next_frame_deadline` FIRST, then capture the freshest frame right on the boundary!
                     let encoded_video_batch: Option<(u64, Vec<rustcast_encode::EncodedVideoPacket>)> =
                         if privacy_blocked {
-                            let rem = frame_interval.saturating_sub(last_encode_at.elapsed());
-                            if !rem.is_zero() {
-                                thread::sleep(rem.min(Duration::from_millis(8)));
+                            let now = Instant::now();
+                            if next_frame_deadline > now {
+                                sleep_accurate(next_frame_deadline - now);
                             }
-                            if last_encode_at.elapsed() >= frame_interval {
+                            let now2 = Instant::now();
+                            next_frame_deadline = if now2 > next_frame_deadline + frame_interval * 2 {
+                                now2 + frame_interval
+                            } else {
+                                next_frame_deadline + frame_interval
+                            };
+                            let raw_pts = clock.now_pts_us();
+                            let pts_us = if last_video_pts_us == 0 {
+                                raw_pts
+                            } else {
+                                raw_pts.max(last_video_pts_us.saturating_add(1000))
+                            };
+                            last_video_pts_us = pts_us;
+                            last_encode_at = now2;
+                            if kf_enc.swap(false, Ordering::AcqRel) {
+                                gpu_h264.request_keyframe();
+                            }
+                            gpu_h264
+                                .encode_privacy_shield(&scene.overlays, pts_us, frame_dur_us)
+                                .ok()
+                                .map(|pkts| (pts_us, pkts))
+                        } else if let Some(mon_idx) =
+                            scene.dxgi_monitor_index.filter(|_| !dxgi_dup_disabled)
+                        {
+                            // Wait accurately until exact frame deadline BEFORE calling AcquireNextFrame
+                            // so we capture the freshest Valorant frame (zero 15ms stale capture!).
+                            let now = Instant::now();
+                            if next_frame_deadline > now {
+                                sleep_accurate(next_frame_deadline - now);
+                            }
+                            let now2 = Instant::now();
+                            next_frame_deadline = if now2 > next_frame_deadline + frame_interval * 2 {
+                                now2 + frame_interval
+                            } else {
+                                next_frame_deadline + frame_interval
+                            };
+
+                            // Re-check privacy right at the deadline so Alt-Tab NEVER leaks 1 frame!
+                            let blocked_now = scene.privacy_shield_enabled
+                                && !is_foreground_window_in_allowlist(&scene.privacy_shield_allowed);
+                            if blocked_now {
                                 let raw_pts = clock.now_pts_us();
                                 let pts_us = if last_video_pts_us == 0 {
                                     raw_pts
@@ -1338,7 +1389,7 @@ impl MultiStreamSession {
                                     raw_pts.max(last_video_pts_us.saturating_add(1000))
                                 };
                                 last_video_pts_us = pts_us;
-                                last_encode_at = Instant::now();
+                                last_encode_at = now2;
                                 if kf_enc.swap(false, Ordering::AcqRel) {
                                     gpu_h264.request_keyframe();
                                 }
@@ -1347,49 +1398,19 @@ impl MultiStreamSession {
                                     .ok()
                                     .map(|pkts| (pts_us, pkts))
                             } else {
-                                None
-                            }
-                        } else if let Some(mon_idx) =
-                            scene.dxgi_monitor_index.filter(|_| !dxgi_dup_disabled)
-                        {
-                            let rem = frame_interval.saturating_sub(last_encode_at.elapsed());
-                            let wait_ms = rem.as_millis().clamp(1, 16) as u32;
-                            match gpu_h264.try_acquire_dxgi_desktop(mon_idx, wait_ms) {
-                                Ok(Some(src_sz)) => {
-                                    // Re-check privacy right before encoding so Alt-Tab NEVER leaks 1 frame!
-                                    let blocked_now = scene
-                                        .privacy_shield_game
-                                        .as_deref()
-                                        .is_some_and(|allowed| {
-                                            let t = allowed.trim();
-                                            !t.is_empty() && !is_foreground_window_matching(t)
-                                        });
-                                    let rem2 =
-                                        frame_interval.saturating_sub(last_encode_at.elapsed());
-                                    if !rem2.is_zero() {
-                                        thread::sleep(rem2);
-                                    }
-                                    let raw_pts = clock.now_pts_us();
-                                    let pts_us = if last_video_pts_us == 0 {
-                                        raw_pts
-                                    } else {
-                                        raw_pts.max(last_video_pts_us.saturating_add(1000))
-                                    };
-                                    last_video_pts_us = pts_us;
-                                    last_encode_at = Instant::now();
-                                    if kf_enc.swap(false, Ordering::AcqRel) {
-                                        gpu_h264.request_keyframe();
-                                    }
-                                    if blocked_now {
-                                        gpu_h264
-                                            .encode_privacy_shield(
-                                                &scene.overlays,
-                                                pts_us,
-                                                frame_dur_us,
-                                            )
-                                            .ok()
-                                            .map(|pkts| (pts_us, pkts))
-                                    } else {
+                                match gpu_h264.try_acquire_dxgi_desktop(mon_idx, 2) {
+                                    Ok(Some(src_sz)) => {
+                                        let raw_pts = clock.now_pts_us();
+                                        let pts_us = if last_video_pts_us == 0 {
+                                            raw_pts
+                                        } else {
+                                            raw_pts.max(last_video_pts_us.saturating_add(1000))
+                                        };
+                                        last_video_pts_us = pts_us;
+                                        last_encode_at = now2;
+                                        if kf_enc.swap(false, Ordering::AcqRel) {
+                                            gpu_h264.request_keyframe();
+                                        }
                                         let (src_rect, dest_rect) = compute_vpe_rects(
                                             src_sz,
                                             [config.width, config.height],
@@ -1406,15 +1427,11 @@ impl MultiStreamSession {
                                             .ok()
                                             .map(|pkts| (pts_us, pkts))
                                     }
-                                }
-                                Ok(None) => {
-                                    thread::sleep(Duration::from_millis(4));
-                                    None
-                                }
-                                Err(_) => {
-                                    // Transparent fallback (e.g. Optimus hybrid laptop iGPU display) -> WGC shared!
-                                    dxgi_dup_disabled = true;
-                                    None
+                                    Ok(None) => None,
+                                    Err(_) => {
+                                        dxgi_dup_disabled = true;
+                                        None
+                                    }
                                 }
                             }
                         } else {

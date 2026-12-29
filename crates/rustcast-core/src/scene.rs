@@ -575,6 +575,38 @@ impl Scene {
         self.layers.swap(idx, idx - 1);
         Some(idx - 1)
     }
+
+    /// Moves a layer directly to the front (topmost / last index). Returns the new index.
+    pub fn move_layer_to_front(&mut self, idx: usize) -> Option<usize> {
+        let last = self.layers.len().checked_sub(1)?;
+        if idx >= last {
+            return None;
+        }
+        let layer = self.layers.remove(idx);
+        self.layers.push(layer);
+        Some(last)
+    }
+
+    /// Moves a layer directly to the back (bottommost / index 0). Returns the new index.
+    pub fn move_layer_to_back(&mut self, idx: usize) -> Option<usize> {
+        if idx == 0 || idx >= self.layers.len() {
+            return None;
+        }
+        let layer = self.layers.remove(idx);
+        self.layers.insert(0, layer);
+        Some(0)
+    }
+
+    /// Moves the layer at `from_idx` to `to_idx`, preserving relative order of all other layers.
+    pub fn reorder_layer(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        let len = self.layers.len();
+        if from_idx >= len || to_idx >= len || from_idx == to_idx {
+            return false;
+        }
+        let layer = self.layers.remove(from_idx);
+        self.layers.insert(to_idx, layer);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -708,6 +740,45 @@ mod tests {
         assert_eq!(scene.move_layer_down(1), Some(0));
         assert_eq!(scene.layers[0].id, 10);
         assert_eq!(scene.move_layer_down(0), None);
+    }
+
+    #[test]
+    fn layer_front_back_and_drag_reorder_preserve_stack_order() {
+        let mut scene = sample_scene();
+        scene.layers.push(Layer {
+            id: 12,
+            name: "Rank".to_owned(),
+            kind: LayerKind::SolidColor {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            transform: LayerTransform::fullscreen(),
+            vertical_transform: None,
+            visible: true,
+            visible_vertical: true,
+            locked: false,
+        });
+        // Initial: [10, 11, 12]
+        assert_eq!(scene.move_layer_to_front(0), Some(2));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![11, 12, 10]
+        );
+        assert_eq!(scene.move_layer_to_back(2), Some(0));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        assert!(scene.reorder_layer(2, 0));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![12, 10, 11]
+        );
+        assert!(scene.reorder_layer(0, 1));
+        assert_eq!(
+            scene.layers.iter().map(|l| l.id).collect::<Vec<_>>(),
+            vec![10, 12, 11]
+        );
+        assert!(!scene.reorder_layer(1, 1));
     }
 
     #[test]

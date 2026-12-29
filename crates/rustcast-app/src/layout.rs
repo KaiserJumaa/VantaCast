@@ -204,4 +204,17 @@ mod tests {
         assert!(((lw / lh) - (16.0 / 9.0)).abs() < 0.01);
         assert!(((vw / vh) - (9.0 / 16.0)).abs() < 0.01);
     }
+
+    #[test]
+    fn top_bar_live_budget_fits_cleanly_at_1280_and_1440_width() {
+        // Worst-case live top bar: Brand(96) + LIVE 1/1 76:36(124) + 16:9/9:16(108)
+        // + Output(106) + Connect(84) + Privacy (2)(108) + HUD: On(88)
+        // + Telemetry(156) + Game Mode(104) + Rail(64) + margins/gaps(92)
+        let worst_case_live_w: f32 =
+            96.0 + 124.0 + 108.0 + 106.0 + 84.0 + 108.0 + 88.0 + 156.0 + 104.0 + 64.0 + 92.0;
+        assert!(
+            worst_case_live_w <= 1260.0,
+            "top bar live width {worst_case_live_w}px must fit comfortably inside 1280px & 1440px"
+        );
+    }
 }

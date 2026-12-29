@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod app;
 mod chat_overlay;
 mod config;
@@ -9,6 +10,7 @@ mod hotkeys;
 mod icons;
 mod layout;
 mod motion;
+mod privacy;
 mod theme;
 mod widgets;
 

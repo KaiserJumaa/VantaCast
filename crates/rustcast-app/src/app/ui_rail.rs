@@ -1,0 +1,431 @@
+//! Dedicated Creator Rail: Viewer Interactions / Alerts Feed + Unified Live Chat.
+//!
+//! Viewer interactions (Follows, Subs, Gifted Subs, Bits, Donations, TikTok Gifts, Raids)
+//! live in their own filterable feed completely separate from internal engine/stream notices,
+//! and drive zero-overhead native hardware-VPE on-stream alert popups (toggleable On/Off).
+
+use super::{FastConnectTab, RustCastApp};
+use crate::alerts::ActivityFilter;
+use crate::icons;
+use crate::{theme, widgets};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
+use rustcast_chat::{
+    ActivityKind, ChatBadge, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent,
+    UnifiedChatMessage,
+};
+
+impl RustCastApp {
+    pub(super) fn draw_creator_rail(&mut self, ui: &mut egui::Ui) {
+        if !self.show_creator_rail {
+            return;
+        }
+
+        egui::Panel::right("creator_rail")
+            .resizable(true)
+            .default_size(296.0)
+            .size_range(248.0..=420.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                let rail_w = ui.available_width();
+                ui.set_max_width(rail_w);
+
+                // 1. Dedicated Alerts & Viewer Interactions Feed header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ALERTS & ACTIVITY")
+                            .strong()
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .small_button("Test Alert")
+                            .on_hover_text(
+                                "Trigger a live Follow, Sub, Gift, or Donation alert on stream & preview",
+                            )
+                            .clicked()
+                        {
+                            self.trigger_test_viewer_alert();
+                        }
+
+                        let alerts_on = self.alert_queue.is_enabled();
+                        let toggle_lbl = if alerts_on { "Overlay: On" } else { "Feed Only" };
+                        if widgets::filter_pill(ui, toggle_lbl, alerts_on, theme::OK)
+                            .on_hover_text(
+                                "On-stream alert popups use native hardware VPE (0% browser/CEF, 0% idle GPU). Switch to Feed Only to disable on-stream popups.",
+                            )
+                            .clicked()
+                        {
+                            let next = !alerts_on;
+                            self.alert_queue.set_enabled(next);
+                            if !next {
+                                self.clear_active_alert_overlay();
+                            }
+                            let _ = self.save_studio_config();
+                            self.toast(if next {
+                                "On-stream alert popups enabled (0% idle GPU)"
+                            } else {
+                                "Alerts set to Feed Only (on-stream popups off)"
+                            });
+                        }
+                    });
+                });
+
+                // Filter tabs: All | Follows | Subs | Gifts
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for &(lbl, filt) in &[
+                        ("All", ActivityFilter::All),
+                        ("Follows", ActivityFilter::Follows),
+                        ("Subs", ActivityFilter::Subs),
+                        ("Gifts", ActivityFilter::Gifts),
+                    ] {
+                        if widgets::filter_pill(ui, lbl, self.activity_filter == filt, theme::ACCENT)
+                            .clicked()
+                        {
+                            self.activity_filter = filt;
+                        }
+                    }
+                });
+                ui.separator();
+
+                let card_inner_w = (rail_w - 18.0).max(120.0);
+                let matching: Vec<&UnifiedActivityEvent> = self
+                    .activities
+                    .iter()
+                    .filter(|ev| self.activity_filter.matches(ev))
+                    .take(25)
+                    .collect();
+
+                let feed_h = if matching.is_empty() { 72.0 } else { 156.0 };
+                egui::ScrollArea::vertical()
+                    .id_salt("alerts_activity_scroll")
+                    .max_height(feed_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        if matching.is_empty() {
+                            egui::Frame::new()
+                                .fill(theme::BG_DEEP)
+                                .stroke(Stroke::new(1.0, theme::LINE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width((rail_w - 20.0).max(120.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "No viewer follows, subs, gifts, or donations yet. Click Test Alert to preview on stream.",
+                                            )
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        } else {
+                            for ev in matching {
+                                egui::Frame::new()
+                                    .fill(theme::ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::LINE))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            icons::draw_chat_platform_logo(ui, ev.platform, 14.0);
+                                            icons::draw_activity_kind_icon(ui, ev.kind, 14.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&ev.user)
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(theme::INK),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(&ev.age)
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .color(theme::MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&ev.action)
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // 2. Unified Live Chat Header (Twitch + TikTok + YouTube + Kick)
+                let state_color = |s: &PlatformConnectionState| match s {
+                    PlatformConnectionState::Connected(_) => theme::OK,
+                    PlatformConnectionState::Connecting => theme::WARN,
+                    PlatformConnectionState::Error(_) => theme::LIVE,
+                    PlatformConnectionState::Disconnected => theme::MUTED,
+                };
+                let tw_col = state_color(&self.chat_manager.twitch_status());
+                let tt_col = state_color(&self.chat_manager.tiktok_status());
+                let yt_col = state_color(&self.chat_manager.youtube_status());
+                let kk_col = state_color(&self.chat_manager.kick_status());
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("LIVE CHAT")
+                            .strong()
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let link_btn = ui
+                            .small_button("Link")
+                            .on_hover_text(
+                                "Fast-connect Twitch, TikTok, YouTube, or Kick live chat",
+                            );
+                        if link_btn.clicked() {
+                            self.open_fast_connect(
+                                FastConnectTab::QuickChat,
+                                Some(Pos2::new(
+                                    (link_btn.rect.left() - 360.0).max(16.0),
+                                    link_btn.rect.bottom() + 6.0,
+                                )),
+                            );
+                        }
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 13.0);
+                        icons::status_dot(ui, 2.5, kk_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 13.0);
+                        icons::status_dot(ui, 2.5, yt_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 13.0);
+                        icons::status_dot(ui, 2.5, tt_col);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 13.0);
+                        icons::status_dot(ui, 2.5, tw_col);
+                    });
+                });
+
+                // Platform filter pills: All | TW | TT | YT | Kick
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if widgets::filter_pill(ui, "All", self.chat_filter.is_none(), theme::ACCENT)
+                        .clicked()
+                    {
+                        self.chat_filter = None;
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "TW",
+                        self.chat_filter == Some(ChatPlatform::Twitch),
+                        theme::TWITCH,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::Twitch);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "TT",
+                        self.chat_filter == Some(ChatPlatform::TikTok),
+                        theme::TIKTOK,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::TikTok);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "YT",
+                        self.chat_filter == Some(ChatPlatform::YouTube),
+                        theme::YOUTUBE,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::YouTube);
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "Kick",
+                        self.chat_filter == Some(ChatPlatform::Kick),
+                        theme::KICK,
+                    )
+                    .clicked()
+                    {
+                        self.chat_filter = Some(ChatPlatform::Kick);
+                    }
+                });
+                ui.separator();
+
+                let input_height = 36.0;
+                let scroll_height = (ui.available_height() - input_height - 16.0).max(120.0);
+                let chat_inner_w = (rail_w - 18.0).max(120.0);
+
+                egui::Frame::new()
+                    .fill(theme::BG_DEEP)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(chat_inner_w);
+                        ui.set_max_width(chat_inner_w);
+                        ui.set_min_height(scroll_height);
+                        egui::ScrollArea::vertical()
+                            .id_salt("live_chat_scroll")
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(scroll_height)
+                            .max_height(scroll_height)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let content_w = (chat_inner_w - 12.0).max(100.0);
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                for msg in &self.chat_messages {
+                                    if let Some(filter) = self.chat_filter
+                                        && msg.platform != filter
+                                    {
+                                        continue;
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.set_max_width(content_w);
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        icons::draw_chat_platform_logo(ui, msg.platform, 15.0);
+                                        for &badge in &msg.badges {
+                                            icons::draw_chat_badge_icon(ui, badge, 15.0);
+                                        }
+                                        let author_col = Color32::from_rgb(
+                                            msg.author_rgb[0],
+                                            msg.author_rgb[1],
+                                            msg.author_rgb[2],
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{}:", msg.author))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(author_col),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg.body)
+                                                    .size(12.0)
+                                                    .color(theme::INK),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let hint = if self.chat_manager.can_send_twitch() {
+                        "Send to Twitch chat..."
+                    } else {
+                        "Send local preview message..."
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_draft)
+                            .hint_text(hint)
+                            .desired_width((ui.available_width() - 62.0).max(60.0)),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Send").clicked() || enter) && !self.chat_draft.trim().is_empty()
+                    {
+                        let body = self.chat_draft.trim().to_owned();
+                        if self.chat_manager.can_send_twitch() {
+                            if let Err(err) = self.chat_manager.send_twitch_message(&body) {
+                                self.toast(err.to_string());
+                            } else {
+                                self.push_chat_message(UnifiedChatMessage {
+                                    platform: ChatPlatform::Twitch,
+                                    author: if self.twitch_username_draft.trim().is_empty() {
+                                        "You".to_owned()
+                                    } else {
+                                        self.twitch_username_draft.trim().to_owned()
+                                    },
+                                    author_rgb: [16, 185, 129],
+                                    badges: vec![ChatBadge::Broadcaster],
+                                    body,
+                                });
+                            }
+                        } else {
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::System,
+                                author: "You".to_owned(),
+                                author_rgb: [16, 185, 129],
+                                badges: Vec::new(),
+                                body,
+                            });
+                        }
+                        self.chat_draft.clear();
+                    }
+                });
+            });
+    }
+
+    fn trigger_test_viewer_alert(&mut self) {
+        let samples = [
+            UnifiedActivityEvent {
+                platform: ChatPlatform::Twitch,
+                kind: ActivityKind::Follow,
+                user: "ValoClutch".to_owned(),
+                action: "just followed the channel".to_owned(),
+                age: "now".to_owned(),
+            },
+            UnifiedActivityEvent {
+                platform: ChatPlatform::Twitch,
+                kind: ActivityKind::GiftSub,
+                user: "AceSniper".to_owned(),
+                action: "gifted 5 Tier 1 Subs".to_owned(),
+                age: "now".to_owned(),
+            },
+            UnifiedActivityEvent {
+                platform: ChatPlatform::TikTok,
+                kind: ActivityKind::TikTokGift,
+                user: "kaiser_fan".to_owned(),
+                action: "sent 10x Galaxy".to_owned(),
+                age: "now".to_owned(),
+            },
+            UnifiedActivityEvent {
+                platform: ChatPlatform::YouTube,
+                kind: ActivityKind::Bits,
+                user: "RadiantGG".to_owned(),
+                action: "donated $10.00 Super Chat".to_owned(),
+                age: "now".to_owned(),
+            },
+            UnifiedActivityEvent {
+                platform: ChatPlatform::Twitch,
+                kind: ActivityKind::Raid,
+                user: "NightShift".to_owned(),
+                action: "raided with 42 viewers".to_owned(),
+                age: "now".to_owned(),
+            },
+        ];
+        let ev = samples[self.test_alert_cycle % samples.len()].clone();
+        self.test_alert_cycle = self.test_alert_cycle.wrapping_add(1);
+        self.push_activity(ev);
+    }
+}

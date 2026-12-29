@@ -69,7 +69,7 @@ pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) ->
 }
 
 /// OBS-style source card row with Apple `1590755623` monochrome active capsule, left vector icon,
-/// click-to-select body, and independent right-aligned Lock + Visibility Eye toggles.
+/// drag-to-reorder + right-click context support, and independent Lock + Visibility Eye toggles.
 pub fn source_row(
     ui: &mut egui::Ui,
     icon: IconKind,
@@ -79,7 +79,7 @@ pub fn source_row(
     locked: &mut bool,
 ) -> Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click_and_drag());
 
     let eye_hit = Rect::from_min_max(Pos2::new(rect.right() - 26.0, rect.top()), rect.max);
     let lock_hit = Rect::from_min_max(
