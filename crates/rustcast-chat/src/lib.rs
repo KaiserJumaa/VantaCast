@@ -17,7 +17,7 @@ pub use tiktok::{
 };
 pub use twitch::{
     TwitchBroadcastUpdate, TwitchParsedLine, TwitchSyncResult, normalize_twitch_channel,
-    parse_twitch_irc_line, sync_twitch_broadcast_info,
+    parse_twitch_irc_line, resolve_twitch_login_from_token, sync_twitch_broadcast_info,
 };
 pub use youtube::{YouTubeTarget, normalize_youtube_target, parse_youtube_chat_response};
 

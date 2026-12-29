@@ -319,6 +319,7 @@ pub struct StudioConfig {
     pub youtube_channel: String,
     #[serde(default)]
     pub kick_channel: String,
+    #[serde(default = "default_true_flag")]
     pub auto_connect_chat: bool,
     #[serde(default)]
     pub reduced_motion: bool,

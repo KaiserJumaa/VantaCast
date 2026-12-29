@@ -35,7 +35,8 @@ use rustcast_capture::{
 use rustcast_chat::{
     ActivityKind, ChatBadge, ChatEvent, ChatPlatform, DEFAULT_TIKFINITY_WS_URL,
     PlatformConnectionState, TwitchBroadcastUpdate, TwitchSyncResult, UnifiedActivityEvent,
-    UnifiedChatManager, UnifiedChatMessage, sync_twitch_broadcast_info,
+    UnifiedChatManager, UnifiedChatMessage, resolve_twitch_login_from_token,
+    sync_twitch_broadcast_info,
 };
 use rustcast_compositor::{GpuCompositor, Nv12CanvasReadback};
 use rustcast_core::{
@@ -141,6 +142,21 @@ enum ViewportMode {
     VerticalOnly,
 }
 
+/// Interactive drag/reshape handle mode for free-roam canvas source editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasDragMode {
+    None,
+    Move,
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
 fn canvas_preset_aspect(preset: CanvasPreset) -> f32 {
     let dim = preset.dimensions();
     dim[0] as f32 / dim[1] as f32
@@ -225,6 +241,8 @@ pub struct RustCastApp {
     active_scene: usize,
     selected_layer_id: Option<u64>,
     dragging_layer: bool,
+    canvas_drag_mode: CanvasDragMode,
+    canvas_drag_aspect: f32,
     next_id: u64,
 
     // Add Source modal/popup state + async visual preview thumbnails + Web Extension URL importer
@@ -277,6 +295,7 @@ pub struct RustCastApp {
     go_live_mode_spring: Spring1D,
     twitch_sync_rx: Option<Receiver<Result<TwitchSyncResult, String>>>,
     twitch_sync_status: Option<String>,
+    twitch_login_rx: Option<Receiver<Result<String, String>>>,
     chat_hud_cfg: ChatHudConfig,
     chat_hud: ChatOverlayHud,
     show_hud_popover: bool,
@@ -622,7 +641,7 @@ impl RustCastApp {
         let auto_connect_chat = saved_cfg
             .as_ref()
             .map(|c| c.auto_connect_chat)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let twitch_channel_draft = saved_cfg
             .as_ref()
             .map(|c| c.twitch_channel.clone())
@@ -713,6 +732,8 @@ impl RustCastApp {
             active_scene,
             selected_layer_id,
             dragging_layer: false,
+            canvas_drag_mode: CanvasDragMode::None,
+            canvas_drag_aspect: 16.0 / 9.0,
             next_id,
             show_add_source_modal: false,
             add_source_tab: AddSourceTab::Capture,
@@ -794,6 +815,7 @@ impl RustCastApp {
             ),
             twitch_sync_rx: None,
             twitch_sync_status: None,
+            twitch_login_rx: None,
             chat_hud_cfg,
             chat_hud,
             show_hud_popover: false,
@@ -847,14 +869,18 @@ impl RustCastApp {
         app.reload_saved_static_layers();
         app.sync_scene_web_overlays();
 
-        // Auto-connect saved chat channels on startup if enabled
+        // Auto-connect saved chat channels on startup (including saved Twitch OAuth reply token!)
         if app.auto_connect_chat {
             if !app.twitch_channel_draft.trim().is_empty() {
-                let _ = app.chat_manager.connect_twitch(
-                    &app.twitch_channel_draft,
-                    Some(&app.twitch_username_draft),
-                    None,
-                );
+                let user_opt = (!app.twitch_username_draft.trim().is_empty())
+                    .then_some(app.twitch_username_draft.as_str());
+                let oauth_opt = (!app.twitch_oauth_draft.trim().is_empty())
+                    .then_some(app.twitch_oauth_draft.as_str());
+                let _ = app
+                    .chat_manager
+                    .connect_twitch(&app.twitch_channel_draft, user_opt, oauth_opt);
+            } else if !app.twitch_oauth_draft.trim().is_empty() {
+                app.trigger_twitch_login_resolve();
             }
             if !app.youtube_channel_draft.trim().is_empty() {
                 let _ = app.chat_manager.connect_youtube(&app.youtube_channel_draft);
@@ -1424,6 +1450,16 @@ impl RustCastApp {
         }
 
         if started_platforms > 0 {
+            // Auto-connect saved live chat for every enabled platform going live!
+            let active_platforms: Vec<StreamPlatform> = self
+                .stream_targets
+                .iter()
+                .filter(|t| t.enabled && !t.stream_key.trim().is_empty())
+                .map(|t| t.platform)
+                .collect();
+            for plat in active_platforms {
+                self.auto_connect_chat_for_platform(plat);
+            }
             let mode_note = if encoders_started == 2 {
                 "Dual Output: separate 16:9 + 9:16 hardware encodes"
             } else {
@@ -1508,6 +1544,103 @@ impl RustCastApp {
 
     /// Monitors every active RTMP stream target and alerts immediately on disconnects, stalls,
     /// key rejections, or live recovery so VantaCast never falsely reports a dropped stream as LIVE.
+    /// Resolves the Twitch `login` username from a pasted OAuth token on a background thread
+    /// and automatically saves & connects Twitch live chat once discovered.
+    fn trigger_twitch_login_resolve(&mut self) {
+        let token = self.twitch_oauth_draft.trim().to_owned();
+        if token.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.twitch_login_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("vantacast-twitch-login".to_owned())
+            .spawn(move || {
+                let _ = tx.send(resolve_twitch_login_from_token(&token));
+            });
+    }
+
+    fn drain_twitch_login_resolve(&mut self) {
+        let result = if let Some(rx) = &self.twitch_login_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(res) = result {
+            self.twitch_login_rx = None;
+            if let Ok(login) = res {
+                if self.twitch_channel_draft.trim().is_empty() {
+                    self.twitch_channel_draft = login.clone();
+                }
+                if self.twitch_username_draft.trim().is_empty() {
+                    self.twitch_username_draft = login.clone();
+                }
+                self.auto_connect_chat = true;
+                let _ = self.chat_manager.connect_twitch(
+                    &self.twitch_channel_draft,
+                    Some(&self.twitch_username_draft),
+                    Some(&self.twitch_oauth_draft),
+                );
+                let _ = self.save_studio_config();
+                self.toast(format!("Auto-connected & saved Twitch chat (#{login})"));
+            }
+        }
+    }
+
+    /// Automatically connects & persists live chat whenever a platform stream key or channel is linked.
+    fn auto_connect_chat_for_platform(&mut self, platform: StreamPlatform) {
+        match platform {
+            StreamPlatform::Twitch => {
+                if !self.twitch_channel_draft.trim().is_empty() {
+                    self.auto_connect_chat = true;
+                    let user_opt = (!self.twitch_username_draft.trim().is_empty())
+                        .then_some(self.twitch_username_draft.as_str());
+                    let oauth_opt = (!self.twitch_oauth_draft.trim().is_empty())
+                        .then_some(self.twitch_oauth_draft.as_str());
+                    if matches!(
+                        self.chat_manager.twitch_status(),
+                        PlatformConnectionState::Disconnected
+                    ) {
+                        let _ = self.chat_manager.connect_twitch(
+                            &self.twitch_channel_draft,
+                            user_opt,
+                            oauth_opt,
+                        );
+                    }
+                    let _ = self.save_studio_config();
+                } else if !self.twitch_oauth_draft.trim().is_empty() {
+                    self.auto_connect_chat = true;
+                    self.trigger_twitch_login_resolve();
+                }
+            }
+            StreamPlatform::YouTube => {
+                if !self.youtube_channel_draft.trim().is_empty() {
+                    self.auto_connect_chat = true;
+                    if matches!(
+                        self.chat_manager.youtube_status(),
+                        PlatformConnectionState::Disconnected
+                    ) {
+                        let _ = self.chat_manager.connect_youtube(&self.youtube_channel_draft);
+                    }
+                    let _ = self.save_studio_config();
+                }
+            }
+            StreamPlatform::Kick => {
+                if !self.kick_channel_draft.trim().is_empty() {
+                    self.auto_connect_chat = true;
+                    if matches!(
+                        self.chat_manager.kick_status(),
+                        PlatformConnectionState::Disconnected
+                    ) {
+                        let _ = self.chat_manager.connect_kick(&self.kick_channel_draft);
+                    }
+                    let _ = self.save_studio_config();
+                }
+            }
+            StreamPlatform::TikTok | StreamPlatform::Custom => {}
+        }
+    }
+
     fn monitor_stream_health(&mut self) {
         if !self.is_streaming() {
             self.last_stream_target_states.clear();
@@ -5539,12 +5672,88 @@ impl RustCastApp {
             StrokeKind::Outside,
         );
 
-        // Interactive click-to-select & drag-to-move (independent per canvas!)
+        // Interactive click-to-select, free-roam drag-to-move, AND 8-handle free-form reshape!
         let canvas_resp = ui.interact(
             canvas_rect,
             ui.scope_id().with(("gpu_canvas", target)),
             egui::Sense::click_and_drag(),
         );
+
+        // Compute current selected unlocked layer's screen rect on this canvas for 8-handle hit-testing
+        let selected_unlocked_rect: Option<Rect> = if is_active
+            && let Some(sel_id) = self.selected_layer_id
+            && let Some(scene) = self.scenes.get(self.active_scene)
+            && let Some(layer) = scene
+                .layers
+                .iter()
+                .find(|l| l.id == sel_id && l.visible_for(target) && !l.locked)
+        {
+            let t = layer.transform_for(target);
+            Some(Rect::from_min_size(
+                Pos2::new(
+                    canvas_rect.left() + t.x * canvas_rect.width(),
+                    canvas_rect.top() + t.y * canvas_rect.height(),
+                ),
+                egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
+            ))
+        } else {
+            None
+        };
+
+        let hit_test_handle = |pos: Pos2, r: Rect| -> CanvasDragMode {
+            let tol = 11.0f32;
+            let handles: [(Pos2, CanvasDragMode); 8] = [
+                (r.left_top(), CanvasDragMode::TopLeft),
+                (Pos2::new(r.center().x, r.top()), CanvasDragMode::Top),
+                (r.right_top(), CanvasDragMode::TopRight),
+                (Pos2::new(r.right(), r.center().y), CanvasDragMode::Right),
+                (r.right_bottom(), CanvasDragMode::BottomRight),
+                (Pos2::new(r.center().x, r.bottom()), CanvasDragMode::Bottom),
+                (r.left_bottom(), CanvasDragMode::BottomLeft),
+                (Pos2::new(r.left(), r.center().y), CanvasDragMode::Left),
+            ];
+            for (hp, mode) in handles {
+                if (pos.x - hp.x).abs() <= tol && (pos.y - hp.y).abs() <= tol {
+                    return mode;
+                }
+            }
+            if r.contains(pos) {
+                CanvasDragMode::Move
+            } else {
+                CanvasDragMode::None
+            }
+        };
+
+        // Live OS resize/grab cursor feedback when hovering handles
+        if let Some(hover_pos) = canvas_resp.hover_pos()
+            && let Some(sr) = selected_unlocked_rect
+        {
+            let hover_mode = if self.dragging_layer {
+                self.canvas_drag_mode
+            } else {
+                hit_test_handle(hover_pos, sr)
+            };
+            let cursor = match hover_mode {
+                CanvasDragMode::TopLeft | CanvasDragMode::BottomRight => {
+                    Some(egui::CursorIcon::ResizeNwSe)
+                }
+                CanvasDragMode::TopRight | CanvasDragMode::BottomLeft => {
+                    Some(egui::CursorIcon::ResizeNeSw)
+                }
+                CanvasDragMode::Left | CanvasDragMode::Right => {
+                    Some(egui::CursorIcon::ResizeHorizontal)
+                }
+                CanvasDragMode::Top | CanvasDragMode::Bottom => {
+                    Some(egui::CursorIcon::ResizeVertical)
+                }
+                CanvasDragMode::Move if self.dragging_layer => Some(egui::CursorIcon::Grabbing),
+                CanvasDragMode::Move => Some(egui::CursorIcon::Grab),
+                CanvasDragMode::None => None,
+            };
+            if let Some(icon) = cursor {
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
 
         if canvas_resp.clicked()
             && let Some(pos) = canvas_resp.interact_pointer_pos()
@@ -5563,13 +5772,26 @@ impl RustCastApp {
             && let Some(pos) = canvas_resp.interact_pointer_pos()
         {
             self.active_canvas = target;
-            let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
-            let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
-            if let Some(scene) = self.scenes.get(self.active_scene)
-                && let Some(hit_idx) = scene.topmost_draggable_layer_at_for(nx, ny, target)
-            {
-                self.selected_layer_id = Some(scene.layers[hit_idx].id);
+            // First check if pointer grabbed any of the 8 reshape handles of the selected layer
+            let handle_mode = selected_unlocked_rect
+                .map(|sr| hit_test_handle(pos, sr))
+                .unwrap_or(CanvasDragMode::None);
+            if handle_mode != CanvasDragMode::None && handle_mode != CanvasDragMode::Move {
+                if let Some(sr) = selected_unlocked_rect {
+                    self.canvas_drag_aspect = (sr.width() / sr.height().max(1.0)).clamp(0.1, 10.0);
+                }
+                self.canvas_drag_mode = handle_mode;
                 self.dragging_layer = true;
+            } else {
+                let nx = (pos.x - canvas_rect.left()) / canvas_rect.width().max(1.0);
+                let ny = (pos.y - canvas_rect.top()) / canvas_rect.height().max(1.0);
+                if let Some(scene) = self.scenes.get(self.active_scene)
+                    && let Some(hit_idx) = scene.topmost_draggable_layer_at_for(nx, ny, target)
+                {
+                    self.selected_layer_id = Some(scene.layers[hit_idx].id);
+                    self.canvas_drag_mode = CanvasDragMode::Move;
+                    self.dragging_layer = true;
+                }
             }
         }
 
@@ -5586,15 +5808,112 @@ impl RustCastApp {
             let delta = canvas_resp.drag_delta();
             let dx = delta.x / canvas_rect.width().max(1.0);
             let dy = delta.y / canvas_rect.height().max(1.0);
-            layer.transform_mut_for(target).translate(dx, dy);
+            let hold_shift = ui.input(|i| i.modifiers.shift);
+            let min_sz = 0.03f32;
+            let t = layer.transform_mut_for(target);
+            let right = t.x + t.width;
+            let bottom = t.y + t.height;
+
+            match self.canvas_drag_mode {
+                CanvasDragMode::Move => {
+                    t.translate(dx, dy);
+                }
+                CanvasDragMode::Right => {
+                    t.width = (t.width + dx).clamp(min_sz, 2.0);
+                    t.fit_mode = LayerFitMode::Stretch;
+                }
+                CanvasDragMode::Left => {
+                    let new_x = (t.x + dx).clamp(-0.95, right - min_sz);
+                    t.width = (right - new_x).clamp(min_sz, 2.0);
+                    t.x = right - t.width;
+                    t.fit_mode = LayerFitMode::Stretch;
+                }
+                CanvasDragMode::Bottom => {
+                    t.height = (t.height + dy).clamp(min_sz, 2.0);
+                    t.fit_mode = LayerFitMode::Stretch;
+                }
+                CanvasDragMode::Top => {
+                    let new_y = (t.y + dy).clamp(-0.95, bottom - min_sz);
+                    t.height = (bottom - new_y).clamp(min_sz, 2.0);
+                    t.y = bottom - t.height;
+                    t.fit_mode = LayerFitMode::Stretch;
+                }
+                CanvasDragMode::BottomRight => {
+                    let new_w = (t.width + dx).clamp(min_sz, 2.0);
+                    let new_h = if hold_shift {
+                        let canvas_asp = canvas_rect.width() / canvas_rect.height().max(1.0);
+                        (new_w * canvas_asp / self.canvas_drag_aspect).clamp(min_sz, 2.0)
+                    } else {
+                        (t.height + dy).clamp(min_sz, 2.0)
+                    };
+                    t.width = new_w;
+                    t.height = new_h;
+                    if !hold_shift {
+                        t.fit_mode = LayerFitMode::Stretch;
+                    }
+                }
+                CanvasDragMode::TopRight => {
+                    let new_w = (t.width + dx).clamp(min_sz, 2.0);
+                    let new_y = (t.y + dy).clamp(-0.95, bottom - min_sz);
+                    let new_h = if hold_shift {
+                        let canvas_asp = canvas_rect.width() / canvas_rect.height().max(1.0);
+                        (new_w * canvas_asp / self.canvas_drag_aspect).clamp(min_sz, 2.0)
+                    } else {
+                        (bottom - new_y).clamp(min_sz, 2.0)
+                    };
+                    t.width = new_w;
+                    t.height = new_h;
+                    t.y = bottom - t.height;
+                    if !hold_shift {
+                        t.fit_mode = LayerFitMode::Stretch;
+                    }
+                }
+                CanvasDragMode::BottomLeft => {
+                    let new_x = (t.x + dx).clamp(-0.95, right - min_sz);
+                    let new_w = (right - new_x).clamp(min_sz, 2.0);
+                    let new_h = if hold_shift {
+                        let canvas_asp = canvas_rect.width() / canvas_rect.height().max(1.0);
+                        (new_w * canvas_asp / self.canvas_drag_aspect).clamp(min_sz, 2.0)
+                    } else {
+                        (t.height + dy).clamp(min_sz, 2.0)
+                    };
+                    t.width = new_w;
+                    t.x = right - t.width;
+                    t.height = new_h;
+                    if !hold_shift {
+                        t.fit_mode = LayerFitMode::Stretch;
+                    }
+                }
+                CanvasDragMode::TopLeft => {
+                    let new_x = (t.x + dx).clamp(-0.95, right - min_sz);
+                    let new_w = (right - new_x).clamp(min_sz, 2.0);
+                    let new_y = (t.y + dy).clamp(-0.95, bottom - min_sz);
+                    let new_h = if hold_shift {
+                        let canvas_asp = canvas_rect.width() / canvas_rect.height().max(1.0);
+                        (new_w * canvas_asp / self.canvas_drag_aspect).clamp(min_sz, 2.0)
+                    } else {
+                        (bottom - new_y).clamp(min_sz, 2.0)
+                    };
+                    t.width = new_w;
+                    t.x = right - t.width;
+                    t.height = new_h;
+                    t.y = bottom - t.height;
+                    if !hold_shift {
+                        t.fit_mode = LayerFitMode::Stretch;
+                    }
+                }
+                CanvasDragMode::None => {}
+            }
             self.canvas_dirty = true;
         }
 
-        if canvas_resp.drag_stopped() {
+        if canvas_resp.drag_stopped() && self.dragging_layer {
             self.dragging_layer = false;
+            self.canvas_drag_mode = CanvasDragMode::None;
+            let _ = self.save_studio_config();
         }
 
-        // Draw crisp selection border on the active canvas (amber if locked, cyan if unlocked)
+        // Draw crisp selection border + 8 interactive reshape handles on the active canvas
         if is_active
             && let Some(sel_id) = self.selected_layer_id
             && let Some(scene) = self.scenes.get(self.active_scene)
@@ -5604,28 +5923,49 @@ impl RustCastApp {
                 .find(|l| l.id == sel_id && l.visible_for(target))
         {
             let t = layer.transform_for(target);
-            let r = Rect::from_min_size(
+            let raw_r = Rect::from_min_size(
                 Pos2::new(
                     canvas_rect.left() + t.x * canvas_rect.width(),
                     canvas_rect.top() + t.y * canvas_rect.height(),
                 ),
                 egui::vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
-            )
-            .intersect(canvas_rect);
+            );
+            let r = raw_r.intersect(canvas_rect);
             if r.width() > 2.0 && r.height() > 2.0 {
+                let col = if layer.locked {
+                    theme::WARN
+                } else {
+                    theme::ACCENT
+                };
                 ui.painter().rect_stroke(
                     r,
                     2.0,
-                    Stroke::new(
-                        1.5,
-                        if layer.locked {
-                            theme::WARN
-                        } else {
-                            theme::ACCENT
-                        },
-                    ),
+                    Stroke::new(1.5, col),
                     StrokeKind::Inside,
                 );
+                // 8 free-form reshape handles (4 corners + 4 edge midpoints) when unlocked!
+                if !layer.locked {
+                    let handle_pts = [
+                        r.left_top(),
+                        Pos2::new(r.center().x, r.top()),
+                        r.right_top(),
+                        Pos2::new(r.right(), r.center().y),
+                        r.right_bottom(),
+                        Pos2::new(r.center().x, r.bottom()),
+                        r.left_bottom(),
+                        Pos2::new(r.left(), r.center().y),
+                    ];
+                    for hp in handle_pts {
+                        let hr = Rect::from_center_size(hp, egui::vec2(8.0, 8.0));
+                        ui.painter().rect_filled(hr, CornerRadius::same(2), col);
+                        ui.painter().rect_stroke(
+                            hr,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme::BG_DEEP),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
             }
         }
 
@@ -6502,9 +6842,10 @@ impl RustCastApp {
                                                     Some(&self.twitch_oauth_draft),
                                                 ) {
                                                     Ok(()) => {
+                                                        self.auto_connect_chat = true;
                                                         save_needed = true;
                                                         toast_msg = Some(
-                                                            "Connecting Twitch live chat..."
+                                                            "Connected & saved Twitch live chat (auto-connects on launch)"
                                                                 .to_owned(),
                                                         );
                                                     }
@@ -6551,21 +6892,29 @@ impl RustCastApp {
                                                     })
                                                 {
                                                     self.twitch_oauth_draft = tok;
-                                                    if self.twitch_username_draft.trim().is_empty() {
-                                                        self.twitch_username_draft =
-                                                            self.twitch_channel_draft.clone();
-                                                    }
+                                                    self.auto_connect_chat = true;
+                                                    save_needed = true;
                                                     if !self.twitch_channel_draft.trim().is_empty() {
+                                                        if self.twitch_username_draft.trim().is_empty() {
+                                                            self.twitch_username_draft =
+                                                                self.twitch_channel_draft.clone();
+                                                        }
                                                         let _ = self.chat_manager.connect_twitch(
                                                             &self.twitch_channel_draft,
                                                             Some(&self.twitch_username_draft),
                                                             Some(&self.twitch_oauth_draft),
                                                         );
+                                                        toast_msg = Some(
+                                                            "Saved Twitch token & auto-connected chat!"
+                                                                .to_owned(),
+                                                        );
+                                                    } else {
+                                                        self.trigger_twitch_login_resolve();
+                                                        toast_msg = Some(
+                                                            "Saved Twitch token — auto-detecting channel & connecting chat..."
+                                                                .to_owned(),
+                                                        );
                                                     }
-                                                    toast_msg = Some(
-                                                        "Pasted Twitch OAuth token & linked reply login"
-                                                            .to_owned(),
-                                                    );
                                                 } else {
                                                     toast_msg = Some(
                                                         "Clipboard empty — click Get Twitch Auth -> first"
@@ -6637,9 +6986,10 @@ impl RustCastApp {
                                                     .connect_youtube(&self.youtube_channel_draft)
                                                 {
                                                     Ok(()) => {
+                                                        self.auto_connect_chat = true;
                                                         save_needed = true;
                                                         toast_msg = Some(
-                                                            "Connecting YouTube live chat..."
+                                                            "Connected & saved YouTube live chat (auto-connects on launch)"
                                                                 .to_owned(),
                                                         );
                                                     }
@@ -6709,9 +7059,11 @@ impl RustCastApp {
                                                     .connect_kick(&self.kick_channel_draft)
                                                 {
                                                     Ok(()) => {
+                                                        self.auto_connect_chat = true;
                                                         save_needed = true;
                                                         toast_msg = Some(
-                                                            "Connecting Kick live chat...".to_owned(),
+                                                            "Connected & saved Kick live chat (auto-connects on launch)"
+                                                                .to_owned(),
                                                         );
                                                     }
                                                     Err(e) => toast_msg = Some(e.to_string()),
@@ -6797,9 +7149,11 @@ impl RustCastApp {
                                 ui.add_space(8.0);
 
                                 let is_live = self.is_streaming();
+                                let mut auto_chat_platforms: Vec<StreamPlatform> = Vec::new();
                                 for target in self.stream_targets.iter_mut().take(4) {
                                     let has_key = !target.stream_key.trim().is_empty();
                                     let plat_col = stream_platform_color(target.platform);
+                                    let plat = target.platform;
                                     egui::Frame::new()
                                         .fill(theme::ELEVATED)
                                         .stroke(Stroke::new(
@@ -6891,7 +7245,7 @@ impl RustCastApp {
                                                                 .small(),
                                                             )
                                                             .on_hover_text(
-                                                                "Paste stream key from clipboard, enable platform, and save",
+                                                                "Paste stream key from clipboard, save, and auto-connect live chat",
                                                             )
                                                             .clicked()
                                                         {
@@ -6901,8 +7255,9 @@ impl RustCastApp {
                                                                 target.stream_key = clip;
                                                                 target.enabled = true;
                                                                 save_needed = true;
+                                                                auto_chat_platforms.push(plat);
                                                                 toast_msg = Some(format!(
-                                                                    "Saved {} stream key & enabled!",
+                                                                    "Saved {} stream key & auto-connected chat!",
                                                                     target.name
                                                                 ));
                                                             } else {
@@ -6915,6 +7270,50 @@ impl RustCastApp {
                                                     },
                                                 );
                                             });
+                                            // Inline saved Chat Channel handle right under Stream Key so linking either
+                                            // automatically saves & connects live chat without switching tabs!
+                                            let chat_draft_opt = match plat {
+                                                StreamPlatform::Twitch => Some((
+                                                    &mut self.twitch_channel_draft,
+                                                    "Twitch username (auto-connects & saves chat)",
+                                                )),
+                                                StreamPlatform::YouTube => Some((
+                                                    &mut self.youtube_channel_draft,
+                                                    "YouTube @handle or live URL (auto-connects chat)",
+                                                )),
+                                                StreamPlatform::Kick => Some((
+                                                    &mut self.kick_channel_draft,
+                                                    "Kick channel name (auto-connects chat)",
+                                                )),
+                                                _ => None,
+                                            };
+                                            if let Some((draft, hint_txt)) = chat_draft_opt {
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Chat:")
+                                                            .size(10.5)
+                                                            .color(theme::MUTED),
+                                                    );
+                                                    let resp = ui.add_sized(
+                                                        egui::vec2((inner_w - 110.0).max(140.0), 22.0),
+                                                        egui::TextEdit::singleline(draft)
+                                                            .hint_text(hint_txt),
+                                                    );
+                                                    let hit_enter = resp.lost_focus()
+                                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                                                    if (ui.small_button("Link").clicked() || hit_enter)
+                                                        && !draft.trim().is_empty()
+                                                    {
+                                                        save_needed = true;
+                                                        auto_chat_platforms.push(plat);
+                                                        toast_msg = Some(format!(
+                                                            "Saved & auto-connected {} chat!",
+                                                            target.name
+                                                        ));
+                                                    }
+                                                });
+                                            }
                                             if let Some(hint) =
                                                 connect::platform_key_hint(target.platform)
                                             {
@@ -6929,6 +7328,9 @@ impl RustCastApp {
                                             }
                                         });
                                     ui.add_space(5.0);
+                                }
+                                for plat in auto_chat_platforms {
+                                    self.auto_connect_chat_for_platform(plat);
                                 }
                             }
                         }
@@ -7309,8 +7711,12 @@ impl RustCastApp {
                                                                 })
                                                         {
                                                             self.twitch_oauth_draft = tok;
+                                                            self.auto_connect_chat = true;
                                                             let _ = self.save_studio_config();
                                                             self.trigger_twitch_broadcast_sync();
+                                                            self.auto_connect_chat_for_platform(
+                                                                StreamPlatform::Twitch,
+                                                            );
                                                         } else {
                                                             toast_msg = Some(
                                                                 "Clipboard empty — click Get Twitch Auth -> first"
@@ -8532,6 +8938,7 @@ impl eframe::App for RustCastApp {
         self.poll_and_composite();
         self.monitor_stream_health();
         self.drain_twitch_sync();
+        self.drain_twitch_login_resolve();
         self.drain_chat_events();
         if self.chat_hud.sync(&mut self.chat_hud_cfg, &self.chat_messages) {
             let _ = self.save_studio_config();

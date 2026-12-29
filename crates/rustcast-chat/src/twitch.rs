@@ -501,6 +501,48 @@ pub fn sanitize_twitch_tags(raw_tags: &[String]) -> Vec<String> {
     out
 }
 
+/// Resolves the Twitch channel `login` username from an OAuth token via `GET /oauth2/validate`.
+/// Lets VantaCast automatically fill & connect the user's Twitch chat when they paste an auth token.
+pub fn resolve_twitch_login_from_token(oauth_token: &str) -> Result<String, String> {
+    let token = strip_twitch_oauth_prefix(oauth_token);
+    if token.is_empty() {
+        return Err("Twitch OAuth token is empty".to_owned());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("async runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
+        let resp = client
+            .get("https://id.twitch.tv/oauth2/validate")
+            .header("Authorization", format!("OAuth {token}"))
+            .send()
+            .await
+            .map_err(|e| format!("Twitch validate failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Twitch token invalid or expired (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("parse Twitch validate JSON: {e}"))?;
+        let login = json
+            .get("login")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Twitch validate response missing login".to_owned())?;
+        Ok(login.to_owned())
+    })
+}
+
 /// Pushes Stream Title, Game/Category, Language, and Tags directly to the user's Twitch channel
 /// using Twitch's official Helix API (`/oauth2/validate` -> `/helix/games` -> `PATCH /helix/channels`).
 pub fn sync_twitch_broadcast_info(
