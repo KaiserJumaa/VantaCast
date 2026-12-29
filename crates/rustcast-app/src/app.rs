@@ -364,6 +364,7 @@ pub struct RustCastApp {
     alert_preview_tex: Option<TextureHandle>,
     test_alert_cycle: usize,
     chat_messages: Vec<UnifiedChatMessage>,
+    chat_message_times: Vec<Instant>,
     chat_draft: String,
 }
 
@@ -931,6 +932,7 @@ impl RustCastApp {
                 badges: Vec::new(),
                 body: "Unified Twitch + TikTok + YouTube + Kick live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
             }],
+            chat_message_times: vec![Instant::now()],
             chat_draft: String::new(),
         };
 
@@ -2183,9 +2185,13 @@ impl RustCastApp {
 
     fn push_chat_message(&mut self, msg: UnifiedChatMessage) {
         self.chat_messages.push(msg);
+        self.chat_message_times.push(Instant::now());
         if self.chat_messages.len() > 250 {
             let drain = self.chat_messages.len() - 250;
             self.chat_messages.drain(0..drain);
+            if self.chat_message_times.len() >= drain {
+                self.chat_message_times.drain(0..drain);
+            }
         }
     }
 
@@ -8017,6 +8023,40 @@ impl RustCastApp {
                             cfg_dirty = true;
                         }
 
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("AUTO-HIDE OLD CHATS")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &(lbl, secs) in &[
+                                        ("Never", 0u32),
+                                        ("2m", 120),
+                                        ("1m", 60),
+                                        ("30s", 30),
+                                    ] {
+                                        if widgets::filter_pill(
+                                            ui,
+                                            lbl,
+                                            self.chat_hud_cfg.auto_hide_secs == secs,
+                                            theme::ACCENT,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.chat_hud_cfg.auto_hide_secs = secs;
+                                            cfg_dirty = true;
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
                         ui.add_space(8.0);
                         if ui
                             .checkbox(
@@ -8560,7 +8600,11 @@ impl eframe::App for RustCastApp {
         self.drain_twitch_login_resolve();
         self.drain_chat_events();
         self.tick_stream_alerts(ui.ctx());
-        if self.chat_hud.sync(&mut self.chat_hud_cfg, &self.chat_messages) {
+        if self.chat_hud.sync(
+            &mut self.chat_hud_cfg,
+            &self.chat_messages,
+            &self.chat_message_times,
+        ) {
             let _ = self.save_studio_config();
         }
 

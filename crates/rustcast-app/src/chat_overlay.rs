@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -29,18 +30,19 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GetMessageW,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, MINMAXINFO, MSG,
-    PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, KillTimer, MINMAXINFO,
+    MSG, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_NCHITTEST, WM_SIZE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_GETMINMAXINFO, WM_NCHITTEST, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const WM_HUD_UPDATE: u32 = WM_APP + 17;
 const WM_HUD_QUIT: u32 = WM_APP + 18;
+const TIMER_HUD_EXPIRE: usize = 77;
 
 const HUD_MIN_W: i32 = 180;
 const HUD_MAX_W: i32 = 960;
@@ -53,6 +55,35 @@ struct HudRenderLine {
     author: String,
     author_rgb: [u8; 3],
     body: String,
+    received_at: Instant,
+}
+
+/// Filters HUD chat lines to only those newer than `auto_hide_secs` (or all lines if `0`),
+/// and returns `(visible_lines, next_expiry_delay_ms)` for exact zero-polling Win32 timer wakeup.
+fn filter_active_hud_lines(
+    lines: &[HudRenderLine],
+    auto_hide_secs: u32,
+    now: Instant,
+) -> (Vec<HudRenderLine>, Option<u32>) {
+    if auto_hide_secs == 0 {
+        return (lines.to_vec(), None);
+    }
+    let ttl = Duration::from_secs(auto_hide_secs as u64);
+    let mut active = Vec::with_capacity(lines.len());
+    let mut earliest_rem: Option<Duration> = None;
+    for line in lines {
+        let age = now.saturating_duration_since(line.received_at);
+        if age < ttl {
+            let rem = ttl.saturating_sub(age);
+            earliest_rem = Some(match earliest_rem {
+                Some(prev) => prev.min(rem),
+                None => rem,
+            });
+            active.push(line.clone());
+        }
+    }
+    let next_ms = earliest_rem.map(|d| (d.as_millis() as u32).saturating_add(60).clamp(100, 600_000));
+    (active, next_ms)
 }
 
 struct HudSharedState {
@@ -152,10 +183,15 @@ impl ChatOverlayHud {
         }
     }
 
-    /// Synchronizes config & latest unified chat messages to the transparent overlay window
-    /// only when something actually changed (0.0% idle CPU).
+    /// Synchronizes config & latest unified chat messages (with arrival timestamps for auto-hide)
+    /// to the transparent overlay window only when something actually changed (0.0% idle CPU).
     /// Returns `true` if the user interactively dragged or resized the HUD (so caller can save config).
-    pub fn sync(&mut self, cfg: &mut ChatHudConfig, messages: &[UnifiedChatMessage]) -> bool {
+    pub fn sync(
+        &mut self,
+        cfg: &mut ChatHudConfig,
+        messages: &[UnifiedChatMessage],
+        timestamps: &[Instant],
+    ) -> bool {
         // Fast path: when HUD is disabled and was already disabled, zero mutex locks & zero allocs!
         if !cfg.enabled && !self.last_config.enabled {
             return false;
@@ -202,6 +238,7 @@ impl ChatOverlayHud {
         self.last_msg_body.clear();
         self.last_msg_body.push_str(tail_body);
 
+        let now = Instant::now();
         if let Ok(mut guard) = hud_state().lock() {
             guard.config = cfg.clone();
             if geom_changed {
@@ -210,11 +247,16 @@ impl ChatOverlayHud {
             let start = messages.len().saturating_sub(18);
             guard.lines = messages[start..]
                 .iter()
-                .map(|m| HudRenderLine {
-                    platform: m.platform,
-                    author: m.author.clone(),
-                    author_rgb: m.author_rgb,
-                    body: m.body.clone(),
+                .enumerate()
+                .map(|(off, m)| {
+                    let ts = timestamps.get(start + off).copied().unwrap_or(now);
+                    HudRenderLine {
+                        platform: m.platform,
+                        author: m.author.clone(),
+                        author_rgb: m.author_rgb,
+                        body: m.body.clone(),
+                        received_at: ts,
+                    }
                 })
                 .collect();
         }
@@ -329,6 +371,7 @@ fn apply_hud_window_properties(hwnd: HWND, last_geom_gen: &mut u64) {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
             );
         } else {
+            let _ = KillTimer(Some(hwnd), TIMER_HUD_EXPIRE);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -482,7 +525,14 @@ unsafe extern "system" fn hud_wnd_proc(
             unsafe { render_layered_hud(hwnd) };
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_TIMER if wparam.0 == TIMER_HUD_EXPIRE => {
+            unsafe { render_layered_hud(hwnd) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_HUD_EXPIRE) };
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -846,10 +896,20 @@ fn composite_text_with_shadow(
 
 /// Renders the entire per-pixel-alpha HUD surface and pushes it atomically via `UpdateLayeredWindow`.
 unsafe fn render_layered_hud(hwnd: HWND) {
-    let (cfg, lines) = match hud_state().lock() {
+    let (cfg, raw_lines) = match hud_state().lock() {
         Ok(g) => (g.config.clone(), g.lines.clone()),
         Err(_) => return,
     };
+
+    let (lines, next_expire_ms) =
+        filter_active_hud_lines(&raw_lines, cfg.auto_hide_secs, Instant::now());
+    unsafe {
+        if let Some(ms) = next_expire_ms {
+            let _ = SetTimer(Some(hwnd), TIMER_HUD_EXPIRE, ms, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_HUD_EXPIRE);
+        }
+    }
 
     unsafe {
         let mut wr = RECT::default();
@@ -1224,5 +1284,31 @@ mod tests {
             let c = sample_platform_icon(platform, 0.5, 0.5);
             assert!(c[3] > 200, "platform {:?} icon should be opaque at center", platform);
         }
+    }
+
+    #[test]
+    fn auto_hide_filters_expired_hud_messages_and_schedules_next_expiry() {
+        let now = Instant::now();
+        let make = |body: &str, age_secs: u64| HudRenderLine {
+            platform: ChatPlatform::Twitch,
+            author: "viewer".to_owned(),
+            author_rgb: [255, 255, 255],
+            body: body.to_owned(),
+            received_at: now - Duration::from_secs(age_secs),
+        };
+        let lines = vec![make("old", 65), make("mid", 45), make("fresh", 5)];
+
+        // 60s auto-hide: drops "old" (65s), keeps "mid" (45s) & "fresh" (5s), wakes in ~15s
+        let (active, next_ms) = filter_active_hud_lines(&lines, 60, now);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].body, "mid");
+        assert_eq!(active[1].body, "fresh");
+        let ms = next_ms.expect("expected next expiry timer");
+        assert!((14_500..=15_500).contains(&ms), "unexpected timer {ms}ms");
+
+        // Never (0s): keeps every message with no timer wakeup
+        let (all, none_ms) = filter_active_hud_lines(&lines, 0, now);
+        assert_eq!(all.len(), 3);
+        assert!(none_ms.is_none());
     }
 }

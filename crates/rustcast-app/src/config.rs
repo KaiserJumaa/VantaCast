@@ -145,6 +145,10 @@ fn default_hud_font() -> i32 {
     16
 }
 
+fn default_hud_auto_hide_secs() -> u32 {
+    60
+}
+
 /// Legacy fallback anchor corner for the 1-monitor Chat HUD when `pos_x`/`pos_y` are unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HudCorner {
@@ -180,6 +184,9 @@ pub struct ChatHudConfig {
     pub hide_from_capture: bool,
     #[serde(default = "default_true_flag")]
     pub click_through: bool,
+    /// Seconds before old chat messages disappear from the floating HUD (`0` = Never).
+    #[serde(default = "default_hud_auto_hide_secs")]
+    pub auto_hide_secs: u32,
 }
 
 impl Default for ChatHudConfig {
@@ -195,6 +202,7 @@ impl Default for ChatHudConfig {
             font_size: default_hud_font(),
             hide_from_capture: true,
             click_through: true,
+            auto_hide_secs: default_hud_auto_hide_secs(),
         }
     }
 }
