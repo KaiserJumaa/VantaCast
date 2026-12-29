@@ -7,7 +7,6 @@ use crate::{
 use std::io;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -106,7 +105,7 @@ pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
 
 pub(crate) fn spawn_tiktok_worker(
     ws_url: String,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, ChatError> {
@@ -120,7 +119,7 @@ pub(crate) fn spawn_tiktok_worker(
 
 fn run_tiktok_ws_bridge(
     ws_url: String,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) {

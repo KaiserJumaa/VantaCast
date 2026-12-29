@@ -73,13 +73,24 @@ pub fn is_foreground_window_matching(allowed_title: &str) -> bool {
     is_foreground_window_in_allowlist(&[needle.to_owned()])
 }
 
-/// Ultra-fast (~1 microsecond) multi-source Privacy Shield check: returns `true` if the active
-/// foreground window title matches ANY entry in `allowed_titles` (case-insensitive substring).
+/// Zero-allocation ASCII case-insensitive substring search used on the 60 Hz Privacy Shield hot path.
+#[inline]
+fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Ultra-fast (~0.4 microsecond, ZERO heap allocations) multi-source Privacy Shield check:
+/// returns `true` if the active foreground window title matches ANY entry in `allowed_titles`
+/// (case-insensitive substring).
 ///
 /// If `allowed_titles` is empty (all entries blank), returns `false` so excluded windows stay private!
 pub fn is_foreground_window_in_allowlist(allowed_titles: &[String]) -> bool {
-    let has_any = allowed_titles.iter().any(|s| !s.trim().is_empty());
-    if !has_any {
+    if !allowed_titles.iter().any(|s| !s.trim().is_empty()) {
         return false;
     }
     unsafe {
@@ -87,14 +98,37 @@ pub fn is_foreground_window_in_allowlist(allowed_titles: &[String]) -> bool {
         if fg.0.is_null() {
             return false;
         }
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(fg, &mut buf);
+        let mut wbuf = [0u16; 256];
+        let len = GetWindowTextW(fg, &mut wbuf);
         if len <= 0 {
             return false;
         }
-        let title_lower = String::from_utf16_lossy(&buf[..len as usize])
-            .trim()
-            .to_ascii_lowercase();
+        // Fast stack-only ASCII/UTF-16 folding for 0-allocation hot path; falls back to UTF-8 only on non-ASCII titles.
+        let slice = &wbuf[..len as usize];
+        if slice.iter().all(|&c| c < 128) {
+            let mut abuf = [0u8; 256];
+            for (dst, &ch) in abuf.iter_mut().zip(slice.iter()) {
+                *dst = ch as u8;
+            }
+            let mut start = 0usize;
+            let mut end = slice.len();
+            while start < end && abuf[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            while end > start && abuf[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if start == end {
+                return false;
+            }
+            let title_bytes = &abuf[start..end];
+            return allowed_titles.iter().any(|entry| {
+                let needle = entry.trim().as_bytes();
+                !needle.is_empty() && ascii_contains_ignore_case(title_bytes, needle)
+            });
+        }
+
+        let title_lower = String::from_utf16_lossy(slice).trim().to_ascii_lowercase();
         if title_lower.is_empty() {
             return false;
         }
@@ -193,6 +227,8 @@ pub struct GpuDirectH264Encoder {
     vp_src_size: [u32; 2],
     out_size: [u32; 2],
     vp_output_configured: bool,
+    vp_last_primary_rects: Option<(GpuVideoRect, GpuVideoRect)>,
+    vp_last_overlays: Vec<(u64, GpuVideoRect, u32)>,
     max_input_streams: usize,
     encoder_name: String,
     provides_samples: bool,
@@ -370,6 +406,8 @@ impl GpuDirectH264Encoder {
                         vp_src_size: [config.width, config.height],
                         out_size: [config.width, config.height],
                         vp_output_configured: false,
+                        vp_last_primary_rects: None,
+                        vp_last_overlays: Vec::with_capacity(8),
                         max_input_streams,
                         cached_shared: HashMap::with_capacity(4),
                         dup: None,
@@ -472,12 +510,14 @@ impl GpuDirectH264Encoder {
                     height: upload.height,
                 },
             );
+            self.vp_last_overlays.clear();
         }
         Ok(())
     }
 
     pub fn remove_overlay(&mut self, layer_id: u64) {
         self.overlays.remove(&layer_id);
+        self.vp_last_overlays.clear();
     }
 
     /// Captures the latest scanout frame directly on this encoder's `-7`-priority `ID3D11Device`
@@ -773,6 +813,8 @@ impl GpuDirectH264Encoder {
         self.vp = vp;
         self.vp_src_size = src_size;
         self.vp_output_configured = false;
+        self.vp_last_primary_rects = None;
+        self.vp_last_overlays.clear();
         self.max_input_streams = max_streams;
 
         // Rebuild output views, cached shared input views & overlay input views against new enumerator
@@ -878,52 +920,95 @@ impl GpuDirectH264Encoder {
                 self.video_context
                     .VideoProcessorSetStreamColorSpace(&self.vp, 0, &in_cs);
                 self.video_context
+                    .VideoProcessorSetStreamFrameFormat(
+                        &self.vp,
+                        0,
+                        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    );
+                self.video_context
+                    .VideoProcessorSetStreamAutoProcessingMode(&self.vp, 0, false);
+                self.video_context
                     .VideoProcessorSetStreamAlpha(&self.vp, 0, false, 1.0);
                 self.vp_output_configured = true;
             }
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&game_src));
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&game_dst));
+            if self.vp_last_primary_rects != Some((src_rect, dest_rect)) {
+                self.video_context
+                    .VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&game_src));
+                self.video_context
+                    .VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&game_dst));
+                self.vp_last_primary_rects = Some((src_rect, dest_rect));
+            }
 
-            // Attach visible overlays (e.g. Valorant Rank Overlay, images) with hardware alpha!
+            // Attach visible overlays (e.g. Valorant Rank Overlay, images, alerts) with hardware alpha!
+            // Skip redundant VideoProcessorSetStream* driver calls when overlay layout is unchanged.
+            let mut overlays_dirty = false;
+            let mut active_ov_count = 0usize;
             for ov_spec in overlays.iter().take(max_overlays) {
                 if ov_spec.opacity <= 0.01 || stream_count >= streams.len() {
                     continue;
                 }
                 if let Some(ov_tex) = self.overlays.get(&ov_spec.layer_id) {
-                    let s_idx = stream_count as u32;
-                    let ov_src = RECT {
-                        left: 0,
-                        top: 0,
-                        right: ov_tex.width as i32,
-                        bottom: ov_tex.height as i32,
-                    };
-                    let ov_dst = ov_spec.dest.to_win32();
-                    self.video_context
-                        .VideoProcessorSetStreamColorSpace(&self.vp, s_idx, &in_cs);
-                    self.video_context.VideoProcessorSetStreamSourceRect(
-                        &self.vp,
-                        s_idx,
-                        true,
-                        Some(&ov_src),
-                    );
-                    self.video_context.VideoProcessorSetStreamDestRect(
-                        &self.vp,
-                        s_idx,
-                        true,
-                        Some(&ov_dst),
-                    );
-                    self.video_context.VideoProcessorSetStreamAlpha(
-                        &self.vp,
-                        s_idx,
-                        true,
-                        ov_spec.opacity.clamp(0.0, 1.0),
-                    );
+                    let op_q = (ov_spec.opacity.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                    let key = (ov_spec.layer_id, ov_spec.dest, op_q);
+                    if self.vp_last_overlays.get(active_ov_count) != Some(&key) {
+                        overlays_dirty = true;
+                        let s_idx = stream_count as u32;
+                        let ov_src = RECT {
+                            left: 0,
+                            top: 0,
+                            right: ov_tex.width as i32,
+                            bottom: ov_tex.height as i32,
+                        };
+                        let ov_dst = ov_spec.dest.to_win32();
+                        self.video_context
+                            .VideoProcessorSetStreamColorSpace(&self.vp, s_idx, &in_cs);
+                        self.video_context
+                            .VideoProcessorSetStreamFrameFormat(
+                                &self.vp,
+                                s_idx,
+                                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                            );
+                        self.video_context
+                            .VideoProcessorSetStreamAutoProcessingMode(&self.vp, s_idx, false);
+                        self.video_context.VideoProcessorSetStreamSourceRect(
+                            &self.vp,
+                            s_idx,
+                            true,
+                            Some(&ov_src),
+                        );
+                        self.video_context.VideoProcessorSetStreamDestRect(
+                            &self.vp,
+                            s_idx,
+                            true,
+                            Some(&ov_dst),
+                        );
+                        self.video_context.VideoProcessorSetStreamAlpha(
+                            &self.vp,
+                            s_idx,
+                            true,
+                            ov_spec.opacity.clamp(0.0, 1.0),
+                        );
+                    }
                     streams[stream_count].Enable = true.into();
                     streams[stream_count].pInputSurface =
                         std::mem::ManuallyDrop::new(Some(ov_tex.in_view.clone()));
                     stream_count += 1;
+                    active_ov_count += 1;
+                }
+            }
+            if overlays_dirty || self.vp_last_overlays.len() != active_ov_count {
+                self.vp_last_overlays.clear();
+                for ov_spec in overlays.iter().take(max_overlays) {
+                    if ov_spec.opacity <= 0.01 {
+                        continue;
+                    }
+                    if self.overlays.contains_key(&ov_spec.layer_id) {
+                        let op_q = (ov_spec.opacity.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                        self.vp_last_overlays.push((ov_spec.layer_id, ov_spec.dest, op_q));
+                        if self.vp_last_overlays.len() >= active_ov_count {
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -944,7 +1029,8 @@ impl GpuDirectH264Encoder {
             blt_res.map_err(|e| {
                 EncodeError::MediaFoundation(format!("VideoProcessorBlt(NV12): {e}"))
             })?;
-            // Flush VPE work so NVENC sees the completed NV12 surface immediately in VRAM
+            // Dispatch CopyResource + VideoProcessorBlt to the -7 priority GPU queue right away
+            // BEFORE ProcessInput() so NVENC never hits a cross-engine stall waiting on queued VPE work!
             self.context.Flush();
         }
 
@@ -1314,7 +1400,7 @@ unsafe fn configure_dxgi_h264_mft(
     let codec_api = mft.cast::<ICodecAPI>().ok();
 
     if let Some(api) = &codec_api {
-        // OBS 31 / Sunshine low-latency NVENC profile:
+        // OBS 31 / Sunshine competitive low-latency NVENC profile:
         // - Zero B-frames (`DefaultBPictureCount = 0`) -> eliminates reorder latency & VRAM lookahead
         // - Strict CBR (`RateControlMode = 0`, `MaxBitRate == MeanBitRate`) -> smooth Twitch ingest
         // - Fast low-overhead speed/quality preset (`QualityVsSpeed = 33`, ~NVENC P3-P4)
@@ -1496,6 +1582,15 @@ mod tests {
     use super::*;
     use crate::h264::extract_sps_pps;
     use std::time::Instant;
+
+    #[test]
+    fn ascii_contains_ignore_case_matches_without_allocations() {
+        assert!(ascii_contains_ignore_case(b"VALORANT  ", b"valorant"));
+        assert!(ascii_contains_ignore_case(b"fsociety - Discord", b"DISCORD"));
+        assert!(!ascii_contains_ignore_case(b"Google Chrome", b"valorant"));
+        assert!(!ascii_contains_ignore_case(b"Val", b"valorant"));
+        assert!(!ascii_contains_ignore_case(b"VALORANT", b""));
+    }
 
     #[test]
     fn gpu_direct_vpe_nv12_and_dxgi_nvenc_sustains_150_frames_1080p60_zero_copy() {

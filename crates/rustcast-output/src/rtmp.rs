@@ -678,6 +678,8 @@ pub struct MultiStreamSession {
     recycle_tx: SyncSender<Vec<u8>>,
     /// Shared scene layout & capture consumer for Zero-Copy GPU-Direct sessions.
     gpu_scene: Option<Arc<Mutex<GpuDirectSceneState>>>,
+    /// Monotonic version counter so the 60 Hz encode loop skips Mutex lock & clone when scene is static.
+    gpu_scene_version: Arc<AtomicU64>,
     /// Overlay VRAM texture update channel (only fired when an image or web overlay changes).
     gpu_overlay_tx: Option<SyncSender<GpuOverlayCommand>>,
     stop_flag: Arc<AtomicBool>,
@@ -1040,6 +1042,7 @@ impl MultiStreamSession {
             recycle_rx,
             recycle_tx,
             gpu_scene: None,
+            gpu_scene_version: Arc::new(AtomicU64::new(0)),
             gpu_overlay_tx: None,
             stop_flag,
             encoded_video_frames,
@@ -1164,6 +1167,8 @@ impl MultiStreamSession {
 
         let gpu_scene = Arc::new(Mutex::new(initial_scene));
         let gpu_scene_enc = Arc::clone(&gpu_scene);
+        let gpu_scene_version = Arc::new(AtomicU64::new(1));
+        let gpu_scene_ver_enc = Arc::clone(&gpu_scene_version);
         let (gpu_overlay_tx, gpu_overlay_rx) = mpsc::sync_channel::<GpuOverlayCommand>(32);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<String, OutputError>>(1);
@@ -1229,6 +1234,8 @@ impl MultiStreamSession {
 
                 let mut active_consumer: Option<FrameConsumer> = None;
                 let mut dxgi_dup_disabled = false;
+                let mut cached_scene = GpuDirectSceneState::default();
+                let mut cached_scene_ver: u64 = 0;
                 let mut last_seq: u64 = 0;
                 let mut last_shared: Option<GpuSharedFrame> = None;
                 let mut last_encode_at = Instant::now() - frame_interval;
@@ -1296,21 +1303,20 @@ impl MultiStreamSession {
                         }
                     }
 
-                    // 3. Snapshot current scene layout, Privacy Shield state & capture mode
-                    let scene = gpu_scene_enc
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    // 3. Refresh cached scene snapshot ONLY when the user actually changed layout/privacy/alerts
+                    //    (0 Mutex locks & 0 heap clones per frame while playing Valorant!)
+                    let latest_ver = gpu_scene_ver_enc.load(Ordering::Acquire);
+                    if latest_ver != cached_scene_ver
+                        && let Ok(g) = gpu_scene_enc.lock()
+                    {
+                        cached_scene = g.clone();
+                        cached_scene_ver = latest_ver;
+                    }
+                    let scene = &cached_scene;
 
-                    let privacy_blocked = scene.privacy_shield_enabled
-                        && !is_foreground_window_in_allowlist(&scene.privacy_shield_allowed);
-                    let use_dxgi_dup = !privacy_blocked
-                        && !dxgi_dup_disabled
-                        && scene.dxgi_monitor_index.is_some();
-
-                    // Only keep WGC GPU-Direct consumer registered when NOT using Privacy Shield or
-                    // single-device DXGI Desktop Duplication (gives WGC 0% work in Valorant!).
-                    let desired_wgc_consumer = if privacy_blocked || use_dxgi_dup {
+                    // Keep WGC GPU-Direct consumer registered ONLY when using WindowCapture or Optimus fallback
+                    let use_dxgi_path = !dxgi_dup_disabled && scene.dxgi_monitor_index.is_some();
+                    let desired_wgc_consumer = if use_dxgi_path {
                         None
                     } else {
                         scene.primary_capture.clone()
@@ -1334,39 +1340,12 @@ impl MultiStreamSession {
 
                     // 4. Acquire & encode video frame (Privacy Shield OR Single-Device DXGI Dup OR WGC Shared)
                     // Uses OBS/Sunshine High-Resolution Waitable Timer pacing: sleep until exact
-                    // `next_frame_deadline` FIRST, then capture the freshest frame right on the boundary!
+                    // `next_frame_deadline` FIRST, check Privacy ONCE right at boundary, then grab
+                    // the freshest scanout frame with 0 ms blocking stall!
                     let encoded_video_batch: Option<(u64, Vec<rustcast_encode::EncodedVideoPacket>)> =
-                        if privacy_blocked {
-                            let now = Instant::now();
-                            if next_frame_deadline > now {
-                                sleep_accurate(next_frame_deadline - now);
-                            }
-                            let now2 = Instant::now();
-                            next_frame_deadline = if now2 > next_frame_deadline + frame_interval * 2 {
-                                now2 + frame_interval
-                            } else {
-                                next_frame_deadline + frame_interval
-                            };
-                            let raw_pts = clock.now_pts_us();
-                            let pts_us = if last_video_pts_us == 0 {
-                                raw_pts
-                            } else {
-                                raw_pts.max(last_video_pts_us.saturating_add(1000))
-                            };
-                            last_video_pts_us = pts_us;
-                            last_encode_at = now2;
-                            if kf_enc.swap(false, Ordering::AcqRel) {
-                                gpu_h264.request_keyframe();
-                            }
-                            gpu_h264
-                                .encode_privacy_shield(&scene.overlays, pts_us, frame_dur_us)
-                                .ok()
-                                .map(|pkts| (pts_us, pkts))
-                        } else if let Some(mon_idx) =
+                        if let Some(mon_idx) =
                             scene.dxgi_monitor_index.filter(|_| !dxgi_dup_disabled)
                         {
-                            // Wait accurately until exact frame deadline BEFORE calling AcquireNextFrame
-                            // so we capture the freshest Valorant frame (zero 15ms stale capture!).
                             let now = Instant::now();
                             if next_frame_deadline > now {
                                 sleep_accurate(next_frame_deadline - now);
@@ -1378,7 +1357,6 @@ impl MultiStreamSession {
                                 next_frame_deadline + frame_interval
                             };
 
-                            // Re-check privacy right at the deadline so Alt-Tab NEVER leaks 1 frame!
                             let blocked_now = scene.privacy_shield_enabled
                                 && !is_foreground_window_in_allowlist(&scene.privacy_shield_allowed);
                             if blocked_now {
@@ -1398,7 +1376,8 @@ impl MultiStreamSession {
                                     .ok()
                                     .map(|pkts| (pts_us, pkts))
                             } else {
-                                match gpu_h264.try_acquire_dxgi_desktop(mon_idx, 2) {
+                                // Non-blocking 0ms acquire right on the 60 Hz boundary -> 0ms stall jitter!
+                                match gpu_h264.try_acquire_dxgi_desktop(mon_idx, 0) {
                                     Ok(Some(src_sz)) => {
                                         let raw_pts = clock.now_pts_us();
                                         let pts_us = if last_video_pts_us == 0 {
@@ -1434,6 +1413,34 @@ impl MultiStreamSession {
                                     }
                                 }
                             }
+                        } else if scene.privacy_shield_enabled
+                            && !is_foreground_window_in_allowlist(&scene.privacy_shield_allowed)
+                        {
+                            let now = Instant::now();
+                            if next_frame_deadline > now {
+                                sleep_accurate(next_frame_deadline - now);
+                            }
+                            let now2 = Instant::now();
+                            next_frame_deadline = if now2 > next_frame_deadline + frame_interval * 2 {
+                                now2 + frame_interval
+                            } else {
+                                next_frame_deadline + frame_interval
+                            };
+                            let raw_pts = clock.now_pts_us();
+                            let pts_us = if last_video_pts_us == 0 {
+                                raw_pts
+                            } else {
+                                raw_pts.max(last_video_pts_us.saturating_add(1000))
+                            };
+                            last_video_pts_us = pts_us;
+                            last_encode_at = now2;
+                            if kf_enc.swap(false, Ordering::AcqRel) {
+                                gpu_h264.request_keyframe();
+                            }
+                            gpu_h264
+                                .encode_privacy_shield(&scene.overlays, pts_us, frame_dur_us)
+                                .ok()
+                                .map(|pkts| (pts_us, pkts))
                         } else {
                             // WGC DXGI shared VRAM frame path (for WindowCapture or Optimus fallback)
                             let frame_to_encode: Option<(GpuSharedFrame, u64)> =
@@ -1597,6 +1604,7 @@ impl MultiStreamSession {
             recycle_rx,
             recycle_tx,
             gpu_scene: Some(gpu_scene),
+            gpu_scene_version,
             gpu_overlay_tx: Some(gpu_overlay_tx),
             stop_flag,
             encoded_video_frames,
@@ -1622,6 +1630,7 @@ impl MultiStreamSession {
             && let Ok(mut guard) = slot.lock()
         {
             *guard = scene;
+            self.gpu_scene_version.fetch_add(1, Ordering::Release);
         }
     }
 

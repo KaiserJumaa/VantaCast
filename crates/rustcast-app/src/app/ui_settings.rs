@@ -1,0 +1,796 @@
+//! Studio Settings modal (Multi-Stream destinations, Unified Live Chat, Hotkeys & Storage)
+//! and TikFinity relay performance confirmation dialog.
+
+use super::{RustCastApp, SettingsTab, stream_platform_color};
+use crate::config::StudioConfig;
+use crate::connect;
+use crate::hotkeys::HOTKEY_BINDINGS;
+use crate::icons;
+use crate::theme;
+use crate::widgets;
+use eframe::egui::{self, CornerRadius, RichText, Stroke};
+use rustcast_chat::{
+    ChatBadge, ChatPlatform, DEFAULT_TIKFINITY_WS_URL, PlatformConnectionState, UnifiedChatMessage,
+};
+use rustcast_core::CanvasTarget;
+use rustcast_output::{StreamPlatform, StreamTarget};
+
+impl RustCastApp {
+    pub(super) fn draw_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_modal {
+            return;
+        }
+
+        let mut open = self.show_settings_modal;
+        if !self.show_tikfinity_confirm_modal
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.show_settings_modal = false;
+            return;
+        }
+        let mut toast_msg: Option<String> = None;
+
+        egui::Window::new("VantaCast Studio Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(580.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if widgets::filter_pill(
+                        ui,
+                        "Multi-Stream (RTMP)",
+                        self.settings_tab == SettingsTab::MultiStream,
+                        theme::ACCENT,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::MultiStream;
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "Unified Live Chat",
+                        self.settings_tab == SettingsTab::LiveChat,
+                        theme::TWITCH,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::LiveChat;
+                    }
+                    if widgets::filter_pill(
+                        ui,
+                        "Hotkeys & Storage",
+                        self.settings_tab == SettingsTab::HotkeysStorage,
+                        theme::OK,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::HotkeysStorage;
+                    }
+                });
+                ui.separator();
+
+                match self.settings_tab {
+                    SettingsTab::MultiStream => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Dual-Canvas Multi-Stream on {}: platforms on the same canvas share 1 hardware encode (e.g. Twitch/YT/Kick on 16:9 + TikTok on separate 9:16).",
+                                self.hw_encoder_name
+                            ))
+                            .size(12.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Video Bitrate:").size(12.0).color(theme::INK));
+                            for &(kbps, label) in &[
+                                (3500, "3500 kbps"),
+                                (6000, "6000 kbps (1080p60)"),
+                                (8000, "8000 kbps"),
+                            ] {
+                                if widgets::filter_pill(
+                                    ui,
+                                    label,
+                                    self.stream_bitrate_kbps == kbps,
+                                    theme::ACCENT,
+                                )
+                                .clicked()
+                                {
+                                    self.stream_bitrate_kbps = kbps;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.checkbox(&mut self.show_stream_keys, "Show Keys");
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        let is_live = self.is_streaming();
+                        let mut remove_idx: Option<usize> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("stream_targets_scroll")
+                            .max_height(310.0)
+                            .show(ui, |ui| {
+                                for (idx, target) in self.stream_targets.iter_mut().enumerate() {
+                                    egui::Frame::new()
+                                        .fill(theme::ELEVATED)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if target.enabled {
+                                                stream_platform_color(target.platform)
+                                            } else {
+                                                theme::LINE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::Checkbox::without_text(&mut target.enabled),
+                                                );
+                                                icons::draw_stream_platform_logo(
+                                                    ui,
+                                                    target.platform,
+                                                    18.0,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&target.name)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(theme::INK),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if idx >= 4
+                                                            && !is_live
+                                                            && ui.small_button("Remove").clicked()
+                                                        {
+                                                            remove_idx = Some(idx);
+                                                        }
+                                                        ui.add_enabled_ui(!is_live, |ui| {
+                                                            if widgets::filter_pill(
+                                                                ui,
+                                                                "9:16",
+                                                                target.canvas
+                                                                    == CanvasTarget::Vertical,
+                                                                theme::TIKTOK,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Send the Vertical 9:16 TikTok screen to this platform",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                target.canvas =
+                                                                    CanvasTarget::Vertical;
+                                                            }
+                                                            if widgets::filter_pill(
+                                                                ui,
+                                                                "16:9",
+                                                                target.canvas
+                                                                    == CanvasTarget::Landscape,
+                                                                theme::TWITCH,
+                                                            )
+                                                            .on_hover_text(
+                                                                "Send the Landscape 16:9 Twitch screen to this platform",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                target.canvas =
+                                                                    CanvasTarget::Landscape;
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Server")
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::MUTED),
+                                                );
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::TextEdit::singleline(&mut target.ingest_url)
+                                                        .desired_width(ui.available_width()),
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Key   ")
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::MUTED),
+                                                );
+                                                let has_dash =
+                                                    connect::platform_stream_key_url(target.platform)
+                                                        .is_some();
+                                                let btn_reserve = if has_dash { 150.0 } else { 62.0 };
+                                                ui.add_enabled(
+                                                    !is_live,
+                                                    egui::TextEdit::singleline(&mut target.stream_key)
+                                                        .password(!self.show_stream_keys)
+                                                        .hint_text("Paste platform stream key...")
+                                                        .desired_width(
+                                                            (ui.available_width() - btn_reserve)
+                                                                .max(120.0),
+                                                        ),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_live,
+                                                        egui::Button::new("Paste"),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Paste stream key from clipboard and enable platform",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(clip) = connect::read_clipboard_text()
+                                                    {
+                                                        target.stream_key = clip;
+                                                        target.enabled = true;
+                                                        toast_msg = Some(format!(
+                                                            "Pasted {} stream key & enabled",
+                                                            target.name
+                                                        ));
+                                                    } else {
+                                                        toast_msg = Some(
+                                                            "Clipboard is empty — copy your key first"
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(url) =
+                                                    connect::platform_stream_key_url(target.platform)
+                                                    && ui
+                                                        .button("Get Key")
+                                                        .on_hover_text(format!(
+                                                            "Open {} Stream Key settings in your browser",
+                                                            target.name
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    match connect::open_url_in_browser(url) {
+                                                        Ok(()) => {
+                                                            toast_msg = Some(format!(
+                                                                "Opened {} stream settings — copy key & click Paste",
+                                                                target.name
+                                                            ));
+                                                        }
+                                                        Err(e) => toast_msg = Some(e),
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
+
+                        if let Some(idx) = remove_idx {
+                            self.stream_targets.remove(idx);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!is_live, egui::Button::new("+ Add Custom RTMP"))
+                                .clicked()
+                            {
+                                let id = self.next_target_id;
+                                self.next_target_id += 1;
+                                self.stream_targets.push(StreamTarget {
+                                    id,
+                                    platform: StreamPlatform::Custom,
+                                    name: format!("Custom RTMP {}", id - 9),
+                                    ingest_url: StreamPlatform::Custom
+                                        .default_ingest_url()
+                                        .to_owned(),
+                                    stream_key: String::new(),
+                                    enabled: true,
+                                    canvas: CanvasTarget::Landscape,
+                                });
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Pick 16:9 or 9:16 per platform to send separate Twitch & TikTok screens.",
+                                )
+                                .size(11.0)
+                                .color(theme::MUTED),
+                            );
+                        });
+                    }
+                    SettingsTab::LiveChat => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("live_chat_settings_scroll")
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                        // 1. Twitch IRC Card
+                        let tw_status = self.chat_manager.twitch_status();
+                        let tw_connected = !matches!(tw_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::TWITCH))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 18.0);
+                                    ui.label(
+                                        RichText::new("Twitch Live Chat (Zero-Login Read-Only or OAuth)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_channel_draft)
+                                            .hint_text("e.g. shroud or twitch.tv/yourname")
+                                            .desired_width(220.0),
+                                    );
+                                    if tw_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_twitch();
+                                            toast_msg = Some("Disconnected Twitch chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect Twitch").clicked() {
+                                        match self.chat_manager.connect_twitch(
+                                            &self.twitch_channel_draft,
+                                            Some(&self.twitch_username_draft),
+                                            Some(&self.twitch_oauth_draft),
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to Twitch chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Optional Reply:")
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_username_draft)
+                                            .hint_text("Twitch user")
+                                            .desired_width(105.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.twitch_oauth_draft)
+                                            .password(true)
+                                            .hint_text("oauth:token (optional)")
+                                            .desired_width(135.0),
+                                    );
+                                    if ui
+                                        .small_button("Paste")
+                                        .on_hover_text("Paste Twitch Access Token from clipboard")
+                                        .clicked()
+                                    {
+                                        if let Some(tok) = connect::read_clipboard_text()
+                                            .and_then(|s| connect::normalize_twitch_oauth_token(&s))
+                                        {
+                                            self.twitch_oauth_draft = tok;
+                                            toast_msg =
+                                                Some("Pasted Twitch chat auth token".to_owned());
+                                        } else {
+                                            toast_msg =
+                                                Some("Clipboard is empty".to_owned());
+                                        }
+                                    }
+                                    if ui
+                                        .small_button("Get Auth")
+                                        .on_hover_text(
+                                            "Opens twitchtokengenerator.com — pick 'Bot Chat Token', copy Access Token, then click Paste",
+                                        )
+                                        .clicked()
+                                    {
+                                        match connect::open_url_in_browser(
+                                            connect::TWITCH_CHAT_OAUTH_URL,
+                                        ) {
+                                            Ok(()) => {
+                                                toast_msg = Some(
+                                                    "Opened Twitch Token Generator — pick Bot Chat Token, copy Access Token & click Paste"
+                                                        .to_owned(),
+                                                );
+                                            }
+                                            Err(e) => toast_msg = Some(e),
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", tw_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(7.0);
+
+                        // 2. YouTube Live Chat Card (Zero-Login InnerTube)
+                        let yt_status = self.chat_manager.youtube_status();
+                        let yt_connected = !matches!(yt_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::YOUTUBE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 18.0);
+                                    ui.label(
+                                        RichText::new("YouTube Live Chat (Zero-Login)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel / URL:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.youtube_channel_draft)
+                                            .hint_text("@LofiGirl or youtube.com/watch?v=...")
+                                            .desired_width(230.0),
+                                    );
+                                    if yt_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_youtube();
+                                            toast_msg = Some("Disconnected YouTube chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect YouTube").clicked() {
+                                        match self.chat_manager.connect_youtube(&self.youtube_channel_draft) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to YouTube live chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", yt_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(7.0);
+
+                        // 3. Kick Live Chat Card (Zero-Login)
+                        let kk_status = self.chat_manager.kick_status();
+                        let kk_connected = !matches!(kk_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::KICK))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 18.0);
+                                    ui.label(
+                                        RichText::new("Kick Live Chat (Zero-Login)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Channel:").size(12.0).color(theme::MUTED));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.kick_channel_draft)
+                                            .hint_text("e.g. xqc or kick.com/yourname")
+                                            .desired_width(230.0),
+                                    );
+                                    if kk_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_kick();
+                                            toast_msg = Some("Disconnected Kick chat".to_owned());
+                                        }
+                                    } else if ui.button("Connect Kick").clicked() {
+                                        match self.chat_manager.connect_kick(&self.kick_channel_draft) {
+                                            Ok(()) => {
+                                                toast_msg = Some("Connecting to Kick live chat...".to_owned());
+                                            }
+                                            Err(err) => {
+                                                toast_msg = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", kk_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(7.0);
+
+                        // 4. TikTok Live Card — Clean 1-Click TikFinity Connect (Warning shown in popup modal!)
+                        let tt_status = self.chat_manager.tiktok_status();
+                        let tt_connected = !matches!(tt_status, PlatformConnectionState::Disconnected);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::TIKTOK))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 18.0);
+                                    ui.label(
+                                        RichText::new("TikTok Live Chat (1-Click TikFinity Relay)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(theme::INK),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Relay:")
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.tiktok_bridge_draft)
+                                            .hint_text("ws://127.0.0.1:21213/")
+                                            .desired_width(210.0),
+                                    );
+                                    if tt_connected {
+                                        if ui.button("Disconnect").clicked() {
+                                            self.chat_manager.disconnect_tiktok();
+                                            toast_msg = Some("Disconnected TikTok relay".to_owned());
+                                        }
+                                    } else if ui.button("1-Click Connect TikTok").clicked() {
+                                        self.show_tikfinity_confirm_modal = true;
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("Status: {:?}", tt_status))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                            });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.auto_connect_chat,
+                            "Auto-connect saved Twitch / YouTube / Kick chat when app launches",
+                        );
+
+                        ui.add_space(6.0);
+                        if ui
+                            .button("Preview Merged 4-Platform Chat & Badges")
+                            .clicked()
+                        {
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::Twitch,
+                                author: "NightMod".to_owned(),
+                                author_rgb: [169, 112, 255],
+                                badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
+                                body: "Twitch chat with Glitch logo, Mod sword, and Sub star!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::YouTube,
+                                author: "LofiFan".to_owned(),
+                                author_rgb: [255, 86, 86],
+                                badges: vec![ChatBadge::Subscriber],
+                                body: "YouTube Live coming in crisp!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::Kick,
+                                author: "KickClutch".to_owned(),
+                                author_rgb: [83, 252, 24],
+                                badges: vec![ChatBadge::Vip],
+                                body: "Kick chat merged right alongside Twitch & YT!".to_owned(),
+                            });
+                            self.push_chat_message(UnifiedChatMessage {
+                                platform: ChatPlatform::TikTok,
+                                author: "NovaTT".to_owned(),
+                                author_rgb: [254, 44, 85],
+                                badges: Vec::new(),
+                                body: "Watching from TikTok Live, zero lag!".to_owned(),
+                            });
+                            toast_msg =
+                                Some("Added sample Twitch + YT + Kick + TikTok chat".to_owned());
+                        }
+                            });
+                    }
+                    SettingsTab::HotkeysStorage => {
+                        let mut hk_on = self.hotkeys.is_enabled();
+                        if ui
+                            .checkbox(
+                                &mut hk_on,
+                                "Enable Global In-Game Hotkeys (works even while tabbed into fullscreen games)",
+                            )
+                            .changed()
+                        {
+                            self.hotkeys.set_enabled(hk_on);
+                            toast_msg = Some(if hk_on {
+                                "Global in-game hotkeys enabled".to_owned()
+                            } else {
+                                "Global in-game hotkeys paused".to_owned()
+                            });
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.reduced_motion,
+                                "Reduced Motion (snap UI transitions immediately; auto-detects Windows Animation settings)",
+                            )
+                            .changed()
+                        {
+                            toast_msg = Some(if self.reduced_motion {
+                                "Reduced Motion enabled (instant snaps)".to_owned()
+                            } else {
+                                "Smooth spring transitions enabled".to_owned()
+                            });
+                        }
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                for &(keys, desc) in HOTKEY_BINDINGS {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{keys:<24}"))
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5)
+                                                .color(theme::ACCENT),
+                                        );
+                                        ui.label(RichText::new(desc).size(12.0).color(theme::INK));
+                                    });
+                                }
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("PROFILE & STORAGE (D: DRIVE)")
+                                .strong()
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Config: {}\nRecordings: {}",
+                                StudioConfig::default_path().display(),
+                                self.recordings_dir.display()
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Save Profile Now").clicked() {
+                                match self.save_studio_config() {
+                                    Ok(()) => {
+                                        toast_msg =
+                                            Some("Saved studio profile to D: drive".to_owned());
+                                    }
+                                    Err(err) => {
+                                        toast_msg = Some(format!("Save error: {err}"));
+                                    }
+                                }
+                            }
+                            if ui.button("Open Recordings Folder").clicked() {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(&self.recordings_dir)
+                                    .spawn();
+                            }
+                        });
+                    }
+                }
+            });
+
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+        self.show_settings_modal = open;
+    }
+
+    /// Clean popup confirmation dialog explaining TikFinity external performance impact before connecting.
+    pub(super) fn draw_tikfinity_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_tikfinity_confirm_modal {
+            return;
+        }
+
+        let mut confirm = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Window::new("TikTok Live — Performance Notice")
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(430.0, 180.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 20.0);
+                    ui.label(
+                        RichText::new("External TikFinity Relay Required")
+                            .strong()
+                            .size(13.5)
+                            .color(theme::WARN),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "TikTok does not offer a public chat API, so VantaCast connects to TikFinity running locally (~150–300 MB RAM, ~1% CPU).\n\nFor ~0 ms in-game input delay: keep TikFinity minimized to the tray with Hardware Acceleration OFF and TikFinity overlays disabled.",
+                        )
+                        .size(12.0)
+                        .color(theme::INK),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Confirm & Connect")
+                                        .strong()
+                                        .color(theme::INK_ON_WHITE),
+                                )
+                                .fill(theme::ACCENT),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if confirm {
+            self.show_tikfinity_confirm_modal = false;
+            if self.tiktok_bridge_draft.trim().is_empty() {
+                self.tiktok_bridge_draft = DEFAULT_TIKFINITY_WS_URL.to_owned();
+            }
+            match self
+                .chat_manager
+                .connect_tiktok_relay(&self.tiktok_bridge_draft)
+            {
+                Ok(()) => self.toast("Linking to TikFinity on local WebSocket..."),
+                Err(err) => self.toast(err.to_string()),
+            }
+        } else if cancel {
+            self.show_tikfinity_confirm_modal = false;
+        }
+    }
+
+}

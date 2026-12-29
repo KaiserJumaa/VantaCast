@@ -117,6 +117,25 @@ pub enum ChatEvent {
     },
 }
 
+/// Lightweight event sender that sets an atomic flag on real viewer messages/alerts
+/// so the UI can sleep at pure 0.00 Hz SwapChain Presents behind fullscreen games until needed.
+#[derive(Clone)]
+pub(crate) struct ChatEventSender {
+    tx: Sender<ChatEvent>,
+    pending: Arc<AtomicBool>,
+}
+
+impl ChatEventSender {
+    pub(crate) fn send(&self, ev: ChatEvent) -> Result<(), mpsc::SendError<ChatEvent>> {
+        let should_wake = matches!(ev, ChatEvent::Message(_) | ChatEvent::Activity(_));
+        let res = self.tx.send(ev);
+        if res.is_ok() && should_wake {
+            self.pending.store(true, Ordering::Release);
+        }
+        res
+    }
+}
+
 struct WorkerSlot {
     stop_flag: Arc<AtomicBool>,
     handle: JoinHandle<()>,
@@ -124,8 +143,9 @@ struct WorkerSlot {
 
 /// Coordinates independent Twitch, TikTok (TikFinity), YouTube, and Kick chat connectors.
 pub struct UnifiedChatManager {
-    event_tx: Sender<ChatEvent>,
+    event_tx: ChatEventSender,
     event_rx: Receiver<ChatEvent>,
+    pending_events: Arc<AtomicBool>,
     twitch_status: Arc<Mutex<PlatformConnectionState>>,
     tiktok_status: Arc<Mutex<PlatformConnectionState>>,
     youtube_status: Arc<Mutex<PlatformConnectionState>>,
@@ -146,10 +166,16 @@ impl Default for UnifiedChatManager {
 
 impl UnifiedChatManager {
     pub fn new() -> Self {
-        let (event_tx, event_rx) = mpsc::channel();
+        let (tx, event_rx) = mpsc::channel();
+        let pending_events = Arc::new(AtomicBool::new(false));
+        let event_tx = ChatEventSender {
+            tx,
+            pending: Arc::clone(&pending_events),
+        };
         Self {
             event_tx,
             event_rx,
+            pending_events,
             twitch_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             tiktok_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             youtube_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
@@ -328,7 +354,14 @@ impl UnifiedChatManager {
         });
     }
 
+    /// Shared atomic flag set ONLY when a real chat message or viewer interaction arrives
+    /// (enables pure 0.00 Hz SwapChain sleep behind games with instant event-driven wakeup!).
+    pub fn pending_events_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pending_events)
+    }
+
     pub fn drain_events(&self) -> Vec<ChatEvent> {
+        self.pending_events.store(false, Ordering::Release);
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             out.push(ev);
@@ -384,7 +417,7 @@ impl Drop for UnifiedChatManager {
 
 pub(crate) fn set_status(
     slot: &Arc<Mutex<PlatformConnectionState>>,
-    tx: &Sender<ChatEvent>,
+    tx: &ChatEventSender,
     platform: ChatPlatform,
     state: PlatformConnectionState,
 ) {

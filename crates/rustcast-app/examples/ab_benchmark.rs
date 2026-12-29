@@ -423,7 +423,8 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
     });
     thread::sleep(Duration::from_millis(400));
 
-    // 2. VANTACAST ZERO-COPY GPU-DIRECT ON (1080p60 @ 8 Mbps + WGC + VPE Overlay + WASAPI AAC)
+    // 2. VANTACAST ZERO-COPY GPU-DIRECT ON (Single-Device DXGI Dup -> VPE + Overlay -> NVENC + WASAPI AAC)
+    //    Matches production Auto-Gaming Mode: WGC monitor capture is completely suspended in-game (0 WGC overhead!).
     let clock = MasterClock::new();
     let mixer = AudioMixer::start(clock).ok();
     let (sink_id, audio_rx) = match &mixer {
@@ -434,10 +435,6 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
         }
         None => (None, None),
     };
-    let (producer, consumer) = LatestFrameMailbox::new();
-    consumer.set_preview_paused(true); // Tabbed into Valorant -> 0 MB/s CPU staging!
-    consumer.set_min_interval_ms(15);
-    let cap = CaptureSession::start_monitor(0, producer).expect("monitor 0 capture");
 
     let mut cfg = Mp4EncoderConfig::high_quality(1920, 1080, 60);
     cfg.video_bitrate_bps = 8_000_000;
@@ -448,7 +445,7 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
         rgba: vec![220u8; 520 * 160 * 4],
     };
     let scene = GpuDirectSceneState {
-        primary_capture: Some(consumer.clone()),
+        primary_capture: None,
         dxgi_monitor_index: Some(0),
         privacy_shield_enabled: false,
         privacy_shield_allowed: Vec::new(),
@@ -477,19 +474,16 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
 
     let gpu_on = harness.measure("2. GPU-DIRECT ON (Zero-Copy)", passes, cpu_work_us, warmup, run_dur, || {
         let st = gpu_sess.stats();
-        let cpu_staged = if consumer.take_latest().is_some() { 1 } else { 0 };
         let t = st.targets.first();
         format!(
-            "{} | enc_frames={} drop={} kbps={:.0} cpu_staging_copies={}",
+            "{} | enc_frames={} drop={} kbps={:.0} wgc_sessions=0",
             st.encoder_name,
             st.encoded_video_frames,
             st.dropped_encoder_frames,
             t.map(|x| x.bitrate_kbps).unwrap_or(0.0),
-            cpu_staged
         )
     });
     gpu_sess.stop();
-    cap.stop();
     if let (Some(id), Some(m)) = (sink_id, &mixer) {
         m.detach_sink(id);
     }

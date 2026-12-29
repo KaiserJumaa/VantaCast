@@ -12,7 +12,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -274,7 +273,7 @@ fn winhttp_get(host: &str, path: &str) -> Result<(u32, String), String> {
 
 pub(crate) fn spawn_kick_worker(
     channel: String,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, ChatError> {
@@ -288,7 +287,7 @@ pub(crate) fn spawn_kick_worker(
 
 fn run_kick_loop(
     channel: String,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) {

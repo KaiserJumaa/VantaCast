@@ -11,7 +11,7 @@ use crate::{
 };
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -248,7 +248,7 @@ pub(crate) fn spawn_twitch_worker(
     channel: String,
     username: Option<String>,
     oauth_token: Option<String>,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     outbound_rx: Receiver<String>,
     stop_flag: Arc<AtomicBool>,
@@ -273,7 +273,7 @@ fn run_twitch_loop(
     channel: String,
     username: Option<String>,
     oauth_token: Option<String>,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     outbound_rx: Receiver<String>,
     stop_flag: Arc<AtomicBool>,

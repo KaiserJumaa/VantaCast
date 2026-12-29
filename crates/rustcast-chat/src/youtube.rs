@@ -8,7 +8,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -292,7 +291,7 @@ fn extract_yt_badges(badges_val: Option<&Value>) -> Vec<ChatBadge> {
 pub(crate) fn spawn_youtube_worker(
     display_label: String,
     target: YouTubeTarget,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, ChatError> {
@@ -307,7 +306,7 @@ pub(crate) fn spawn_youtube_worker(
 fn run_youtube_loop(
     display_label: String,
     target: YouTubeTarget,
-    event_tx: Sender<ChatEvent>,
+    event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
     stop_flag: Arc<AtomicBool>,
 ) {
