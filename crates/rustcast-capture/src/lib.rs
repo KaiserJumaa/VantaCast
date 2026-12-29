@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::Graphics::Dxgi::IDXGIResource;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 use windows::core::Interface;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -176,6 +176,7 @@ struct MonitorCaptureHandler {
     shared_format: u32,
     shared_write_idx: usize,
     shared_seq: u64,
+    gpu_prio_set: bool,
     last_copy_at: Instant,
 }
 
@@ -306,6 +307,7 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             shared_format: 0,
             shared_write_idx: 0,
             shared_seq: 0,
+            gpu_prio_set: false,
             last_copy_at: now - Duration::from_secs(1),
         })
     }
@@ -338,6 +340,16 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
         }
 
         let device = frame.device();
+        if !self.gpu_prio_set {
+            self.gpu_prio_set = true;
+            // Lower WGC's D3D11 GPU scheduling priority to minimum (-7) so HAGS / NVIDIA
+            // never preempts Valorant's draw calls for VantaCast's capture copy!
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                unsafe {
+                    let _ = dxgi_dev.SetGPUThreadPriority(-7);
+                }
+            }
+        }
         let context = frame.device_context();
         let src_desc = *frame.desc();
         let copy_w = width.min(src_desc.Width);

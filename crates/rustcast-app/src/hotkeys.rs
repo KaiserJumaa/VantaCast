@@ -67,7 +67,10 @@ pub struct GlobalHotkeyListener {
 }
 
 impl GlobalHotkeyListener {
-    pub fn start(initially_enabled: bool) -> Self {
+    pub fn start_with_wake(
+        initially_enabled: bool,
+        on_hotkey: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let enabled = Arc::new(AtomicBool::new(initially_enabled));
         let thread_id = Arc::new(AtomicU32::new(0));
@@ -105,6 +108,9 @@ impl GlobalHotkeyListener {
                             && let Some(action) = HotkeyAction::from_id(msg.wParam.0 as i32)
                         {
                             let _ = tx.send(action);
+                            if let Some(wake) = &on_hotkey {
+                                wake();
+                            }
                         }
                     }
 

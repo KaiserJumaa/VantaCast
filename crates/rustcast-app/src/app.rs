@@ -241,6 +241,10 @@ pub struct RustCastApp {
     auto_gaming_mode: bool,
     app_is_foreground: bool,
     last_fg_check: Instant,
+    /// Shared flag telling the pure-Win32 watcher thread that UI repaints are sleeping at 0.00 Hz.
+    bg_zero_hz_sleep: Arc<AtomicBool>,
+    bg_watcher_stop: Arc<AtomicBool>,
+    bg_watcher_handle: Option<thread::JoinHandle<()>>,
     show_creator_rail: bool,
 
     // OBS-style Scenes & Layers
@@ -733,7 +737,13 @@ impl RustCastApp {
             next_target_id,
             show_settings_modal: false,
             settings_tab: SettingsTab::MultiStream,
-            hotkeys: GlobalHotkeyListener::start(hotkeys_enabled),
+            hotkeys: {
+                let wake_ctx = cc.egui_ctx.clone();
+                GlobalHotkeyListener::start_with_wake(
+                    hotkeys_enabled,
+                    Some(Arc::new(move || wake_ctx.request_repaint())),
+                )
+            },
             auto_connect_chat,
             ram_mb: current_process_ram_mb(),
             last_ram_tick: Instant::now(),
@@ -745,6 +755,9 @@ impl RustCastApp {
             auto_gaming_mode,
             app_is_foreground: true,
             last_fg_check: Instant::now(),
+            bg_zero_hz_sleep: Arc::new(AtomicBool::new(false)),
+            bg_watcher_stop: Arc::new(AtomicBool::new(false)),
+            bg_watcher_handle: None,
             show_creator_rail,
             undo_history: UndoHistory::new(StudioSnapshot {
                 scenes: scenes.clone(),
@@ -897,6 +910,27 @@ impl RustCastApp {
         // Reload saved ImageOverlay textures & start saved WebOverlay workers
         app.reload_saved_static_layers();
         app.sync_scene_web_overlays();
+
+        // Pure-Win32 0%-GPU foreground watcher: lets VantaCast drop to TRUE 0.00 Hz SwapChain
+        // Presents while tabbed into Valorant, and wakes the UI immediately on Alt-Tab back!
+        {
+            let sleep_flag = Arc::clone(&app.bg_zero_hz_sleep);
+            let stop_flag = Arc::clone(&app.bg_watcher_stop);
+            let wake_ctx = cc.egui_ctx.clone();
+            app.bg_watcher_handle = thread::Builder::new()
+                .name("rustcast-bg-wake".to_owned())
+                .spawn(move || {
+                    set_current_thread_below_normal(true);
+                    while !stop_flag.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(160));
+                        if sleep_flag.load(Ordering::Acquire) && is_current_process_foreground() {
+                            sleep_flag.store(false, Ordering::Release);
+                            wake_ctx.request_repaint();
+                        }
+                    }
+                })
+                .ok();
+        }
 
         // Auto-connect saved chat channels on startup (including saved Twitch OAuth reply token!)
         if app.auto_connect_chat {
@@ -9156,6 +9190,17 @@ impl RustCastApp {
                             )
                             .wrap(),
                         );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Latency note: On 1 monitor, topmost floating overlays can force DWM composition and add input delay in competitive FPS games (especially if Windows MPO is disabled). Turn Chat HUD off for zero-delay matches.",
+                                )
+                                .size(10.5)
+                                .color(theme::WARN),
+                            )
+                            .wrap(),
+                        );
                         ui.add_space(8.0);
 
                         let mut cfg_dirty = false;
@@ -9948,6 +9993,7 @@ impl eframe::App for RustCastApp {
 
         // Frame-paced repaints: NEVER busy-spin uncapped on Mailbox/unlocked swapchains!
         if !eff_gaming {
+            self.bg_zero_hz_sleep.store(false, Ordering::Release);
             if self.is_capturing()
                 || self.is_output_active()
                 || self.dragging_layer
@@ -9960,6 +10006,7 @@ impl eframe::App for RustCastApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
         } else if need_wgpu_out || self.thumb_rx.is_some() || self.has_active_animations() {
+            self.bg_zero_hz_sleep.store(false, Ordering::Release);
             let wake_ms = if self.output_fps <= 30
                 && !self.has_active_animations()
                 && self.thumb_rx.is_none()
@@ -9970,11 +10017,18 @@ impl eframe::App for RustCastApp {
             };
             ui.ctx().request_repaint_after(Duration::from_millis(wake_ms));
         } else if !self.app_is_foreground {
-            // ZERO-INPUT-LAG BACKGROUND MODE (Zero-Copy GPU-Direct streaming or idle behind Valorant):
-            // Stop 60 Hz background SwapChain::Present() completely (wake only 2x/sec for chat/hotkeys)
-            // so Windows keeps Valorant in pure Hardware DirectFlip / MPO with 0.00 ms added DWM lag!
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            if self.chat_hud_cfg.enabled {
+                // Floating Chat HUD enabled: light 1 Hz chat sync tick only
+                self.bg_zero_hz_sleep.store(false, Ordering::Release);
+                ui.ctx().request_repaint_after(Duration::from_millis(1000));
+            } else {
+                // TRUE 0.00 Hz ZERO-PRESENT SLEEP BEHIND VALORANT:
+                // Literally ZERO wgpu SwapChain::Present() calls while in-game!
+                // Pure-Win32 `rustcast-bg-wake` + `GlobalHotkeyListener` wake UI on Alt-Tab or hotkey.
+                self.bg_zero_hz_sleep.store(true, Ordering::Release);
+            }
         } else {
+            self.bg_zero_hz_sleep.store(false, Ordering::Release);
             // Gaming Mode foreground idle: wake every 250ms only for hotkeys/chat (~0.0% CPU/GPU)
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -9983,6 +10037,10 @@ impl eframe::App for RustCastApp {
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        self.bg_watcher_stop.store(true, Ordering::Release);
+        if let Some(h) = self.bg_watcher_handle.take() {
+            let _ = h.join();
+        }
         let _ = self.save_studio_config();
         for (_, w) in self.web_overlay_workers.drain() {
             w.stop();

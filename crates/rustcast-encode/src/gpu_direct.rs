@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
@@ -200,6 +201,18 @@ impl GpuDirectH264Encoder {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        // Set lowest GPU hardware scheduling priority (-7) + frame latency 1 so Windows HAGS &
+        // NVIDIA's hardware scheduler ALWAYS prioritize Valorant's draw calls ahead of VantaCast!
+        if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+            unsafe {
+                let _ = dxgi_dev.SetGPUThreadPriority(-7);
+            }
+        }
+        if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {
+            unsafe {
+                let _ = dxgi_dev1.SetMaximumFrameLatency(1);
             }
         }
 
@@ -531,22 +544,26 @@ impl GpuDirectH264Encoder {
         let game_src = src_rect.to_win32();
         let game_dst = dest_rect.to_win32();
 
-        // Build stream array: stream 0 = game/display capture, streams 1..N = cached VRAM overlays
+        // Build stack-allocated stream array (0 heap allocs/frame): stream 0 = capture, 1..N = overlays
         let max_overlays = self.max_input_streams.saturating_sub(1).min(7);
-        let mut streams: Vec<D3D11_VIDEO_PROCESSOR_STREAM> = Vec::with_capacity(1 + max_overlays);
-        streams.push(D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(game_in_view.clone())),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        });
+        let mut streams = [const {
+            D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: windows::core::BOOL(0),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            }
+        }; 8];
+        streams[0].Enable = true.into();
+        streams[0].pInputSurface = std::mem::ManuallyDrop::new(Some(game_in_view.clone()));
+        let mut stream_count: usize = 1;
 
         unsafe {
             // Configure BT.709 RGB full-range input -> BT.709 studio NV12 output on hardware VPE
@@ -572,11 +589,11 @@ impl GpuDirectH264Encoder {
 
             // Attach visible overlays (e.g. Valorant Rank Overlay, images) with hardware alpha!
             for ov_spec in overlays.iter().take(max_overlays) {
-                if ov_spec.opacity <= 0.01 {
+                if ov_spec.opacity <= 0.01 || stream_count >= streams.len() {
                     continue;
                 }
                 if let Some(ov_tex) = self.overlays.get(&ov_spec.layer_id) {
-                    let s_idx = streams.len() as u32;
+                    let s_idx = stream_count as u32;
                     let ov_src = RECT {
                         left: 0,
                         top: 0,
@@ -604,34 +621,23 @@ impl GpuDirectH264Encoder {
                         true,
                         ov_spec.opacity.clamp(0.0, 1.0),
                     );
-                    streams.push(D3D11_VIDEO_PROCESSOR_STREAM {
-                        Enable: true.into(),
-                        OutputIndex: 0,
-                        InputFrameOrField: 0,
-                        PastFrames: 0,
-                        FutureFrames: 0,
-                        ppPastSurfaces: std::ptr::null_mut(),
-                        pInputSurface: std::mem::ManuallyDrop::new(Some(ov_tex.in_view.clone())),
-                        ppFutureSurfaces: std::ptr::null_mut(),
-                        ppPastSurfacesRight: std::ptr::null_mut(),
-                        pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-                        ppFutureSurfacesRight: std::ptr::null_mut(),
-                    });
+                    streams[stream_count].Enable = true.into();
+                    streams[stream_count].pInputSurface =
+                        std::mem::ManuallyDrop::new(Some(ov_tex.in_view.clone()));
+                    stream_count += 1;
                 }
             }
 
-            // Ensure ppFutureSurfacesRight on stream 0 is cleanly null
-            streams[0].ppFutureSurfacesRight = std::ptr::null_mut();
-
+            let active_streams = &mut streams[..stream_count];
             let blt_res = self.video_context.VideoProcessorBlt(
                 &self.vp,
                 &self.nv12_pool[slot_idx].out_view,
                 self.vpe_frames_encoded as u32,
-                &streams,
+                active_streams,
             );
 
             // Release ManuallyDrop input surface references cleanly (0 COM leaks!)
-            for st in &mut streams {
+            for st in active_streams.iter_mut() {
                 let _ = std::mem::ManuallyDrop::take(&mut st.pInputSurface);
                 let _ = std::mem::ManuallyDrop::take(&mut st.pInputSurfaceRight);
             }
