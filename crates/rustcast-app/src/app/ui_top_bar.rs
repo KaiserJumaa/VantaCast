@@ -26,13 +26,12 @@ impl RustCastApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
 
-                    // 1. Brand mark + ONE unified live status pill (never two stacked badges!)
-                    icons::draw(ui, IconKind::Bolt, 15.0, theme::ACCENT);
-                    ui.label(RichText::new("VantaCast").strong().size(14.5).color(theme::INK));
-
+                    // 1. Unified live/rec/preview status pill (the native window title bar already shows the VantaCast brand mark!)
+                    let mut has_status_pill = false;
                     if self.is_streaming() {
                         let (pill_text, pill_col) = self.build_stream_status_pill();
                         draw_status_pill(ui, &pill_text, pill_col);
+                        has_status_pill = true;
                     } else if let Some(rec) = &self.recording_session {
                         let secs_total = rec.stats().elapsed_secs as u32;
                         draw_status_pill(
@@ -40,16 +39,21 @@ impl RustCastApp {
                             &format!("REC {:02}:{:02}", secs_total / 60, secs_total % 60),
                             theme::LIVE,
                         );
+                        has_status_pill = true;
                     } else if self.is_capturing() {
                         draw_status_pill(ui, "PREVIEW", theme::OK);
+                        has_status_pill = true;
                     }
 
                     if let Some(rep) = &self.replay_session {
                         let secs = (rep.stats().elapsed_secs as u32).min(30);
                         draw_status_pill(ui, &format!("CLIP {}s", secs), theme::WARN);
+                        has_status_pill = true;
                     }
 
-                    ui.add_space(4.0);
+                    if has_status_pill {
+                        ui.add_space(4.0);
+                    }
 
                     // 2. Compact 16:9 / 9:16 screen switcher
                     let eff_mode = self.effective_viewport_mode();
