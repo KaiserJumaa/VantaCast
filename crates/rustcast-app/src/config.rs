@@ -4,7 +4,8 @@
 //! Keeps `D:\Projects\rustcast` automatically when running from the local dev workspace,
 //! and stores portable `config/studio.json` + `recordings/` next to `VantaCast.exe` on any other PC.
 
-use rustcast_audio::AudioDeviceKind;
+use rustcast_audio::{AlertSoundTone, AudioDeviceKind};
+use rustcast_chat::ActivityKind;
 use rustcast_core::{CanvasPreset, CanvasTarget, LandscapeResolution, Scene, VerticalResolution};
 use rustcast_output::{StreamPlatform, StreamTarget};
 use serde::{Deserialize, Serialize};
@@ -147,6 +148,89 @@ fn default_hud_font() -> i32 {
 
 fn default_hud_auto_hide_secs() -> u32 {
     60
+}
+
+fn default_alert_sound_volume() -> f32 {
+    0.65
+}
+
+/// Where alert sound effects are routed when a viewer follows, subs, gifts, or donates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AlertSoundRouting {
+    /// Plays to your headphones AND injects into stream audio (works with VoiceMeeter or muted desktop).
+    #[default]
+    HeadphonesAndStream,
+    /// Injects straight into stream audio only (zero distraction over Valorant footsteps).
+    StreamOnly,
+    /// Plays to your headphones only (use if your Desktop Audio track already captures system output).
+    HeadphonesOnly,
+}
+
+/// Per-user alert sound effect configuration (built-in chime by default, plus optional custom audio files).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AlertSoundConfig {
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default = "default_alert_sound_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub routing: AlertSoundRouting,
+    /// Default custom sound file for all alerts (empty = built-in VantaCast chime).
+    #[serde(default)]
+    pub default_sound_path: String,
+    /// Optional override for Follows & Raids (empty = uses Default sound).
+    #[serde(default)]
+    pub follow_sound_path: String,
+    /// Optional override for Subs & Gift Subs (empty = uses Default sound).
+    #[serde(default)]
+    pub sub_sound_path: String,
+    /// Optional override for Bits, Donations, and TikTok Gifts (empty = uses Default sound).
+    #[serde(default)]
+    pub gift_donation_sound_path: String,
+}
+
+impl Default for AlertSoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: default_alert_sound_volume(),
+            routing: AlertSoundRouting::HeadphonesAndStream,
+            default_sound_path: String::new(),
+            follow_sound_path: String::new(),
+            sub_sound_path: String::new(),
+            gift_donation_sound_path: String::new(),
+        }
+    }
+}
+
+impl AlertSoundConfig {
+    /// Resolves the custom audio file path for an alert event (specific override, then default).
+    pub fn custom_path_for(&self, kind: ActivityKind) -> Option<&str> {
+        let specific = match kind {
+            ActivityKind::Follow | ActivityKind::Raid => self.follow_sound_path.trim(),
+            ActivityKind::Sub | ActivityKind::GiftSub => self.sub_sound_path.trim(),
+            ActivityKind::Bits | ActivityKind::TikTokGift | ActivityKind::TikTokLike => {
+                self.gift_donation_sound_path.trim()
+            }
+            ActivityKind::System => "",
+        };
+        if !specific.is_empty() {
+            return Some(specific);
+        }
+        let def = self.default_sound_path.trim();
+        (!def.is_empty()).then_some(def)
+    }
+
+    pub fn default_tone_for(kind: ActivityKind) -> AlertSoundTone {
+        match kind {
+            ActivityKind::Follow | ActivityKind::Raid => AlertSoundTone::Follow,
+            ActivityKind::Sub | ActivityKind::GiftSub => AlertSoundTone::Sub,
+            ActivityKind::Bits | ActivityKind::TikTokGift | ActivityKind::TikTokLike => {
+                AlertSoundTone::GiftOrDonation
+            }
+            ActivityKind::System => AlertSoundTone::Default,
+        }
+    }
 }
 
 /// Legacy fallback anchor corner for the 1-monitor Chat HUD when `pos_x`/`pos_y` are unset.
@@ -347,6 +431,8 @@ pub struct StudioConfig {
     pub privacy_shield_allowed: Vec<String>,
     #[serde(default = "default_true_flag")]
     pub on_stream_alerts: bool,
+    #[serde(default)]
+    pub alert_sound: AlertSoundConfig,
 }
 
 impl StudioConfig {
@@ -467,6 +553,15 @@ mod tests {
             privacy_shield_game: "VALORANT".to_owned(),
             privacy_shield_allowed: vec!["VALORANT".to_owned(), "Discord".to_owned()],
             on_stream_alerts: true,
+            alert_sound: AlertSoundConfig {
+                enabled: true,
+                volume: 0.72,
+                routing: AlertSoundRouting::StreamOnly,
+                default_sound_path: "D:\\sounds\\alert.mp3".to_owned(),
+                follow_sound_path: String::new(),
+                sub_sound_path: "D:\\sounds\\sub.wav".to_owned(),
+                gift_donation_sound_path: String::new(),
+            },
         };
 
         let tmp = std::env::temp_dir().join("rustcast_config_test.json");

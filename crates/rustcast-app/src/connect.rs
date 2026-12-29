@@ -168,6 +168,42 @@ pub fn is_supported_image_path(path: &std::path::Path) -> bool {
     )
 }
 
+/// Opens the native Windows File Explorer picker filtered to Windows Media Foundation
+/// supported alert sound formats (`WAV`, `MP3`, `M4A`, `FLAC`, `AAC`, `WMA`).
+pub fn pick_audio_file_dialog() -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let filter_utf16: Vec<u16> =
+        "Alert Sounds (*.wav;*.mp3;*.m4a;*.flac;*.aac;*.wma)\0*.wav;*.mp3;*.m4a;*.flac;*.aac;*.wma\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title_utf16: Vec<u16> = "Choose Alert Sound Effect\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter_utf16.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_utf16.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..nul_pos]).trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
 /// Normalizes a pasted Twitch Access Token (e.g. from twitchtokengenerator.com) to `oauth:<token>`.
 pub fn normalize_twitch_oauth_token(raw: &str) -> Option<String> {
     let cleaned = sanitize_pasted_secret(raw)?;

@@ -53,6 +53,22 @@ impl RustCastApp {
                             self.trigger_test_viewer_alert();
                         }
 
+                        let sfx_on = self.alert_sound_cfg.enabled;
+                        let sfx_resp = widgets::filter_pill(
+                            ui,
+                            if sfx_on { "Sound" } else { "Muted" },
+                            sfx_on || self.show_alert_sound_popover,
+                            if sfx_on { theme::OK } else { theme::ACCENT },
+                        )
+                        .on_hover_text(
+                            "Configure alert sound effects (built-in chime or custom .wav/.mp3 per alert, 0% GPU cost)",
+                        );
+                        if sfx_resp.clicked() {
+                            self.alert_sound_popover_anchor =
+                                Pos2::new(sfx_resp.rect.left() - 220.0, sfx_resp.rect.bottom() + 6.0);
+                            self.show_alert_sound_popover = !self.show_alert_sound_popover;
+                        }
+
                         let alerts_on = self.alert_queue.is_enabled();
                         let toggle_lbl = if alerts_on { "Overlay: On" } else { "Feed Only" };
                         if widgets::filter_pill(ui, toggle_lbl, alerts_on, theme::OK)

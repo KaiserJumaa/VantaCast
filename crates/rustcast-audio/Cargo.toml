@@ -10,3 +10,8 @@ rustcast-core = { path = "../rustcast-core" }
 thiserror.workspace = true
 tracing.workspace = true
 wasapi.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

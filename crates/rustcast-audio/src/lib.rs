@@ -3,11 +3,16 @@
 
 pub mod dsp;
 pub mod mixer;
+pub mod sound_fx;
 
 pub use dsp::{NoiseGate, db_to_linear, soft_clip_f32};
 pub use mixer::{
     AudioMixer, MIXER_CHANNELS, MIXER_FRAME_COUNT, MIXER_PACKET_SAMPLES, MIXER_SAMPLE_RATE,
     mix_frame_buffers,
+};
+pub use sound_fx::{
+    AlertSoundTone, decode_audio_file_to_48k_stereo, play_pcm_on_default_output,
+    synthesize_default_chime,
 };
 
 use ringbuf::HeapProd;

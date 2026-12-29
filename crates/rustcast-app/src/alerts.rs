@@ -98,8 +98,11 @@ struct ActiveAlert {
 /// Actions returned by [`StreamAlertQueue::tick`] so the app uploads/removes VRAM only on state edges.
 pub enum AlertTickUpdate {
     None,
-    /// Newly activated alert: upload RGBA once to GPU-Direct VPE VRAM + wgpu preview.
-    Activated(GpuOverlayUpload),
+    /// Newly activated alert: upload RGBA once to GPU-Direct VPE VRAM + wgpu preview + play alert SFX.
+    Activated {
+        kind: ActivityKind,
+        upload: GpuOverlayUpload,
+    },
     /// Opacity changed cleanly during fade-in/out (update VPE alpha float only — 0 byte upload).
     OpacityChanged,
     /// Queue emptied: remove `ALERT_OVERLAY_LAYER_ID` from VRAM cleanly.
@@ -174,7 +177,10 @@ impl StreamAlertQueue {
                         upload: upload.clone(),
                     });
                     self.last_opacity = alert_opacity_at(0.0);
-                    return AlertTickUpdate::Activated(upload);
+                    return AlertTickUpdate::Activated {
+                        kind: next_ev.kind,
+                        upload,
+                    };
                 }
                 return AlertTickUpdate::Cleared;
             }
@@ -193,7 +199,10 @@ impl StreamAlertQueue {
                 upload: upload.clone(),
             });
             self.last_opacity = alert_opacity_at(0.05);
-            return AlertTickUpdate::Activated(upload);
+            return AlertTickUpdate::Activated {
+                kind: next_ev.kind,
+                upload,
+            };
         }
 
         AlertTickUpdate::None
@@ -477,7 +486,7 @@ mod tests {
         q.enqueue(sample_event(ActivityKind::Follow));
         let now = Instant::now();
         match q.tick(now) {
-            AlertTickUpdate::Activated(up) => {
+            AlertTickUpdate::Activated { upload: up, .. } => {
                 assert_eq!(up.layer_id, ALERT_OVERLAY_LAYER_ID);
                 assert_eq!(up.width, ALERT_BANNER_W);
                 assert_eq!(up.height, ALERT_BANNER_H);

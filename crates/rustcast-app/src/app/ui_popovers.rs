@@ -1,11 +1,12 @@
 //! Anchored studio popovers: Display & Output Resolution/FPS, Precision Framing/Crop, and 1-Monitor Chat HUD.
 
-use super::{RustCastApp, ViewportMode};
+use super::{AlertSoundSlot, RustCastApp, ViewportMode};
+use crate::config::AlertSoundRouting;
 use crate::icons::IconKind;
 use crate::theme;
 use crate::widgets::{self, StudioButtonStyle};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
-use rustcast_chat::{ChatBadge, ChatPlatform, UnifiedChatMessage};
+use rustcast_chat::{ActivityKind, ChatBadge, ChatPlatform, UnifiedChatMessage};
 use rustcast_core::{CanvasTarget, LandscapeResolution, LayerFitMode, LayerKind, VerticalResolution};
 
 impl RustCastApp {
@@ -1067,4 +1068,304 @@ impl RustCastApp {
         }
     }
 
+    /// Zero-GPU native Alert Sound Effects popover: built-in chime + optional custom `.wav`/`.mp3`
+    /// default sound and per-event overrides (Follows, Subs, Gifts/Donations).
+    pub(super) fn draw_alert_sound_popover(&mut self, ctx: &egui::Context) {
+        if !self.show_alert_sound_popover {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_alert_sound_popover = false;
+            return;
+        }
+
+        let vp = ctx.content_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("alert_sound_popover_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(vp.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vp.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 95));
+                if resp.clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            self.show_alert_sound_popover = false;
+            return;
+        }
+
+        let pop_w = 370.0f32.min(vp.width() - 24.0);
+        let pos_x = self
+            .alert_sound_popover_anchor
+            .x
+            .clamp(vp.left() + 12.0, (vp.right() - pop_w - 12.0).max(vp.left() + 12.0));
+        let pos_y = self
+            .alert_sound_popover_anchor
+            .y
+            .clamp(vp.top() + 44.0, (vp.bottom() - 360.0).max(vp.top() + 44.0));
+
+        let mut cfg_dirty = false;
+        let mut pick_slot: Option<AlertSoundSlot> = None;
+        let mut preview_kind: Option<ActivityKind> = None;
+
+        egui::Area::new(egui::Id::unique("alert_sound_popover_card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(pos_x, pos_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::LINE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 28.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Alert Sound Effects")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        self.show_alert_sound_popover = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Native zero-GPU alert audio (.wav, .mp3, .m4a, .flac). Uses the built-in chime unless you pick a custom sound.",
+                            )
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                        ui.add_space(8.0);
+
+                        // Master Enable + Volume
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.alert_sound_cfg.enabled, "Enable Alert Sounds")
+                                .changed()
+                            {
+                                cfg_dirty = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}%",
+                                            (self.alert_sound_cfg.volume * 100.0).round() as u32
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::INK),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.alert_sound_cfg.volume,
+                                                0.0..=1.0,
+                                            )
+                                            .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        cfg_dirty = true;
+                                    }
+                                    ui.label(RichText::new("Vol").size(11.0).color(theme::MUTED));
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        // Audio Routing (Stream Only keeps Valorant footsteps 100% clean!)
+                        ui.label(
+                            RichText::new("AUDIO OUTPUT ROUTE")
+                                .strong()
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                            for &(label, route, tip) in &[
+                                (
+                                    "Headphones + Stream",
+                                    AlertSoundRouting::HeadphonesAndStream,
+                                    "Hear alerts on your headphones and mix directly into stream audio",
+                                ),
+                                (
+                                    "Stream Only",
+                                    AlertSoundRouting::StreamOnly,
+                                    "Viewers hear alert sounds while your in-game footsteps stay undisturbed",
+                                ),
+                                (
+                                    "Headphones Only",
+                                    AlertSoundRouting::HeadphonesOnly,
+                                    "Plays on your headphones only (Desktop Audio loopback carries it to stream with zero echo)",
+                                ),
+                            ] {
+                                if widgets::filter_pill(
+                                    ui,
+                                    label,
+                                    self.alert_sound_cfg.routing == route,
+                                    theme::ACCENT,
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                                {
+                                    self.alert_sound_cfg.routing = route;
+                                    cfg_dirty = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Helper to render one sound slot row
+                        let mut draw_slot = |ui: &mut egui::Ui,
+                                             title: &str,
+                                             empty_lbl: &str,
+                                             slot: AlertSoundSlot,
+                                             kind: ActivityKind,
+                                             path_val: &mut String| {
+                            let file_label = if path_val.trim().is_empty() {
+                                empty_lbl.to_owned()
+                            } else {
+                                std::path::Path::new(path_val.trim())
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(path_val.trim())
+                                    .to_owned()
+                            };
+                            let has_custom = !path_val.trim().is_empty();
+                            egui::Frame::new()
+                                .fill(theme::ELEVATED)
+                                .stroke(Stroke::new(1.0, theme::LINE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(title)
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(theme::INK),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(file_label)
+                                                        .size(10.5)
+                                                        .color(if has_custom {
+                                                            theme::OK
+                                                        } else {
+                                                            theme::MUTED
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if has_custom && ui.small_button("Reset").clicked() {
+                                                    path_val.clear();
+                                                    cfg_dirty = true;
+                                                }
+                                                if ui.small_button("Play").clicked() {
+                                                    preview_kind = Some(kind);
+                                                }
+                                                if ui.small_button("Browse").clicked() {
+                                                    pick_slot = Some(slot);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        };
+
+                        let mut def_path = self.alert_sound_cfg.default_sound_path.clone();
+                        let mut fol_path = self.alert_sound_cfg.follow_sound_path.clone();
+                        let mut sub_path = self.alert_sound_cfg.sub_sound_path.clone();
+                        let mut gift_path = self.alert_sound_cfg.gift_donation_sound_path.clone();
+
+                        draw_slot(
+                            ui,
+                            "Default Alert Sound (All Events)",
+                            "Built-in VantaCast Chime",
+                            AlertSoundSlot::Default,
+                            ActivityKind::Follow,
+                            &mut def_path,
+                        );
+                        ui.label(
+                            RichText::new("OPTIONAL PER-EVENT OVERRIDES")
+                                .strong()
+                                .size(10.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(3.0);
+                        draw_slot(
+                            ui,
+                            "Follows & Raids",
+                            "Using Default",
+                            AlertSoundSlot::Follow,
+                            ActivityKind::Follow,
+                            &mut fol_path,
+                        );
+                        draw_slot(
+                            ui,
+                            "Subs & Gift Subs",
+                            "Using Default",
+                            AlertSoundSlot::Sub,
+                            ActivityKind::Sub,
+                            &mut sub_path,
+                        );
+                        draw_slot(
+                            ui,
+                            "Gifts, Bits & Donations",
+                            "Using Default",
+                            AlertSoundSlot::GiftDonation,
+                            ActivityKind::Bits,
+                            &mut gift_path,
+                        );
+
+                        if def_path != self.alert_sound_cfg.default_sound_path {
+                            self.alert_sound_cfg.default_sound_path = def_path;
+                        }
+                        if fol_path != self.alert_sound_cfg.follow_sound_path {
+                            self.alert_sound_cfg.follow_sound_path = fol_path;
+                        }
+                        if sub_path != self.alert_sound_cfg.sub_sound_path {
+                            self.alert_sound_cfg.sub_sound_path = sub_path;
+                        }
+                        if gift_path != self.alert_sound_cfg.gift_donation_sound_path {
+                            self.alert_sound_cfg.gift_donation_sound_path = gift_path;
+                        }
+                    });
+            });
+
+        if cfg_dirty {
+            let _ = self.save_studio_config();
+        }
+        if let Some(slot) = pick_slot {
+            self.open_alert_sound_picker(slot);
+        }
+        if let Some(kind) = preview_kind {
+            self.play_alert_sound_for(kind, true);
+        }
+    }
 }

@@ -84,6 +84,14 @@ impl Drop for ActiveTrackState {
 
 type AudioSinkList = Arc<Mutex<Vec<(u64, SyncSender<MixedAudioPacket>)>>>;
 
+struct OneShotClip {
+    samples: Arc<[f32]>,
+    pos: usize,
+    gain: f32,
+}
+
+type OneShotList = Arc<Mutex<Vec<OneShotClip>>>;
+
 /// Real-time 48 kHz stereo mixer combining all desktop loopback & microphone tracks
 /// via lock-free SPSC ring buffers onto a single synchronized [`MasterClock`].
 pub struct AudioMixer {
@@ -92,6 +100,8 @@ pub struct AudioMixer {
     master_peak_bits: Arc<AtomicU32>,
     packet_sinks: AudioSinkList,
     active_sink_count: Arc<AtomicUsize>,
+    oneshots: OneShotList,
+    active_oneshot_count: Arc<AtomicUsize>,
     next_sink_id: AtomicU64,
     stop_flag: Arc<AtomicBool>,
     mixer_thread: Option<JoinHandle<()>>,
@@ -106,18 +116,31 @@ impl AudioMixer {
         let master_peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let packet_sinks: AudioSinkList = Arc::new(Mutex::new(Vec::new()));
         let active_sink_count = Arc::new(AtomicUsize::new(0));
+        let oneshots: OneShotList = Arc::new(Mutex::new(Vec::new()));
+        let active_oneshot_count = Arc::new(AtomicUsize::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let tracks_bg = Arc::clone(&tracks);
         let peak_bg = Arc::clone(&master_peak_bits);
         let sinks_bg = Arc::clone(&packet_sinks);
         let sink_cnt_bg = Arc::clone(&active_sink_count);
+        let oneshots_bg = Arc::clone(&oneshots);
+        let oneshot_cnt_bg = Arc::clone(&active_oneshot_count);
         let stop_bg = Arc::clone(&stop_flag);
 
         let mixer_thread = thread::Builder::new()
             .name("rustcast-audio-mixer".to_owned())
             .spawn(move || {
-                run_mixer_loop(clock, tracks_bg, peak_bg, sinks_bg, sink_cnt_bg, stop_bg);
+                run_mixer_loop(
+                    clock,
+                    tracks_bg,
+                    peak_bg,
+                    sinks_bg,
+                    sink_cnt_bg,
+                    oneshots_bg,
+                    oneshot_cnt_bg,
+                    stop_bg,
+                );
             })
             .map_err(|e| AudioError::InitFailed(e.to_string()))?;
 
@@ -127,6 +150,8 @@ impl AudioMixer {
             master_peak_bits,
             packet_sinks,
             active_sink_count,
+            oneshots,
+            active_oneshot_count,
             next_sink_id: AtomicU64::new(1),
             stop_flag,
             mixer_thread: Some(mixer_thread),
@@ -262,6 +287,25 @@ impl AudioMixer {
         sinks.retain(|(id, _)| *id != sink_id);
         self.active_sink_count.store(sinks.len(), Ordering::Release);
     }
+
+    /// Injects a one-shot 48 kHz stereo `f32` sound effect (e.g. Follow/Sub/Donation alert sound)
+    /// directly into the master stream mix with zero idle lock overhead.
+    pub fn play_oneshot(&self, samples: Arc<[f32]>, gain: f32) {
+        let gain = gain.clamp(0.0, 1.5);
+        if samples.is_empty() || gain <= 0.001 {
+            return;
+        }
+        let mut clips = self.oneshots.lock().unwrap_or_else(|e| e.into_inner());
+        if clips.len() >= 4 {
+            clips.remove(0);
+        }
+        clips.push(OneShotClip {
+            samples,
+            pos: 0,
+            gain,
+        });
+        self.active_oneshot_count.store(clips.len(), Ordering::Release);
+    }
 }
 
 impl Drop for AudioMixer {
@@ -278,12 +322,15 @@ impl Drop for AudioMixer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_mixer_loop(
     clock: MasterClock,
     tracks: Arc<Mutex<HashMap<u64, ActiveTrackState>>>,
     master_peak_bits: Arc<AtomicU32>,
     packet_sinks: AudioSinkList,
     active_sink_count: Arc<AtomicUsize>,
+    oneshots: OneShotList,
+    active_oneshot_count: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let tick = Duration::from_millis(20);
@@ -341,6 +388,24 @@ fn run_mixer_loop(
                     *dst += src * vol;
                 }
             }
+        }
+
+        // Mix any active one-shot alert sounds directly into stream master (0 locks when idle!)
+        if active_oneshot_count.load(Ordering::Acquire) > 0 {
+            let mut clips = oneshots.lock().unwrap_or_else(|e| e.into_inner());
+            for clip in clips.iter_mut() {
+                let rem = clip.samples.len().saturating_sub(clip.pos);
+                let take = rem.min(master_buf.len());
+                for (dst, &src) in master_buf[..take]
+                    .iter_mut()
+                    .zip(&clip.samples[clip.pos..clip.pos + take])
+                {
+                    *dst += src * clip.gain;
+                }
+                clip.pos += take;
+            }
+            clips.retain(|c| c.pos < c.samples.len());
+            active_oneshot_count.store(clips.len(), Ordering::Release);
         }
 
         let mut master_peak = 0.0f32;

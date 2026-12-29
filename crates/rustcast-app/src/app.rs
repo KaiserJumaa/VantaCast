@@ -20,8 +20,8 @@ use crate::alerts::{
 };
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
-    BroadcastInfo, ChatHudConfig, SavedAudioTrack, SavedStreamTarget, StudioConfig,
-    default_recordings_dir,
+    AlertSoundConfig, AlertSoundRouting, BroadcastInfo, ChatHudConfig, SavedAudioTrack,
+    SavedStreamTarget, StudioConfig, default_recordings_dir,
 };
 use crate::connect;
 use crate::history::{StudioSnapshot, UndoHistory};
@@ -40,8 +40,9 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::{RenderState, wgpu};
 use rustcast_audio::{
-    AudioDeviceInfo, AudioDeviceKind, AudioMixer, linear_to_meter_level, list_devices,
-    smooth_meter,
+    AudioDeviceInfo, AudioDeviceKind, AudioMixer, decode_audio_file_to_48k_stereo,
+    linear_to_meter_level, list_devices, play_pcm_on_default_output, smooth_meter,
+    synthesize_default_chime,
 };
 use rustcast_capture::{
     CaptureSession, ThumbnailImage, WindowTarget, capture_monitor_thumbnail,
@@ -102,6 +103,16 @@ enum SettingsTab {
     LiveChat,
     HotkeysStorage,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AlertSoundSlot {
+    Default,
+    Follow,
+    Sub,
+    GiftDonation,
+}
+
+type AlertSoundDecodeMsg = (String, Result<Arc<[f32]>, String>, bool, ActivityKind);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FastConnectTab {
@@ -364,6 +375,12 @@ pub struct RustCastApp {
     activity_filter: ActivityFilter,
     alert_queue: StreamAlertQueue,
     alert_preview_tex: Option<TextureHandle>,
+    alert_sound_cfg: AlertSoundConfig,
+    show_alert_sound_popover: bool,
+    alert_sound_popover_anchor: Pos2,
+    alert_sound_cache: HashMap<String, Arc<[f32]>>,
+    alert_sound_picker_rx: Option<Receiver<(AlertSoundSlot, Option<String>)>>,
+    alert_sound_decode_rx: Option<Receiver<AlertSoundDecodeMsg>>,
     test_alert_cycle: usize,
     chat_messages: Vec<UnifiedChatMessage>,
     chat_message_times: Vec<Instant>,
@@ -927,6 +944,15 @@ impl RustCastApp {
                     .unwrap_or(true),
             ),
             alert_preview_tex: None,
+            alert_sound_cfg: saved_cfg
+                .as_ref()
+                .map(|c| c.alert_sound.clone())
+                .unwrap_or_default(),
+            show_alert_sound_popover: false,
+            alert_sound_popover_anchor: Pos2::new(980.0, 96.0),
+            alert_sound_cache: HashMap::new(),
+            alert_sound_picker_rx: None,
+            alert_sound_decode_rx: None,
             test_alert_cycle: 0,
             chat_messages: vec![UnifiedChatMessage {
                 platform: ChatPlatform::System,
@@ -1124,6 +1150,7 @@ impl RustCastApp {
                 .unwrap_or_else(|| "VALORANT".to_owned()),
             privacy_shield_allowed: self.privacy_shield.allowed_sources.clone(),
             on_stream_alerts: self.alert_queue.is_enabled(),
+            alert_sound: self.alert_sound_cfg.clone(),
         };
         cfg.save_to(&StudioConfig::default_path())
     }
@@ -2136,10 +2163,152 @@ impl RustCastApp {
         self.sync_gpu_direct_streams();
     }
 
+    pub(super) fn open_alert_sound_picker(&mut self, slot: AlertSoundSlot) {
+        if self.alert_sound_picker_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.alert_sound_picker_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("vantacast-audio-picker".to_owned())
+            .spawn(move || {
+                let picked = connect::pick_audio_file_dialog();
+                let _ = tx.send((slot, picked));
+            });
+    }
+
+    pub(super) fn play_alert_sound_for(&mut self, kind: ActivityKind, force_play: bool) {
+        if (!force_play && !self.alert_sound_cfg.enabled)
+            || self.alert_sound_cfg.volume <= 0.001
+        {
+            return;
+        }
+        if let Some(path) = self.alert_sound_cfg.custom_path_for(kind).map(str::to_owned) {
+            if let Some(pcm) = self.alert_sound_cache.get(&path) {
+                self.dispatch_alert_pcm(Arc::clone(pcm));
+                return;
+            }
+            // Decode custom .mp3/.wav on a short-lived background thread so gameplay/UI never hitches
+            let (tx, rx) = mpsc::channel();
+            self.alert_sound_decode_rx = Some(rx);
+            let _ = thread::Builder::new()
+                .name("vantacast-sfx-decode".to_owned())
+                .spawn(move || {
+                    let res = decode_audio_file_to_48k_stereo(std::path::Path::new(&path))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send((path, res, true, kind));
+                });
+            return;
+        }
+        let pcm = self.cached_default_chime(kind);
+        self.dispatch_alert_pcm(pcm);
+    }
+
+    fn cached_default_chime(&mut self, kind: ActivityKind) -> Arc<[f32]> {
+        let tone = AlertSoundConfig::default_tone_for(kind);
+        let key = format!("__builtin_{tone:?}");
+        if let Some(pcm) = self.alert_sound_cache.get(&key) {
+            return Arc::clone(pcm);
+        }
+        let pcm = synthesize_default_chime(tone);
+        self.alert_sound_cache.insert(key, Arc::clone(&pcm));
+        pcm
+    }
+
+    fn dispatch_alert_pcm(&self, pcm: Arc<[f32]>) {
+        let vol = self.alert_sound_cfg.volume.clamp(0.0, 1.5);
+        match self.alert_sound_cfg.routing {
+            AlertSoundRouting::HeadphonesAndStream => {
+                play_pcm_on_default_output(Arc::clone(&pcm), vol);
+                if let Some(mixer) = &self.audio_mixer {
+                    mixer.play_oneshot(pcm, vol);
+                }
+            }
+            AlertSoundRouting::StreamOnly => {
+                if let Some(mixer) = &self.audio_mixer {
+                    mixer.play_oneshot(pcm, vol);
+                }
+            }
+            AlertSoundRouting::HeadphonesOnly => {
+                play_pcm_on_default_output(pcm, vol);
+            }
+        }
+    }
+
+    fn drain_alert_sound_workers(&mut self) {
+        if let Some(rx) = &self.alert_sound_picker_rx {
+            match rx.try_recv() {
+                Ok((slot, picked)) => {
+                    self.alert_sound_picker_rx = None;
+                    if let Some(path) = picked {
+                        let preview_kind = match slot {
+                            AlertSoundSlot::Default => {
+                                self.alert_sound_cfg.default_sound_path = path.clone();
+                                ActivityKind::Follow
+                            }
+                            AlertSoundSlot::Follow => {
+                                self.alert_sound_cfg.follow_sound_path = path.clone();
+                                ActivityKind::Follow
+                            }
+                            AlertSoundSlot::Sub => {
+                                self.alert_sound_cfg.sub_sound_path = path.clone();
+                                ActivityKind::Sub
+                            }
+                            AlertSoundSlot::GiftDonation => {
+                                self.alert_sound_cfg.gift_donation_sound_path = path.clone();
+                                ActivityKind::Bits
+                            }
+                        };
+                        self.alert_sound_cache.remove(&path);
+                        let _ = self.save_studio_config();
+                        let fname = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&path)
+                            .to_owned();
+                        self.toast(format!("Alert sound set to {fname}"));
+                        self.play_alert_sound_for(preview_kind, true);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.alert_sound_picker_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.alert_sound_decode_rx {
+            match rx.try_recv() {
+                Ok((path, res, should_play, fallback_kind)) => {
+                    self.alert_sound_decode_rx = None;
+                    match res {
+                        Ok(pcm) => {
+                            self.alert_sound_cache.insert(path, Arc::clone(&pcm));
+                            if should_play {
+                                self.dispatch_alert_pcm(pcm);
+                            }
+                        }
+                        Err(err) => {
+                            self.toast(format!("Could not decode alert sound ({err}) - using chime"));
+                            if should_play {
+                                let chime = self.cached_default_chime(fallback_kind);
+                                self.dispatch_alert_pcm(chime);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.alert_sound_decode_rx = None;
+                }
+            }
+        }
+    }
+
     fn tick_stream_alerts(&mut self, ctx: &egui::Context) {
         match self.alert_queue.tick(Instant::now()) {
             AlertTickUpdate::None => {}
-            AlertTickUpdate::Activated(upload) => {
+            AlertTickUpdate::Activated { kind, upload } => {
                 self.push_overlay_to_gpu_streams(&upload);
                 let img = ColorImage::from_rgba_unmultiplied(
                     [upload.width as usize, upload.height as usize],
@@ -2151,6 +2320,7 @@ impl RustCastApp {
                     TextureOptions::LINEAR,
                 ));
                 self.sync_gpu_direct_streams();
+                self.play_alert_sound_for(kind, false);
             }
             AlertTickUpdate::OpacityChanged => {
                 self.sync_gpu_direct_streams();
@@ -2167,6 +2337,10 @@ impl RustCastApp {
         // never pollute viewer alerts!
         if !is_viewer_interaction(&ev) {
             return;
+        }
+        if !self.alert_queue.is_enabled() {
+            // In Feed Only mode, still play alert sounds immediately if Alert Sounds are enabled!
+            self.play_alert_sound_for(ev.kind, false);
         }
         self.alert_queue.enqueue(ev.clone());
         self.activities.insert(0, ev);
@@ -4383,6 +4557,7 @@ impl eframe::App for RustCastApp {
 
         self.process_global_hotkeys();
         self.drain_image_file_picker();
+        self.drain_alert_sound_workers();
         self.poll_and_composite();
         self.monitor_stream_health();
         self.drain_twitch_sync();
@@ -4495,6 +4670,7 @@ impl eframe::App for RustCastApp {
             self.draw_fast_connect_popover(ui.ctx());
             self.draw_hud_popover(ui.ctx());
             self.draw_privacy_popover(ui.ctx());
+            self.draw_alert_sound_popover(ui.ctx());
             self.draw_go_live_modal(ui.ctx());
             self.draw_add_source_modal(ui.ctx());
             self.draw_settings_modal(ui.ctx());
