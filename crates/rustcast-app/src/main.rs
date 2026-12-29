@@ -17,7 +17,23 @@ mod widgets;
 use app::RustCastApp;
 use eframe::egui;
 
+fn install_panic_logger() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path = config::resolve_data_root().join("vantacast_crash.log");
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("=== VantaCast Panic ===\n{info}\n{bt}\n\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+        prev(info);
+    }));
+}
+
 fn main() -> eframe::Result {
+    install_panic_logger();
     tracing_subscriber::fmt::init();
 
     let options = eframe::NativeOptions {

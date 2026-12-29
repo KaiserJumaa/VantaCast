@@ -34,15 +34,15 @@ impl RustCastApp {
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {
-                // Crisp 1px top divider strictly bounded to obs_docks (never crosses into Live Chat)
-                let outer_rect = ui.max_rect().expand(8.0);
+                let bounds = ui.available_rect_before_wrap();
+                // Crisp 1px top divider strictly bounded to obs_docks (stops cleanly before Live Chat divider)
+                let top_y = bounds.top() - 7.5;
                 ui.painter().hline(
-                    outer_rect.left()..=outer_rect.right(),
-                    outer_rect.top() + 0.5,
+                    (bounds.left() - 8.0)..=(bounds.right() + 6.5),
+                    top_y,
                     Stroke::new(1.0, theme::LINE),
                 );
 
-                let bounds = ui.available_rect_before_wrap();
                 ui.set_clip_rect(bounds);
                 let avail_w = bounds.width().max(0.0);
                 let avail_h = bounds.height().max(0.0);
@@ -61,7 +61,7 @@ impl RustCastApp {
                 let r_audio = Rect::from_min_size(Pos2::new(x2, y0), egui::vec2(w_audio, avail_h));
                 let r_controls = Rect::from_min_max(
                     Pos2::new(x3, y0),
-                    Pos2::new((x3 + w_controls).min(bounds.right()), bounds.bottom()),
+                    Pos2::new((x3 + w_controls).min(bounds.right() - 1.0), bounds.bottom()),
                 );
                 let _ = ui.allocate_exact_size(egui::vec2(avail_w, avail_h), egui::Sense::hover());
 
@@ -889,9 +889,10 @@ impl RustCastApp {
                         let mut open_go_live = false;
                         let mut run_private_test = false;
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let test_w = 60.0;
-                            let go_w = (ui.available_width() - test_w - 5.0).max(90.0);
+                            let gap_x = 5.0;
+                            ui.spacing_mut().item_spacing.x = gap_x;
+                            let test_w = (inner_w * 0.30).clamp(44.0, 58.0);
+                            let go_w = (inner_w - test_w - gap_x).max(40.0);
                             ui.allocate_ui(egui::vec2(go_w, 25.0), |ui| {
                                 if widgets::studio_button(
                                     ui,
@@ -967,7 +968,10 @@ impl RustCastApp {
                         let mut do_save = false;
                         let mut do_off = false;
                         ui.horizontal(|ui| {
-                            let save_w = (ui.available_width() - 36.0).max(80.0);
+                            let gap_x = 5.0;
+                            ui.spacing_mut().item_spacing.x = gap_x;
+                            let off_w = 34.0;
+                            let save_w = (inner_w - off_w - gap_x).max(40.0);
                             ui.allocate_ui(egui::vec2(save_w, 24.0), |ui| {
                                 if widgets::studio_button(
                                     ui,
@@ -981,17 +985,19 @@ impl RustCastApp {
                                     do_save = true;
                                 }
                             });
-                            if widgets::studio_button(
-                                ui,
-                                "Off",
-                                None,
-                                StudioButtonStyle::Subtle,
-                                24.0,
-                            )
-                            .clicked()
-                            {
-                                do_off = true;
-                            }
+                            ui.allocate_ui(egui::vec2(off_w, 24.0), |ui| {
+                                if widgets::studio_button(
+                                    ui,
+                                    "Off",
+                                    None,
+                                    StudioButtonStyle::Subtle,
+                                    24.0,
+                                )
+                                .clicked()
+                                {
+                                    do_off = true;
+                                }
+                            });
                         });
                         if do_save {
                             self.save_replay_clip();
