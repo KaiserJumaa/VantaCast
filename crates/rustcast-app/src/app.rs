@@ -2826,6 +2826,7 @@ impl RustCastApp {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
                 let rail_w = ui.available_width();
                 ui.set_max_width(rail_w);
 
@@ -3115,29 +3116,53 @@ impl RustCastApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
-                    .stroke(Stroke::new(1.0, theme::LINE))
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let avail_h = ui.available_height();
+                // Draw a crisp 1px top divider strictly bounded to obs_docks (never crossing into Live Chat!)
+                let outer_rect = ui.max_rect().expand(8.0);
+                ui.painter().hline(
+                    outer_rect.left()..=outer_rect.right(),
+                    outer_rect.top() + 0.5,
+                    Stroke::new(1.0, theme::LINE),
+                );
+
+                let bounds = ui.available_rect_before_wrap();
+                ui.set_clip_rect(bounds);
+                let avail_w = bounds.width().max(0.0);
+                let avail_h = bounds.height().max(0.0);
                 let gap = 8.0;
                 let [w_scenes, w_sources, w_audio, w_controls] =
                     layout::compute_dock_widths(avail_w, gap);
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                let y0 = bounds.top();
+                let x0 = bounds.left();
+                let x1 = x0 + w_scenes + gap;
+                let x2 = x1 + w_sources + gap;
+                let x3 = x2 + w_audio + gap;
+                let r_scenes = Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w_scenes, avail_h));
+                let r_sources =
+                    Rect::from_min_size(Pos2::new(x1, y0), egui::vec2(w_sources, avail_h));
+                let r_audio = Rect::from_min_size(Pos2::new(x2, y0), egui::vec2(w_audio, avail_h));
+                let r_controls = Rect::from_min_max(
+                    Pos2::new(x3, y0),
+                    Pos2::new((x3 + w_controls).min(bounds.right()), bounds.bottom()),
+                );
+                // Reserve full dock area cleanly in parent layout
+                let _ = ui.allocate_exact_size(egui::vec2(avail_w, avail_h), egui::Sense::hover());
 
-                    // Dock 1: Scenes (OBS style)
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(w_scenes, avail_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            theme::dock_frame().show(ui, |ui| {
-                                let inner_w = (w_scenes - 22.0).max(80.0);
-                                let inner_h = (avail_h - 22.0).max(120.0);
-                                ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                ui.set_max_width(inner_w);
+                // Dock 1: Scenes (OBS style)
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(r_scenes)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(r_scenes);
+                        theme::dock_frame().show(ui, |ui| {
+                            let inner_w = (r_scenes.width() - 22.0).max(40.0);
+                            let inner_h = (r_scenes.height() - 22.0).max(100.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_width(inner_w);
 
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -3210,16 +3235,18 @@ impl RustCastApp {
                         },
                     );
 
-                    // Dock 2: Sources (Real multi-layer GPU sources for the active scene!)
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(w_sources, avail_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            theme::dock_frame().show(ui, |ui| {
-                                let inner_w = (w_sources - 22.0).max(80.0);
-                                let inner_h = (avail_h - 22.0).max(120.0);
-                                ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                ui.set_max_width(inner_w);
+                // Dock 2: Sources (Real multi-layer GPU sources for the active scene!)
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(r_sources)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(r_sources);
+                        theme::dock_frame().show(ui, |ui| {
+                            let inner_w = (r_sources.width() - 22.0).max(40.0);
+                            let inner_h = (r_sources.height() - 22.0).max(100.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_width(inner_w);
 
                                 let mut remove_selected = false;
                                 ui.horizontal(|ui| {
@@ -3348,16 +3375,18 @@ impl RustCastApp {
                         },
                     );
 
-                    // Dock 3: Live WASAPI Audio Mixer
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(w_audio, avail_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            theme::dock_frame().show(ui, |ui| {
-                                let inner_w = (w_audio - 22.0).max(80.0);
-                                let inner_h = (avail_h - 22.0).max(120.0);
-                                ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                ui.set_max_width(inner_w);
+                // Dock 3: Live WASAPI Audio Mixer
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(r_audio)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(r_audio);
+                        theme::dock_frame().show(ui, |ui| {
+                            let inner_w = (r_audio.width() - 22.0).max(40.0);
+                            let inner_h = (r_audio.height() - 22.0).max(100.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_width(inner_w);
 
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -3608,16 +3637,18 @@ impl RustCastApp {
                         },
                     );
 
-                    // Dock 4: Controls
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(w_controls, avail_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            theme::dock_frame().show(ui, |ui| {
-                                let inner_w = (w_controls - 22.0).max(80.0);
-                                let inner_h = (avail_h - 22.0).max(120.0);
-                                ui.set_min_size(egui::vec2(inner_w, inner_h));
-                                ui.set_max_width(inner_w);
+                // Dock 4: Controls
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(r_controls)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(r_controls);
+                        theme::dock_frame().show(ui, |ui| {
+                            let inner_w = (r_controls.width() - 22.0).max(40.0);
+                            let inner_h = (r_controls.height() - 22.0).max(100.0);
+                            ui.set_min_size(egui::vec2(inner_w, inner_h));
+                            ui.set_max_width(inner_w);
 
                                 ui.label(
                                     RichText::new("CONTROLS")
@@ -3793,7 +3824,6 @@ impl RustCastApp {
                             });
                         },
                     );
-                });
             });
     }
 
