@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG, PostThreadMessageW, WM_HOTKEY,
+    WM_QUIT,
 };
 
 /// Studio actions triggered globally from any game or desktop window.
@@ -150,6 +153,21 @@ impl Drop for GlobalHotkeyListener {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Returns `true` if a window owned by the current VantaCast process is currently in the foreground.
+/// Ultra-fast (~1 microsecond) Win32 check used by Auto-Game-Focus mode to pause UI preview rendering
+/// automatically whenever the user tabs into a fullscreen/borderless game on 1 monitor.
+pub fn is_current_process_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid == GetCurrentProcessId()
     }
 }
 

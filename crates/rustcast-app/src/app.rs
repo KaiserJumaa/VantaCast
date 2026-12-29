@@ -11,7 +11,10 @@ use crate::config::{
     default_recordings_dir,
 };
 use crate::connect;
-use crate::hotkeys::{GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb};
+use crate::hotkeys::{
+    GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb,
+    is_current_process_foreground,
+};
 use crate::icons::{self, IconKind};
 use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
 use crate::widgets::{self, StudioButtonStyle};
@@ -34,7 +37,7 @@ use rustcast_chat::{
     PlatformConnectionState, TwitchBroadcastUpdate, TwitchSyncResult, UnifiedActivityEvent,
     UnifiedChatManager, UnifiedChatMessage, sync_twitch_broadcast_info,
 };
-use rustcast_compositor::{CanvasReadback, GpuCompositor};
+use rustcast_compositor::{GpuCompositor, Nv12CanvasReadback};
 use rustcast_core::{
     CanvasPreset, CanvasTarget, CaptureSource, FrameConsumer, LandscapeResolution,
     LatestFrameMailbox, Layer, LayerFitMode, LayerKind, LayerTransform, MasterClock,
@@ -163,8 +166,8 @@ pub struct RustCastApp {
     compositor: Option<GpuCompositor>,
     compositor_tex_landscape: Option<TextureId>,
     compositor_tex_vertical: Option<TextureId>,
-    landscape_readback: Option<CanvasReadback>,
-    vertical_readback: Option<CanvasReadback>,
+    landscape_readback: Option<Nv12CanvasReadback>,
+    vertical_readback: Option<Nv12CanvasReadback>,
     readback_scratch_landscape: Vec<u8>,
     readback_scratch_vertical: Vec<u8>,
     last_landscape_readback: Instant,
@@ -212,6 +215,9 @@ pub struct RustCastApp {
 
     // Performance & UI toggles
     gaming_mode: bool,
+    auto_gaming_mode: bool,
+    app_is_foreground: bool,
+    last_fg_check: Instant,
     show_creator_rail: bool,
 
     // OBS-style Scenes & Layers
@@ -436,8 +442,18 @@ impl RustCastApp {
                 comp.output_view_for(CanvasTarget::Vertical),
                 wgpu::FilterMode::Linear,
             );
-            let rb_l = CanvasReadback::new(&state.device, l_dim);
-            let rb_v = CanvasReadback::new(&state.device, v_dim);
+            let rb_l = Nv12CanvasReadback::new(
+                &state.device,
+                &state.queue,
+                comp.output_view_for(CanvasTarget::Landscape),
+                l_dim,
+            );
+            let rb_v = Nv12CanvasReadback::new(
+                &state.device,
+                &state.queue,
+                comp.output_view_for(CanvasTarget::Vertical),
+                v_dim,
+            );
             (Some(comp), Some(tex_l), Some(tex_v), Some(rb_l), Some(rb_v))
         } else {
             (None, None, None, None, None)
@@ -599,6 +615,10 @@ impl RustCastApp {
             .map(|c| c.show_creator_rail)
             .unwrap_or(true);
         let hotkeys_enabled = saved_cfg.as_ref().map(|c| c.hotkeys_enabled).unwrap_or(true);
+        let auto_gaming_mode = saved_cfg
+            .as_ref()
+            .map(|c| c.auto_gaming_mode)
+            .unwrap_or(true);
         let auto_connect_chat = saved_cfg
             .as_ref()
             .map(|c| c.auto_connect_chat)
@@ -685,6 +705,9 @@ impl RustCastApp {
             metrics: PipelineMetrics::new(60),
             capture_error,
             gaming_mode: false,
+            auto_gaming_mode,
+            app_is_foreground: true,
+            last_fg_check: Instant::now(),
             show_creator_rail,
             scenes,
             active_scene,
@@ -703,7 +726,7 @@ impl RustCastApp {
             ext_url_draft: String::new(),
             ext_width_draft: 520,
             ext_height_draft: 160,
-            ext_refresh_draft: 15,
+            ext_refresh_draft: 90,
             source_thumbs: HashMap::new(),
             thumb_rx: None,
             web_overlay_workers: HashMap::new(),
@@ -906,6 +929,7 @@ impl RustCastApp {
             kick_channel: self.kick_channel_draft.clone(),
             auto_connect_chat: self.auto_connect_chat,
             reduced_motion: self.reduced_motion,
+            auto_gaming_mode: self.auto_gaming_mode,
             chat_hud: self.chat_hud_cfg.clone(),
         };
         cfg.save_to(&StudioConfig::default_path())
@@ -1099,7 +1123,12 @@ impl RustCastApp {
                     wgpu::FilterMode::Linear,
                     tex_id,
                 );
-            self.landscape_readback = Some(CanvasReadback::new(&state.device, dim));
+            self.landscape_readback = Some(Nv12CanvasReadback::new(
+                &state.device,
+                &state.queue,
+                comp.output_view_for(CanvasTarget::Landscape),
+                dim,
+            ));
         }
         if had_replay {
             self.arm_replay_buffer();
@@ -1164,7 +1193,12 @@ impl RustCastApp {
                     wgpu::FilterMode::Linear,
                     tex_id,
                 );
-            self.vertical_readback = Some(CanvasReadback::new(&state.device, dim));
+            self.vertical_readback = Some(Nv12CanvasReadback::new(
+                &state.device,
+                &state.queue,
+                comp.output_view_for(CanvasTarget::Vertical),
+                dim,
+            ));
         }
     }
 
@@ -1915,27 +1949,32 @@ impl RustCastApp {
         }
     }
 
+    /// Returns `true` when Gaming Mode is manually enabled OR Auto-Game-Focus detected
+    /// that VantaCast is behind a game window (e.g. Valorant on 1 monitor).
+    fn effective_gaming_mode(&self) -> bool {
+        self.gaming_mode || (self.auto_gaming_mode && !self.app_is_foreground)
+    }
+
     fn set_gaming_mode(&mut self, enabled: bool) {
         self.gaming_mode = enabled;
-        // Only pause capture staging when not actively recording or buffering replay.
-        let pause_capture = enabled && !self.is_output_active();
+        self.sync_capture_pause_state();
+    }
+
+    fn sync_capture_pause_state(&self) {
+        let pause_capture = self.effective_gaming_mode() && !self.is_output_active();
         for cap in self.active_captures.values() {
-            cap.consumer.set_preview_paused(pause_capture);
+            if cap.consumer.is_preview_paused() != pause_capture {
+                cap.consumer.set_preview_paused(pause_capture);
+            }
         }
     }
 
     fn poll_and_composite(&mut self) {
         let output_active = self.is_output_active();
-        if self.gaming_mode && !output_active {
+        let eff_gaming = self.effective_gaming_mode();
+        self.sync_capture_pause_state();
+        if eff_gaming && !output_active {
             return;
-        }
-        // Keep capture unpaused whenever recording/replay is active even in Gaming Mode
-        if output_active {
-            for cap in self.active_captures.values() {
-                if cap.consumer.is_preview_paused() {
-                    cap.consumer.set_preview_paused(false);
-                }
-            }
         }
         let eff_mode = self.effective_viewport_mode();
         let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) else {
@@ -1999,12 +2038,22 @@ impl RustCastApp {
             self.status_toast = Some((err, Instant::now()));
         }
 
-        let need_landscape = eff_mode != ViewportMode::VerticalOnly
-            || self.recording_session.is_some()
+        let need_landscape_out = self.recording_session.is_some()
             || self.replay_session.is_some()
             || self.stream_session_landscape.is_some();
-        let need_vertical = eff_mode != ViewportMode::LandscapeOnly
-            || self.stream_session_vertical.is_some();
+        let need_vertical_out = self.stream_session_vertical.is_some();
+
+        // When hidden behind a game (Auto-Gaming Mode), ONLY composite the canvas(es) actively encoding!
+        let need_landscape = if eff_gaming {
+            need_landscape_out
+        } else {
+            eff_mode != ViewportMode::VerticalOnly || need_landscape_out
+        };
+        let need_vertical = if eff_gaming {
+            need_vertical_out
+        } else {
+            eff_mode != ViewportMode::LandscapeOnly || need_vertical_out
+        };
 
         // Composite onto active GPU canvas(es) ONLY when a frame arrived, a layer/scene changed, or output is active
         if any_frame_updated || self.canvas_dirty || self.dragging_layer || output_active {
@@ -2020,16 +2069,12 @@ impl RustCastApp {
             self.canvas_dirty = false;
         }
 
-        // Pace GPU readbacks strictly to target output_fps (prevents over-submitting on 144Hz/240Hz/360Hz monitors
-        // and halves DMA + NV12 + NVENC work when streaming at 30 FPS).
+        // Pace GPU NV12 compute + readbacks strictly to target output_fps (30 or 60 FPS)
         let readback_interval =
             Duration::from_micros((1_000_000u64 / self.output_fps.max(1) as u64).saturating_sub(1500));
 
-        // Non-blocking double-buffered GPU readback for Landscape (Recording, Save Last 30s, Twitch/YT/Kick RTMP)
-        let need_landscape_readback = self.recording_session.is_some()
-            || self.replay_session.is_some()
-            || self.stream_session_landscape.is_some();
-        if need_landscape_readback
+        // Pure GPU RGBA->NV12 compute + 3.1 MB NV12 async readback for Landscape (0.0% CPU color conversion!)
+        if need_landscape_out
             && self.last_landscape_readback.elapsed() >= readback_interval
             && let Some(rb) = &mut self.landscape_readback
         {
@@ -2038,12 +2083,11 @@ impl RustCastApp {
             if let Some(([w, h], frame_pts)) = rb.step(
                 &state.device,
                 &state.queue,
-                comp.output_texture_for(CanvasTarget::Landscape),
                 pts_us,
                 &mut self.readback_scratch_landscape,
             ) {
                 if let Some(rec) = &self.recording_session {
-                    rec.push_video_frame_slice(
+                    rec.push_nv12_frame_slice(
                         w,
                         h,
                         frame_pts,
@@ -2051,7 +2095,7 @@ impl RustCastApp {
                     );
                 }
                 if let Some(rep) = &self.replay_session {
-                    rep.push_video_frame_slice(
+                    rep.push_nv12_frame_slice(
                         w,
                         h,
                         frame_pts,
@@ -2059,7 +2103,7 @@ impl RustCastApp {
                     );
                 }
                 if let Some(stream) = &self.stream_session_landscape {
-                    stream.try_submit_video_frame(
+                    stream.try_submit_nv12_frame(
                         w,
                         h,
                         frame_pts,
@@ -2069,7 +2113,7 @@ impl RustCastApp {
             }
         }
 
-        // Non-blocking double-buffered GPU readback for Vertical 9:16 (TikTok Live RTMP)
+        // Pure GPU RGBA->NV12 compute + 3.1 MB NV12 async readback for Vertical 9:16 (TikTok Live RTMP)
         if let Some(stream_v) = &self.stream_session_vertical
             && self.last_vertical_readback.elapsed() >= readback_interval
             && let Some(rb) = &mut self.vertical_readback
@@ -2079,11 +2123,10 @@ impl RustCastApp {
             if let Some(([w, h], frame_pts)) = rb.step(
                 &state.device,
                 &state.queue,
-                comp.output_texture_for(CanvasTarget::Vertical),
                 pts_us,
                 &mut self.readback_scratch_vertical,
             ) {
-                stream_v.try_submit_video_frame(w, h, frame_pts, &self.readback_scratch_vertical);
+                stream_v.try_submit_nv12_frame(w, h, frame_pts, &self.readback_scratch_vertical);
             }
         }
 
@@ -4398,7 +4441,8 @@ impl RustCastApp {
                                     ui.label(
                                         RichText::new("Refresh").size(12.0).color(theme::MUTED),
                                     );
-                                    for &(secs, lbl) in &[(10u32, "10s"), (15, "15s"), (30, "30s")]
+                                    for &(secs, lbl) in
+                                        &[(60u32, "60s"), (90, "90s (Rec)"), (180, "3 min")]
                                     {
                                         if widgets::filter_pill(
                                             ui,
@@ -5955,6 +5999,16 @@ impl RustCastApp {
                                 .size(10.0)
                                 .color(theme::MUTED),
                             );
+                            ui.add_space(6.0);
+                            if ui
+                                .checkbox(
+                                    &mut self.auto_gaming_mode,
+                                    "Auto-Pause UI Preview when Game is Focused (Max FPS)",
+                                )
+                                .changed()
+                            {
+                                let _ = self.save_studio_config();
+                            }
                         });
                     });
             });
@@ -8266,20 +8320,24 @@ impl RustCastApp {
                 let avail_rect = ui.available_rect_before_wrap();
                 let avail = avail_rect.size();
 
-                if self.gaming_mode {
+                if self.effective_gaming_mode() {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space((avail.y * 0.32).max(0.0));
                             ui.label(
-                                RichText::new("GAMING MODE ACTIVE — PREVIEW PAUSED")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(theme::OK),
+                                RichText::new(if self.gaming_mode {
+                                    "GAMING MODE ACTIVE — PREVIEW PAUSED"
+                                } else {
+                                    "AUTO-GAME-FOCUS ACTIVE — PREVIEW PAUSED FOR MAX FPS"
+                                })
+                                .strong()
+                                .size(14.0)
+                                .color(theme::OK),
                             );
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Preview uploads, GPU compositing, and UI repaints are halted (0% UI GPU usage).\nDisable Gaming Mode in the top bar anytime to inspect your canvas.",
+                                    "Preview UI rendering is paused while you game (0% UI GPU steal). Stream, recording, audio & Chat HUD stay at full speed.",
                                 )
                                 .size(12.5)
                                 .color(theme::MUTED),
@@ -8456,6 +8514,20 @@ impl RustCastApp {
 
 impl eframe::App for RustCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_fg_check) >= Duration::from_millis(250) {
+            self.last_fg_check = now;
+            let fg = is_current_process_foreground();
+            if fg != self.app_is_foreground {
+                self.app_is_foreground = fg;
+                if fg {
+                    // Instant refresh when tabbing back into VantaCast
+                    self.canvas_dirty = true;
+                }
+            }
+        }
+        let eff_gaming = self.effective_gaming_mode();
+
         self.process_global_hotkeys();
         self.poll_and_composite();
         self.monitor_stream_health();
@@ -8465,7 +8537,6 @@ impl eframe::App for RustCastApp {
             let _ = self.save_studio_config();
         }
 
-        let now = Instant::now();
         if now.saturating_duration_since(self.last_ram_tick) >= Duration::from_secs(1) {
             self.last_ram_tick = now;
             self.ram_mb = current_process_ram_mb();
@@ -8487,7 +8558,7 @@ impl eframe::App for RustCastApp {
         self.go_live_spring.step(dt_secs, rm);
         self.go_live_mode_spring.step(dt_secs, rm);
         self.hud_popover_spring.step(dt_secs, rm);
-        if !self.gaming_mode
+        if !eff_gaming
             && let Some(mixer) = &self.audio_mixer
         {
             for track in &mut self.audio_tracks {
@@ -8499,22 +8570,30 @@ impl eframe::App for RustCastApp {
             self.master_meter = smooth_meter(self.master_meter, master_target, dt_secs);
         }
 
-        self.draw_top_bar(ui);
-        self.draw_status_bar(ui);
-        self.draw_creator_rail(ui);
-        self.draw_obs_bottom_docks(ui);
-        self.draw_viewport(ui);
-        self.draw_output_popover(ui.ctx());
-        self.draw_framing_popover(ui.ctx());
-        self.draw_fast_connect_popover(ui.ctx());
-        self.draw_hud_popover(ui.ctx());
-        self.draw_go_live_modal(ui.ctx());
-        self.draw_add_source_modal(ui.ctx());
-        self.draw_settings_modal(ui.ctx());
-        self.draw_tikfinity_confirm_modal(ui.ctx());
+        // When hidden behind a fullscreen game on 1 monitor (`eff_gaming && !app_is_foreground`),
+        // skip drawing the heavy multi-dock UI completely so VantaCast uses ~0% UI GPU!
+        if eff_gaming && !self.app_is_foreground {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG_DEEP))
+                .show(ui, |_| {});
+        } else {
+            self.draw_top_bar(ui);
+            self.draw_status_bar(ui);
+            self.draw_creator_rail(ui);
+            self.draw_obs_bottom_docks(ui);
+            self.draw_viewport(ui);
+            self.draw_output_popover(ui.ctx());
+            self.draw_framing_popover(ui.ctx());
+            self.draw_fast_connect_popover(ui.ctx());
+            self.draw_hud_popover(ui.ctx());
+            self.draw_go_live_modal(ui.ctx());
+            self.draw_add_source_modal(ui.ctx());
+            self.draw_settings_modal(ui.ctx());
+            self.draw_tikfinity_confirm_modal(ui.ctx());
+        }
 
         // Frame-paced repaints: NEVER busy-spin uncapped on Mailbox/unlocked swapchains!
-        if !self.gaming_mode {
+        if !eff_gaming {
             if self.is_capturing()
                 || self.is_output_active()
                 || self.dragging_layer

@@ -7,7 +7,7 @@
 
 pub mod readback;
 
-pub use readback::{CanvasReadback, aligned_bytes_per_row, strip_row_padding};
+pub use readback::{CanvasReadback, Nv12CanvasReadback, aligned_bytes_per_row, strip_row_padding};
 
 use bytemuck::{Pod, Zeroable};
 use rustcast_core::{CanvasTarget, Layer, LayerKind, Scene};

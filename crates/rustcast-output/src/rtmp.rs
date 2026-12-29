@@ -460,7 +460,8 @@ struct VideoFrameJob {
     width: u32,
     height: u32,
     pts_us: u64,
-    rgba: Vec<u8>,
+    is_nv12: bool,
+    pixels: Vec<u8>,
 }
 
 /// Active multi-stream session: 1 hardware encoder feeding N independent RTMP/RTMPS publishers.
@@ -684,27 +685,40 @@ impl MultiStreamSession {
                     match video_rx.recv_timeout(Duration::from_millis(12)) {
                         Ok(mut job) => {
                             if job.width != config.width || job.height != config.height {
-                                job.rgba.clear();
-                                let _ = recycle_enc.try_send(job.rgba);
+                                job.pixels.clear();
+                                let _ = recycle_enc.try_send(job.pixels);
                                 continue;
                             }
                             let origin = *base_pts_us.get_or_insert(job.pts_us);
-                            let conv_res =
-                                rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf);
-                            // Immediately recycle the RGBA heap buffer before waiting on hardware NVENC!
-                            job.rgba.clear();
-                            let _ = recycle_enc.try_send(job.rgba);
-                            if conv_res.is_err() {
-                                continue;
-                            }
-                            // Honor on-demand keyframe requests from newly connected / reconnected RTMP targets
-                            if kf_enc.swap(false, Ordering::AcqRel) {
-                                h264.request_keyframe();
-                            }
-
-                            if let Ok(encoded_pkts) =
+                            // Fast path: GPU already converted to NV12 -> ZERO CPU color conversion!
+                            let encode_res = if job.is_nv12 {
+                                // Honor on-demand keyframe requests
+                                if kf_enc.swap(false, Ordering::AcqRel) {
+                                    h264.request_keyframe();
+                                }
+                                let res = h264.encode_nv12(&job.pixels, job.pts_us, frame_dur_us);
+                                job.pixels.clear();
+                                let _ = recycle_enc.try_send(job.pixels);
+                                res
+                            } else {
+                                let conv_res = rgba_to_nv12(
+                                    &job.pixels,
+                                    job.width,
+                                    job.height,
+                                    &mut nv12_buf,
+                                );
+                                job.pixels.clear();
+                                let _ = recycle_enc.try_send(job.pixels);
+                                if conv_res.is_err() {
+                                    continue;
+                                }
+                                if kf_enc.swap(false, Ordering::AcqRel) {
+                                    h264.request_keyframe();
+                                }
                                 h264.encode_nv12(&nv12_buf, job.pts_us, frame_dur_us)
-                            {
+                            };
+
+                            if let Ok(encoded_pkts) = encode_res {
                                 let now = Instant::now();
                                 for epkt in encoded_pkts {
                                     if (last_avc_seq.is_none() || epkt.is_keyframe)
@@ -829,22 +843,39 @@ impl MultiStreamSession {
     /// Submits one composited RGBA frame with ZERO per-frame heap allocations (reuses pooled buffers)
     /// and without ever blocking the caller/UI thread.
     pub fn try_submit_video_frame(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
+        self.submit_pixels_internal(width, height, pts_us, rgba, false);
+    }
+
+    /// Zero-CPU-conversion fast path: submits GPU-converted NV12 directly to hardware NVENC/AMF/QSV!
+    pub fn try_submit_nv12_frame(&self, width: u32, height: u32, pts_us: u64, nv12: &[u8]) {
+        self.submit_pixels_internal(width, height, pts_us, nv12, true);
+    }
+
+    fn submit_pixels_internal(
+        &self,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        data: &[u8],
+        is_nv12: bool,
+    ) {
         if let Some(tx) = &self.video_tx {
             let mut buf = self
                 .recycle_rx
                 .try_recv()
-                .unwrap_or_else(|_| Vec::with_capacity(rgba.len()));
+                .unwrap_or_else(|_| Vec::with_capacity(data.len()));
             buf.clear();
-            buf.extend_from_slice(rgba);
+            buf.extend_from_slice(data);
             let job = VideoFrameJob {
                 width,
                 height,
                 pts_us,
-                rgba: buf,
+                is_nv12,
+                pixels: buf,
             };
             if let Err(TrySendError::Full(mut dropped)) = tx.try_send(job) {
-                dropped.rgba.clear();
-                let _ = self.recycle_tx.try_send(dropped.rgba);
+                dropped.pixels.clear();
+                let _ = self.recycle_tx.try_send(dropped.pixels);
                 self.dropped_encoder_frames.fetch_add(1, Ordering::Relaxed);
             }
         }

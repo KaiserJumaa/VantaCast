@@ -81,7 +81,7 @@ pub enum LandscapeResolution {
 }
 
 impl LandscapeResolution {
-    /// Creates a validated, H.264/NV12-safe even custom resolution (`640..=3840` x `360..=2160`).
+    /// Creates a validated, H.264/NV12/GPU-compute-safe resolution (width multiple of 4, height even).
     pub const fn custom(width: u32, height: u32) -> Self {
         let w = if width < 640 {
             640
@@ -89,7 +89,7 @@ impl LandscapeResolution {
             3840
         } else {
             width
-        } & !1;
+        } & !3;
         let h = if height < 360 {
             360
         } else if height > 2160 {
@@ -126,7 +126,7 @@ impl LandscapeResolution {
                     3840
                 } else {
                     width
-                }) & !1,
+                }) & !3,
                 (if height < 360 {
                     360
                 } else if height > 2160 {

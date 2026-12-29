@@ -322,6 +322,8 @@ pub struct StudioConfig {
     pub auto_connect_chat: bool,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default = "default_true_flag")]
+    pub auto_gaming_mode: bool,
     #[serde(default)]
     pub chat_hud: ChatHudConfig,
 }
@@ -438,6 +440,7 @@ mod tests {
             kick_channel: "xqc".to_owned(),
             auto_connect_chat: true,
             reduced_motion: false,
+            auto_gaming_mode: true,
             chat_hud: ChatHudConfig::default(),
         };
 

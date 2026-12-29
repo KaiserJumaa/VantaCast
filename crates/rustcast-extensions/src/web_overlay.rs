@@ -20,6 +20,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 
 /// A decoded transparent RGBA frame (or render diagnostic error) produced by a web overlay URL.
 #[derive(Debug, Clone)]
@@ -118,7 +120,9 @@ impl WebOverlayWorker {
 
         let w = width.clamp(240, 1920);
         let h = height.clamp(80, 1080);
-        let interval = Duration::from_secs(refresh_secs.clamp(5, 300) as u64);
+        // Clamp auto-refresh to >= 30s so background Chromium never competes with CPU-bound games
+        // like Valorant during active rounds (use manual Refresh anytime for instant updates).
+        let interval = Duration::from_secs(refresh_secs.clamp(30, 600) as u64);
 
         let handle = thread::Builder::new()
             .name(format!("rustcast-web-ext-{layer_id}"))
@@ -196,6 +200,11 @@ fn run_web_overlay_loop(
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
+            .arg("--disable-background-networking")
+            .arg("--disable-sync")
+            .arg("--metrics-recording-only")
+            .arg("--mute-audio")
+            .arg("--renderer-process-limit=1")
             .arg("--disable-background-timer-throttling")
             .arg("--hide-scrollbars")
             .arg("--force-device-scale-factor=1")
@@ -210,7 +219,7 @@ fn run_web_overlay_loop(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS);
 
         let mut succeeded = false;
         match cmd.status() {

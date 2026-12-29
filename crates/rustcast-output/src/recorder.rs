@@ -16,7 +16,8 @@ struct VideoJob {
     width: u32,
     height: u32,
     pts_us: u64,
-    rgba: Vec<u8>,
+    is_nv12: bool,
+    pixels: Vec<u8>,
 }
 
 /// Live atomic telemetry for an active hardware recording session.
@@ -102,16 +103,30 @@ impl RecordingSession {
                         Ok(mut job) => {
                             if job.width == config.width && job.height == config.height {
                                 let t0 = Instant::now();
-                                let conv_res =
-                                    rgba_to_nv12(&job.rgba, job.width, job.height, &mut nv12_buf);
-                                // Recycle RGBA buffer immediately after NV12 conversion!
-                                job.rgba.clear();
-                                let _ = recycle_bg.try_send(job.rgba);
-                                if conv_res.is_ok()
-                                    && writer
-                                        .write_video_nv12(&nv12_buf, job.pts_us, frame_dur_us)
-                                        .is_ok()
-                                {
+                                let wrote_ok = if job.is_nv12 {
+                                    let r = writer.write_video_nv12(
+                                        &job.pixels,
+                                        job.pts_us,
+                                        frame_dur_us,
+                                    );
+                                    job.pixels.clear();
+                                    let _ = recycle_bg.try_send(job.pixels);
+                                    r.is_ok()
+                                } else {
+                                    let conv_res = rgba_to_nv12(
+                                        &job.pixels,
+                                        job.width,
+                                        job.height,
+                                        &mut nv12_buf,
+                                    );
+                                    job.pixels.clear();
+                                    let _ = recycle_bg.try_send(job.pixels);
+                                    conv_res.is_ok()
+                                        && writer
+                                            .write_video_nv12(&nv12_buf, job.pts_us, frame_dur_us)
+                                            .is_ok()
+                                };
+                                if wrote_ok {
                                     let ms = t0.elapsed().as_secs_f32() * 1000.0;
                                     ema_ms = if ema_ms == 0.0 {
                                         ms
@@ -122,8 +137,8 @@ impl RecordingSession {
                                     vf_bg.fetch_add(1, Ordering::Relaxed);
                                 }
                             } else {
-                                job.rgba.clear();
-                                let _ = recycle_bg.try_send(job.rgba);
+                                job.pixels.clear();
+                                let _ = recycle_bg.try_send(job.pixels);
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -181,33 +196,62 @@ impl RecordingSession {
     /// Enqueues a composited RGBA8 frame without ever blocking the caller.
     /// Drops the frame cleanly if the encoder queue is full.
     pub fn push_video_frame(&self, width: u32, height: u32, pts_us: u64, rgba: Vec<u8>) {
+        self.push_job_internal(width, height, pts_us, rgba, false);
+    }
+
+    /// Zero-allocation RGBA slice enqueue.
+    pub fn push_video_frame_slice(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
+        self.push_slice_internal(width, height, pts_us, rgba, false);
+    }
+
+    /// Zero-CPU-conversion GPU-NV12 fast path (0 `malloc`/sec, 0% CPU color conversion!).
+    pub fn push_nv12_frame_slice(&self, width: u32, height: u32, pts_us: u64, nv12: &[u8]) {
+        self.push_slice_internal(width, height, pts_us, nv12, true);
+    }
+
+    fn push_slice_internal(
+        &self,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        data: &[u8],
+        is_nv12: bool,
+    ) {
+        if self.video_tx.is_some() {
+            let mut buf = self
+                .recycle_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(data.len()));
+            buf.clear();
+            buf.extend_from_slice(data);
+            self.push_job_internal(width, height, pts_us, buf, is_nv12);
+        }
+    }
+
+    fn push_job_internal(
+        &self,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        pixels: Vec<u8>,
+        is_nv12: bool,
+    ) {
         if let Some(tx) = &self.video_tx {
             match tx.try_send(VideoJob {
                 width,
                 height,
                 pts_us,
-                rgba,
+                is_nv12,
+                pixels,
             }) {
                 Ok(()) => {}
-                Err(TrySendError::Full(mut dropped)) | Err(TrySendError::Disconnected(mut dropped)) => {
-                    dropped.rgba.clear();
-                    let _ = self.recycle_tx.try_send(dropped.rgba);
+                Err(TrySendError::Full(mut dropped))
+                | Err(TrySendError::Disconnected(mut dropped)) => {
+                    dropped.pixels.clear();
+                    let _ = self.recycle_tx.try_send(dropped.pixels);
                     self.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
-    }
-
-    /// Zero-allocation slice enqueue: copies into a recycled heap buffer (0 `malloc`/`free`/sec at 1080p60).
-    pub fn push_video_frame_slice(&self, width: u32, height: u32, pts_us: u64, rgba: &[u8]) {
-        if self.video_tx.is_some() {
-            let mut buf = self
-                .recycle_rx
-                .try_recv()
-                .unwrap_or_else(|_| Vec::with_capacity(rgba.len()));
-            buf.clear();
-            buf.extend_from_slice(rgba);
-            self.push_video_frame(width, height, pts_us, buf);
         }
     }
 
