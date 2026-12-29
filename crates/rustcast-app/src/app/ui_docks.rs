@@ -47,28 +47,53 @@ impl RustCastApp {
                 let avail_w = bounds.width().max(0.0);
                 let avail_h = bounds.height().max(0.0);
                 let gap = 8.0;
-                let [w_scenes, w_sources, w_audio, w_controls] =
-                    layout::compute_dock_widths(avail_w, gap);
+                let needs_hscroll = avail_w < layout::MIN_DOCKS_TOTAL_WIDTH;
 
-                let y0 = bounds.top();
-                let x0 = bounds.left();
-                let x1 = x0 + w_scenes + gap;
-                let x2 = x1 + w_sources + gap;
-                let x3 = x2 + w_audio + gap;
-                let r_scenes = Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w_scenes, avail_h));
-                let r_sources =
-                    Rect::from_min_size(Pos2::new(x1, y0), egui::vec2(w_sources, avail_h));
-                let r_audio = Rect::from_min_size(Pos2::new(x2, y0), egui::vec2(w_audio, avail_h));
-                let r_controls = Rect::from_min_max(
-                    Pos2::new(x3, y0),
-                    Pos2::new((x3 + w_controls).min(bounds.right() - 1.0), bounds.bottom()),
-                );
-                let _ = ui.allocate_exact_size(egui::vec2(avail_w, avail_h), egui::Sense::hover());
+                let draw_all_four = |app: &mut Self, ui: &mut egui::Ui, row_w: f32, row_h: f32| {
+                    let row_origin = ui.cursor().min;
+                    let [w_scenes, w_sources, w_audio, w_controls] =
+                        layout::compute_dock_widths(row_w, gap);
+                    let y0 = row_origin.y;
+                    let x0 = row_origin.x;
+                    let x1 = x0 + w_scenes + gap;
+                    let x2 = x1 + w_sources + gap;
+                    let x3 = x2 + w_audio + gap;
+                    let r_scenes =
+                        Rect::from_min_size(Pos2::new(x0, y0), egui::vec2(w_scenes, row_h));
+                    let r_sources =
+                        Rect::from_min_size(Pos2::new(x1, y0), egui::vec2(w_sources, row_h));
+                    let r_audio =
+                        Rect::from_min_size(Pos2::new(x2, y0), egui::vec2(w_audio, row_h));
+                    let r_controls = Rect::from_min_max(
+                        Pos2::new(x3, y0),
+                        Pos2::new(
+                            (x3 + w_controls).min(row_origin.x + row_w - 1.0),
+                            y0 + row_h,
+                        ),
+                    );
+                    let _ = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
 
-                self.draw_scenes_dock(ui, r_scenes);
-                self.draw_sources_dock(ui, r_sources);
-                self.draw_audio_dock(ui, r_audio);
-                self.draw_controls_dock(ui, r_controls);
+                    app.draw_scenes_dock(ui, r_scenes);
+                    app.draw_sources_dock(ui, r_sources);
+                    app.draw_audio_dock(ui, r_audio);
+                    app.draw_controls_dock(ui, r_controls);
+                };
+
+                if needs_hscroll {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("obs_docks_hscroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            draw_all_four(
+                                self,
+                                ui,
+                                layout::MIN_DOCKS_TOTAL_WIDTH,
+                                (avail_h - 10.0).max(120.0),
+                            );
+                        });
+                } else {
+                    draw_all_four(self, ui, avail_w, avail_h);
+                }
             });
     }
 
@@ -167,13 +192,15 @@ impl RustCastApp {
                                 .size(11.0)
                                 .color(theme::MUTED),
                         );
-                        ui.label(
-                            RichText::new(self.active_canvas.short_label())
-                                .monospace()
-                                .strong()
-                                .size(10.0)
-                                .color(theme::INK),
-                        );
+                        if inner_w >= 145.0 {
+                            ui.label(
+                                RichText::new(self.active_canvas.short_label())
+                                    .monospace()
+                                    .strong()
+                                    .size(10.0)
+                                    .color(theme::INK),
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if widgets::icon_button(ui, IconKind::Minus, "Remove Selected Source")
                                 .clicked()
@@ -577,8 +604,13 @@ impl RustCastApp {
                     ui.set_max_width(inner_w);
 
                     ui.horizontal(|ui| {
+                        let audio_title = if inner_w < 210.0 {
+                            "AUDIO"
+                        } else {
+                            "AUDIO MIXER"
+                        };
                         ui.label(
-                            RichText::new("AUDIO MIXER")
+                            RichText::new(audio_title)
                                 .strong()
                                 .size(11.0)
                                 .color(theme::MUTED),
@@ -891,12 +923,13 @@ impl RustCastApp {
                         ui.horizontal(|ui| {
                             let gap_x = 5.0;
                             ui.spacing_mut().item_spacing.x = gap_x;
-                            let test_w = (inner_w * 0.30).clamp(44.0, 58.0);
+                            let test_w = (inner_w * 0.30).clamp(44.0, 56.0);
                             let go_w = (inner_w - test_w - gap_x).max(40.0);
+                            let go_label = if go_w < 92.0 { "Stream" } else { "Start Stream" };
                             ui.allocate_ui(egui::vec2(go_w, 25.0), |ui| {
                                 if widgets::studio_button(
                                     ui,
-                                    "Start Stream",
+                                    go_label,
                                     None,
                                     StudioButtonStyle::Primary,
                                     25.0,

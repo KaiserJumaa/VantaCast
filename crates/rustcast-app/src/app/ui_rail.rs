@@ -1,8 +1,8 @@
 //! Dedicated Creator Rail: Viewer Interactions / Alerts Feed + Unified Live Chat.
 //!
-//! Viewer interactions (Follows, Subs, Gifted Subs, Bits, Donations, TikTok Gifts, Raids)
-//! live in their own filterable feed completely separate from internal engine/stream notices,
-//! and drive zero-overhead native hardware-VPE on-stream alert popups (toggleable On/Off).
+//! Smoothly resizable from 236px to 520px with zero layout resistance or snap-back:
+//! never forces `ui.set_width(...)` inside frames so `egui::Panel::right` stays
+//! exactly where you drag it.
 
 use super::{FastConnectTab, RustCastApp};
 use crate::alerts::ActivityFilter;
@@ -23,7 +23,7 @@ impl RustCastApp {
         egui::Panel::right("creator_rail")
             .resizable(true)
             .default_size(296.0)
-            .size_range(248.0..=420.0)
+            .size_range(236.0..=520.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::SURFACE)
@@ -32,13 +32,11 @@ impl RustCastApp {
             )
             .show(ui, |ui| {
                 ui.set_clip_rect(ui.max_rect());
-                let rail_w = ui.available_width();
-                ui.set_max_width(rail_w);
 
-                // 1. Dedicated Alerts & Viewer Interactions Feed header
+                // 1. Dedicated Alerts & Viewer Interactions Feed header (compact so panel shrinks smoothly)
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("ALERTS & ACTIVITY")
+                        RichText::new("ALERTS")
                             .strong()
                             .size(11.0)
                             .color(theme::MUTED),
@@ -46,7 +44,7 @@ impl RustCastApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
-                            .small_button("Test Alert")
+                            .small_button("Test")
                             .on_hover_text(
                                 "Trigger a live Follow, Sub, Gift, or Donation alert on stream & preview",
                             )
@@ -80,8 +78,8 @@ impl RustCastApp {
 
                 // Filter tabs: All | Follows | Subs | Gifts
                 ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for &(lbl, filt) in &[
                         ("All", ActivityFilter::All),
                         ("Follows", ActivityFilter::Follows),
@@ -97,7 +95,6 @@ impl RustCastApp {
                 });
                 ui.separator();
 
-                let card_inner_w = (rail_w - 18.0).max(120.0);
                 let matching: Vec<&UnifiedActivityEvent> = self
                     .activities
                     .iter()
@@ -105,9 +102,10 @@ impl RustCastApp {
                     .take(25)
                     .collect();
 
-                let feed_h = if matching.is_empty() { 72.0 } else { 156.0 };
+                let feed_h = if matching.is_empty() { 70.0 } else { 156.0 };
                 egui::ScrollArea::vertical()
                     .id_salt("alerts_activity_scroll")
+                    .auto_shrink([false, true])
                     .max_height(feed_h)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 5.0;
@@ -116,13 +114,12 @@ impl RustCastApp {
                                 .fill(theme::BG_DEEP)
                                 .stroke(Stroke::new(1.0, theme::LINE))
                                 .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(10, 10))
+                                .inner_margin(egui::Margin::symmetric(10, 9))
                                 .show(ui, |ui| {
-                                    ui.set_width((rail_w - 20.0).max(120.0));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(
-                                                "No viewer follows, subs, gifts, or donations yet. Click Test Alert to preview on stream.",
+                                                "No viewer follows, subs, gifts, or donations yet. Click Test to preview on stream.",
                                             )
                                             .size(11.0)
                                             .color(theme::MUTED),
@@ -138,8 +135,6 @@ impl RustCastApp {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::symmetric(8, 5))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_inner_w);
-                                        ui.set_max_width(card_inner_w);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
                                             icons::draw_chat_platform_logo(ui, ev.platform, 14.0);
@@ -194,7 +189,7 @@ impl RustCastApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("LIVE CHAT")
+                        RichText::new("CHAT")
                             .strong()
                             .size(11.0)
                             .color(theme::MUTED),
@@ -215,21 +210,21 @@ impl RustCastApp {
                                 )),
                             );
                         }
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 13.0);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Kick, 12.5);
                         icons::status_dot(ui, 2.5, kk_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 13.0);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::YouTube, 12.5);
                         icons::status_dot(ui, 2.5, yt_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 13.0);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::TikTok, 12.5);
                         icons::status_dot(ui, 2.5, tt_col);
-                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 13.0);
+                        icons::draw_chat_platform_logo(ui, ChatPlatform::Twitch, 12.5);
                         icons::status_dot(ui, 2.5, tw_col);
                     });
                 });
 
                 // Platform filter pills: All | TW | TT | YT | Kick
                 ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     if widgets::filter_pill(ui, "All", self.chat_filter.is_none(), theme::ACCENT)
                         .clicked()
                     {
@@ -280,7 +275,6 @@ impl RustCastApp {
 
                 let input_height = 36.0;
                 let scroll_height = (ui.available_height() - input_height - 16.0).max(120.0);
-                let chat_inner_w = (rail_w - 18.0).max(120.0);
 
                 egui::Frame::new()
                     .fill(theme::BG_DEEP)
@@ -288,8 +282,6 @@ impl RustCastApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width(chat_inner_w);
-                        ui.set_max_width(chat_inner_w);
                         ui.set_min_height(scroll_height);
                         egui::ScrollArea::vertical()
                             .id_salt("live_chat_scroll")
@@ -298,9 +290,6 @@ impl RustCastApp {
                             .max_height(scroll_height)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                let content_w = (chat_inner_w - 12.0).max(100.0);
-                                ui.set_width(content_w);
-                                ui.set_max_width(content_w);
                                 for msg in &self.chat_messages {
                                     if let Some(filter) = self.chat_filter
                                         && msg.platform != filter
@@ -308,7 +297,6 @@ impl RustCastApp {
                                         continue;
                                     }
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.set_max_width(content_w);
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         icons::draw_chat_platform_logo(ui, msg.platform, 15.0);
                                         for &badge in &msg.badges {

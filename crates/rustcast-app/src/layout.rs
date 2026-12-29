@@ -104,13 +104,17 @@ pub fn step_grid_focus(current: usize, total: usize, cols: usize, dir: GridNavDi
     }
 }
 
+/// Minimum combined width for the 4 OBS bottom docks before horizontal scrolling engages
+/// so Scenes, Sources, Audio Mixer, and Controls never squish or overlap text.
+pub const MIN_DOCKS_TOTAL_WIDTH: f32 = 740.0;
+
 /// Computes exact widths for the 4 OBS bottom docks (Scenes, Sources, Audio Mixer, Controls)
 /// so their sum plus 3 gaps fits exactly inside `available_width` without overflowing.
 pub fn compute_dock_widths(available_width: f32, gap: f32) -> [f32; 4] {
     let usable = (available_width - gap * 3.0).max(0.0);
-    let w0 = usable * 0.22;
-    let w1 = usable * 0.26;
-    let w2 = usable * 0.30;
+    let w0 = usable * 0.20;
+    let w1 = usable * 0.25;
+    let w2 = usable * 0.31;
     let w3 = (usable - w0 - w1 - w2).max(0.0);
     [w0, w1, w2, w3]
 }

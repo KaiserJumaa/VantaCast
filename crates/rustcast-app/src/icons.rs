@@ -23,6 +23,69 @@ pub enum IconKind {
     Globe,
 }
 
+/// Builds the crisp 64x64 transparent white lightning-bolt application & taskbar icon
+/// matching `IconKind::Bolt` (just the lightning bolt, zero background box).
+pub fn build_app_bolt_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    let pts: [(f32, f32); 7] = [
+        (0.58, 0.08),
+        (0.16, 0.55),
+        (0.50, 0.55),
+        (0.42, 0.92),
+        (0.84, 0.45),
+        (0.50, 0.45),
+        (0.58, 0.08),
+    ];
+    let half_stroke = 0.062f32;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            // 4x4 supersampling for razor-sharp anti-aliased edges at 16px, 32px, and 64px
+            let mut hit = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let u = (px as f32 + (sx as f32 + 0.5) * 0.25) / SIZE as f32;
+                    let v = (py as f32 + (sy as f32 + 0.5) * 0.25) / SIZE as f32;
+                    let mut min_d2 = f32::MAX;
+                    for seg in pts.windows(2) {
+                        let (ax, ay) = seg[0];
+                        let (bx, by) = seg[1];
+                        let vx = bx - ax;
+                        let vy = by - ay;
+                        let len2 = vx * vx + vy * vy;
+                        let t = if len2 > 1e-6 {
+                            (((u - ax) * vx + (v - ay) * vy) / len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dx = u - (ax + vx * t);
+                        let dy = v - (ay + vy * t);
+                        min_d2 = min_d2.min(dx * dx + dy * dy);
+                    }
+                    if min_d2 <= half_stroke * half_stroke {
+                        hit += 1;
+                    }
+                }
+            }
+            if hit > 0 {
+                let idx = ((py * SIZE + px) * 4) as usize;
+                let a = ((hit as f32 / 16.0) * 255.0).round() as u8;
+                rgba[idx] = 248;
+                rgba[idx + 1] = 248;
+                rgba[idx + 2] = 250;
+                rgba[idx + 3] = a;
+            }
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
 /// Allocates a square icon slot and paints the icon cleanly centered inside it.
 pub fn draw(ui: &mut egui::Ui, kind: IconKind, size: f32, color: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());

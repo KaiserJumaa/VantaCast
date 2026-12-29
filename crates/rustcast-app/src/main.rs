@@ -39,6 +39,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VantaCast")
+            .with_icon(icons::build_app_bolt_icon())
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 600.0]),
         multisampling: 0,

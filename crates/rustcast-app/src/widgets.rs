@@ -51,7 +51,11 @@ pub fn scene_row(ui: &mut egui::Ui, name: &str, hotkey: &str, selected: bool) ->
         p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
-    p.text(
+    let label_clip = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.top()),
+        Pos2::new((rect.right() - 32.0).max(rect.left() + 12.0), rect.bottom()),
+    );
+    p.with_clip_rect(label_clip).text(
         Pos2::new(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         name,
@@ -382,7 +386,14 @@ pub fn audio_channel_controls(
         );
     }
 
-    p.text(
+    let label_clip = Rect::from_min_max(
+        Pos2::new(hdr_rect.left() + 18.0, hdr_rect.top()),
+        Pos2::new(
+            (hdr_rect.right() - right_margin - 52.0).max(hdr_rect.left() + 24.0),
+            hdr_rect.bottom(),
+        ),
+    );
+    p.with_clip_rect(label_clip).text(
         Pos2::new(hdr_rect.left() + 20.0, hdr_rect.center().y),
         Align2::LEFT_CENTER,
         label,
@@ -682,23 +693,26 @@ pub fn studio_button(
         p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
+    let cp = p.with_clip_rect(rect.shrink2(Vec2::new(5.0, 0.0)));
+    let font_size = if rect.width() < 126.0 { 11.5 } else { 12.5 };
     if let Some(ic) = icon {
-        let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), fg);
+        let galley = cp.layout_no_wrap(label.to_owned(), FontId::proportional(font_size), fg);
         let total_w = 13.0 + 6.0 + galley.size().x;
-        let start_x = rect.center().x - total_w * 0.5;
-        let ic_rect = Rect::from_center_size(Pos2::new(start_x + 6.5, rect.center().y), Vec2::splat(13.0));
-        icons::paint(p, ic_rect, ic, fg);
-        p.galley(
+        let start_x = (rect.center().x - total_w * 0.5).max(rect.left() + 6.0);
+        let ic_rect =
+            Rect::from_center_size(Pos2::new(start_x + 6.5, rect.center().y), Vec2::splat(13.0));
+        icons::paint(&cp, ic_rect, ic, fg);
+        cp.galley(
             Pos2::new(start_x + 19.0, rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
         );
     } else {
-        p.text(
+        cp.text(
             rect.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.5),
+            FontId::proportional(font_size),
             fg,
         );
     }
