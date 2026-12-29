@@ -63,48 +63,99 @@ impl CanvasTarget {
     }
 }
 
-/// Selectable output resolutions for the 16:9 Landscape (Twitch / YouTube / Kick) canvas.
+/// Selectable output resolutions for the main Landscape (Twitch / YouTube / Kick) canvas.
+/// Supports standard 16:9 stream resolutions, native 4:3 (`1440x1080`), or ANY custom even `W x H`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LandscapeResolution {
+    P1440,
     #[default]
     P1080,
     P936,
+    P900,
     P720,
+    P1440x1080,
+    Custom {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl LandscapeResolution {
-    pub const ALL: [Self; 3] = [Self::P1080, Self::P936, Self::P720];
+    /// Creates a validated, H.264/NV12-safe even custom resolution (`640..=3840` x `360..=2160`).
+    pub const fn custom(width: u32, height: u32) -> Self {
+        let w = if width < 640 {
+            640
+        } else if width > 3840 {
+            3840
+        } else {
+            width
+        } & !1;
+        let h = if height < 360 {
+            360
+        } else if height > 2160 {
+            2160
+        } else {
+            height
+        } & !1;
+        match (w, h) {
+            (2560, 1440) => Self::P1440,
+            (1920, 1080) => Self::P1080,
+            (1664, 936) => Self::P936,
+            (1600, 900) => Self::P900,
+            (1280, 720) => Self::P720,
+            (1440, 1080) => Self::P1440x1080,
+            _ => Self::Custom {
+                width: w,
+                height: h,
+            },
+        }
+    }
 
     pub const fn dimensions(self) -> [u32; 2] {
         match self {
+            Self::P1440 => [2560, 1440],
             Self::P1080 => [1920, 1080],
             Self::P936 => [1664, 936],
+            Self::P900 => [1600, 900],
             Self::P720 => [1280, 720],
+            Self::P1440x1080 => [1440, 1080],
+            Self::Custom { width, height } => [
+                (if width < 640 {
+                    640
+                } else if width > 3840 {
+                    3840
+                } else {
+                    width
+                }) & !1,
+                (if height < 360 {
+                    360
+                } else if height > 2160 {
+                    2160
+                } else {
+                    height
+                }) & !1,
+            ],
         }
     }
 
-    pub const fn short_label(self) -> &'static str {
+    pub fn short_label(self) -> String {
         match self {
-            Self::P1080 => "1080p",
-            Self::P936 => "936p",
-            Self::P720 => "720p",
+            Self::P1440 => "1440p".to_owned(),
+            Self::P1080 => "1080p".to_owned(),
+            Self::P936 => "936p".to_owned(),
+            Self::P900 => "900p".to_owned(),
+            Self::P720 => "720p".to_owned(),
+            Self::P1440x1080 => "1440x1080".to_owned(),
+            Self::Custom { .. } => {
+                let [w, h] = self.dimensions();
+                format!("{w}x{h}")
+            }
         }
     }
 
-    pub const fn index(self) -> usize {
-        match self {
-            Self::P1080 => 0,
-            Self::P936 => 1,
-            Self::P720 => 2,
-        }
-    }
-
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::P936,
-            2 => Self::P720,
-            _ => Self::P1080,
-        }
+    pub fn aspect(self) -> f32 {
+        let [w, h] = self.dimensions();
+        (w as f32) / (h.max(1) as f32)
     }
 }
 
@@ -555,11 +606,29 @@ mod tests {
     fn canvas_presets_and_resolutions_return_expected_dimensions() {
         assert_eq!(CanvasPreset::Landscape16x9.dimensions(), [1920, 1080]);
         assert_eq!(CanvasPreset::Vertical9x16.dimensions(), [1080, 1920]);
+        assert_eq!(LandscapeResolution::P1440.dimensions(), [2560, 1440]);
         assert_eq!(LandscapeResolution::P1080.dimensions(), [1920, 1080]);
         assert_eq!(LandscapeResolution::P936.dimensions(), [1664, 936]);
+        assert_eq!(LandscapeResolution::P900.dimensions(), [1600, 900]);
         assert_eq!(LandscapeResolution::P720.dimensions(), [1280, 720]);
+        assert_eq!(LandscapeResolution::P1440x1080.dimensions(), [1440, 1080]);
+        assert_eq!(
+            LandscapeResolution::custom(1537, 865).dimensions(),
+            [1536, 864]
+        );
+        assert_eq!(
+            LandscapeResolution::custom(1920, 1080),
+            LandscapeResolution::P1080
+        );
         assert_eq!(VerticalResolution::P1080.dimensions(), [1080, 1920]);
         assert_eq!(VerticalResolution::P720.dimensions(), [720, 1280]);
+
+        // Stretch mode maps 1440x1080 cleanly across 1920x1080 with zero crop and zero black bars
+        let mut t = LayerTransform::fullscreen();
+        t.fit_mode = LayerFitMode::Stretch;
+        let (uv, clip) = t.compute_uv_rect([1440, 1080], [1920.0, 1080.0]);
+        assert_eq!(uv, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(clip, [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]

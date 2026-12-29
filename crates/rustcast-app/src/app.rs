@@ -250,9 +250,10 @@ pub struct RustCastApp {
     show_output_popover: bool,
     output_popover_anchor: Pos2,
     output_popover_spring: Spring1D,
-    output_lres_spring: Spring1D,
     output_vres_spring: Spring1D,
     output_fps_spring: Spring1D,
+    custom_res_w_draft: String,
+    custom_res_h_draft: String,
     show_framing_popover: bool,
     framing_popover_anchor: Pos2,
     framing_popover_spring: Spring1D,
@@ -729,10 +730,6 @@ impl RustCastApp {
             show_output_popover: false,
             output_popover_anchor: Pos2::new(420.0, 46.0),
             output_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
-            output_lres_spring: Spring1D::new(
-                landscape_res.index() as f32,
-                SpringConfig::snappy(),
-            ),
             output_vres_spring: Spring1D::new(
                 vertical_res.index() as f32,
                 SpringConfig::snappy(),
@@ -741,6 +738,8 @@ impl RustCastApp {
                 if output_fps == 60 { 1.0 } else { 0.0 },
                 SpringConfig::snappy(),
             ),
+            custom_res_w_draft: landscape_res.dimensions()[0].to_string(),
+            custom_res_h_draft: landscape_res.dimensions()[1].to_string(),
             show_framing_popover: false,
             framing_popover_anchor: Pos2::new(260.0, 90.0),
             framing_popover_spring: Spring1D::new(0.0, SpringConfig::sheet()),
@@ -1050,7 +1049,7 @@ impl RustCastApp {
             ViewportMode::LandscapeOnly => {
                 self.active_canvas = CanvasTarget::Landscape;
                 self.canvas_aspect_spring
-                    .set_target(16.0 / 9.0, self.reduced_motion);
+                    .set_target(self.landscape_res.aspect(), self.reduced_motion);
             }
             ViewportMode::VerticalOnly => {
                 self.active_canvas = CanvasTarget::Vertical;
@@ -1066,15 +1065,25 @@ impl RustCastApp {
         if self.landscape_res == res {
             return;
         }
-        if self.is_output_active() {
-            self.toast("Stop Streaming / Recording / Save Last 30s before changing resolution");
+        // Only lock during active live stream or MP4 recording; if only Save Last 30s is armed,
+        // seamlessly restart the 30s clip buffer at the new resolution!
+        if self.is_streaming() || self.recording_session.is_some() {
+            self.toast("Stop active Stream or Recording before changing resolution");
             return;
         }
+        let had_replay = self.replay_session.is_some();
+        if had_replay {
+            self.stop_replay_buffer_discard();
+        }
         self.landscape_res = res;
-        self.output_lres_spring
-            .set_target(res.index() as f32, self.reduced_motion);
-        self.canvas_dirty = true;
         let dim = res.dimensions();
+        self.custom_res_w_draft = dim[0].to_string();
+        self.custom_res_h_draft = dim[1].to_string();
+        if self.viewport_mode == ViewportMode::LandscapeOnly {
+            self.canvas_aspect_spring
+                .set_target(res.aspect(), self.reduced_motion);
+        }
+        self.canvas_dirty = true;
         if let (Some(state), Some(comp), Some(tex_id)) = (
             &self.wgpu_state,
             &mut self.compositor,
@@ -1092,6 +1101,39 @@ impl RustCastApp {
                 );
             self.landscape_readback = Some(CanvasReadback::new(&state.device, dim));
         }
+        if had_replay {
+            self.arm_replay_buffer();
+        }
+        let _ = self.save_studio_config();
+        self.toast(format!("Stream output resolution set to {}x{}", dim[0], dim[1]));
+    }
+
+    /// Sets `LayerFitMode` (e.g. `Stretch` for 4:3 1440x1080 -> 16:9 1920x1080) on all capture sources
+    /// in the active scene so stretched-res games fill the stream cleanly with zero crop and zero black bars.
+    fn set_active_scene_capture_fit(&mut self, fit: LayerFitMode) {
+        if let Some(scene) = self.scenes.get_mut(self.active_scene) {
+            for layer in &mut scene.layers {
+                if matches!(
+                    layer.kind,
+                    LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. }
+                ) {
+                    layer.transform.fit_mode = fit;
+                }
+            }
+        }
+        self.canvas_dirty = true;
+        let _ = self.save_studio_config();
+    }
+
+    fn active_scene_capture_is_stretched(&self) -> bool {
+        self.scenes.get(self.active_scene).is_some_and(|scene| {
+            scene.layers.iter().any(|l| {
+                matches!(
+                    l.kind,
+                    LayerKind::DisplayCapture { .. } | LayerKind::WindowCapture { .. }
+                ) && l.transform.fit_mode == LayerFitMode::Stretch
+            })
+        })
     }
 
     fn set_vertical_resolution(&mut self, res: VerticalResolution) {
@@ -2117,7 +2159,6 @@ impl RustCastApp {
             || !self.add_source_open_spring.is_settled()
             || !self.add_source_tab_spring.is_settled()
             || !self.output_popover_spring.is_settled()
-            || !self.output_lres_spring.is_settled()
             || !self.output_vres_spring.is_settled()
             || !self.output_fps_spring.is_settled()
             || !self.framing_popover_spring.is_settled()
@@ -2487,6 +2528,7 @@ impl RustCastApp {
                     }
 
                     ui.add_space(2.0);
+                    let ldim = self.landscape_res.dimensions();
                     let badge_label = match eff_mode {
                         ViewportMode::Dual => format!(
                             "{}/{} · {}p",
@@ -2494,11 +2536,9 @@ impl RustCastApp {
                             self.vertical_res.short_label(),
                             self.output_fps
                         ),
-                        ViewportMode::LandscapeOnly => format!(
-                            "{} {} FPS",
-                            self.landscape_res.short_label(),
-                            self.output_fps
-                        ),
+                        ViewportMode::LandscapeOnly => {
+                            format!("{}x{} · {} FPS", ldim[0], ldim[1], self.output_fps)
+                        }
                         ViewportMode::VerticalOnly => format!(
                             "{} {} FPS",
                             self.vertical_res.short_label(),
@@ -5672,10 +5712,10 @@ impl RustCastApp {
                         });
                         ui.add_space(8.0);
 
-                        let locked_out = self.is_output_active();
+                        let locked_out = self.is_streaming() || self.recording_session.is_some();
                         if locked_out {
                             ui.label(
-                                RichText::new("Stop active stream/recording to change resolution.")
+                                RichText::new("Stop active Stream or Recording to change resolution.")
                                     .size(11.0)
                                     .color(theme::WARN),
                             );
@@ -5686,7 +5726,7 @@ impl RustCastApp {
                             let ldim = self.landscape_res.dimensions();
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("16:9 TWITCH / MAIN")
+                                    RichText::new("STREAM OUTPUT RESOLUTION")
                                         .strong()
                                         .size(10.5)
                                         .color(theme::TWITCH),
@@ -5697,25 +5737,92 @@ impl RustCastApp {
                                         ui.label(
                                             RichText::new(format!("{}x{}", ldim[0], ldim[1]))
                                                 .monospace()
-                                                .size(10.5)
-                                                .color(theme::MUTED),
+                                                .strong()
+                                                .size(11.0)
+                                                .color(theme::ACCENT),
                                         );
                                     },
                                 );
                             });
-                            ui.add_space(3.0);
-                            if let Some(idx) = widgets::segmented_control(
-                                ui,
-                                "out_lres_seg",
-                                None,
-                                &["1080p", "936p", "720p"],
-                                self.landscape_res.index(),
-                                self.output_lres_spring.value,
-                                30.0,
-                                96.0,
-                            ) {
-                                self.set_landscape_resolution(LandscapeResolution::from_index(idx));
+                            ui.add_space(4.0);
+                            // Standard + 4:3 presets
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                for &(lbl, preset) in &[
+                                    ("1920x1080", LandscapeResolution::P1080),
+                                    ("2560x1440", LandscapeResolution::P1440),
+                                    ("1664x936", LandscapeResolution::P936),
+                                    ("1600x900", LandscapeResolution::P900),
+                                    ("1280x720", LandscapeResolution::P720),
+                                    ("1440x1080 (4:3)", LandscapeResolution::P1440x1080),
+                                ] {
+                                    let sel = self.landscape_res == preset;
+                                    if ui.selectable_label(sel, lbl).clicked() {
+                                        self.set_landscape_resolution(preset);
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                            // Custom W x H input so user is NEVER locked to fixed presets!
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Custom:")
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_res_w_draft)
+                                        .desired_width(54.0)
+                                        .hint_text("1920"),
+                                );
+                                ui.label(RichText::new("x").size(11.0).color(theme::MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_res_h_draft)
+                                        .desired_width(54.0)
+                                        .hint_text("1080"),
+                                );
+                                if ui.small_button("Apply").clicked() {
+                                    if let (Ok(w), Ok(h)) = (
+                                        self.custom_res_w_draft.trim().parse::<u32>(),
+                                        self.custom_res_h_draft.trim().parse::<u32>(),
+                                    ) {
+                                        self.set_landscape_resolution(
+                                            LandscapeResolution::custom(w, h),
+                                        );
+                                    } else {
+                                        self.toast("Enter valid numbers like 1920 x 1080");
+                                    }
+                                }
+                            });
+                        });
+
+                        // Stretched-Res (e.g. 1440x1080 4:3 -> 1920x1080 16:9) 1-Click Fix — always available!
+                        ui.add_space(6.0);
+                        let is_stretched = self.active_scene_capture_is_stretched();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    is_stretched,
+                                    "Stretch Game to Fill 16:9 (1440x1080 -> 1920x1080)",
+                                )
+                                .on_hover_text(
+                                    "Stretches 4:3 game/monitor capture cleanly to fill 1920x1080 with zero black bars and zero top/bottom HUD cropping",
+                                )
+                                .clicked()
+                            {
+                                if is_stretched {
+                                    self.set_active_scene_capture_fit(LayerFitMode::Cover);
+                                    self.toast("Capture scaling set to Fill (Crop)");
+                                } else {
+                                    self.set_active_scene_capture_fit(LayerFitMode::Stretch);
+                                    self.toast(
+                                        "Capture stretched cleanly to fill stream canvas (no crop, no black bars)",
+                                    );
+                                }
                             }
+                        });
+
+                        ui.add_enabled_ui(!locked_out, |ui| {
 
                             ui.add_space(10.0);
                             let vdim = self.vertical_res.dimensions();
@@ -7471,6 +7578,47 @@ impl RustCastApp {
                                                 .color(theme::MUTED),
                                         );
                                         ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("Stream Res:")
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                            for &(lbl, preset) in &[
+                                                ("1920x1080", LandscapeResolution::P1080),
+                                                ("1664x936", LandscapeResolution::P936),
+                                                ("1600x900", LandscapeResolution::P900),
+                                                ("1280x720", LandscapeResolution::P720),
+                                                ("2560x1440", LandscapeResolution::P1440),
+                                                ("1440x1080", LandscapeResolution::P1440x1080),
+                                            ] {
+                                                let sel = self.landscape_res == preset;
+                                                if ui.selectable_label(sel, lbl).clicked() {
+                                                    self.set_landscape_resolution(preset);
+                                                }
+                                            }
+                                            let is_stretched =
+                                                self.active_scene_capture_is_stretched();
+                                            if ui
+                                                .selectable_label(
+                                                    is_stretched,
+                                                    "Stretch 4:3 -> 16:9",
+                                                )
+                                                .on_hover_text(
+                                                    "Stretch 1440x1080 game cleanly across 1920x1080 with no crop or black bars",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.set_active_scene_capture_fit(
+                                                    if is_stretched {
+                                                        LayerFitMode::Cover
+                                                    } else {
+                                                        LayerFitMode::Stretch
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("Anti-Snipe Delay:")
@@ -8153,7 +8301,7 @@ impl RustCastApp {
                                 [avail.x, avail.y],
                                 gap,
                                 hdr_h + hdr_gap,
-                                16.0 / 9.0,
+                                self.landscape_res.aspect(),
                                 9.0 / 16.0,
                             );
                             let total_w = lw + gap + vw;
@@ -8330,7 +8478,6 @@ impl eframe::App for RustCastApp {
         self.add_source_open_spring.step(dt_secs, rm);
         self.add_source_tab_spring.step(dt_secs, rm);
         self.output_popover_spring.step(dt_secs, rm);
-        self.output_lres_spring.step(dt_secs, rm);
         self.output_vres_spring.step(dt_secs, rm);
         self.output_fps_spring.step(dt_secs, rm);
         self.framing_popover_spring.step(dt_secs, rm);
