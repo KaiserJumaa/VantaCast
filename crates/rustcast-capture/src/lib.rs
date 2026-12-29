@@ -245,22 +245,13 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
         let write_idx = self.write_idx;
         let read_idx = 1 - write_idx;
 
-        // 1. Enqueue pure async GPU DMA copy into `staging[write_idx]` (0.01ms, ZERO GPU stall!)
-        if let Some(dst_tex) = &self.staging[write_idx] {
-            unsafe {
-                context.CopyResource(dst_tex, frame.as_raw_texture());
-            }
-            self.slot_ready[write_idx] = true;
-            self.slot_captured_at[write_idx] = captured_at;
-        }
-
-        // 2. Non-blocking harvest of previous frame in `staging[read_idx]` via DO_NOT_WAIT!
-        //    Never blocks Valorant's D3D11 command queue if GPU DMA is still in flight.
+        // 1. Harvest the previous frame from `staging[read_idx]` FIRST (flushed ~16ms ago).
+        //    Try zero-stall DO_NOT_WAIT first; fall back to normal Map only if >45ms old.
         if self.slot_ready[read_idx]
             && let Some(read_tex) = &self.staging[read_idx]
         {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let map_res = unsafe {
+            let mut map_res = unsafe {
                 context.Map(
                     read_tex,
                     0,
@@ -269,6 +260,12 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
                     Some(&mut mapped),
                 )
             };
+            if map_res.is_err()
+                && self.slot_captured_at[read_idx].elapsed() >= Duration::from_millis(45)
+            {
+                map_res =
+                    unsafe { context.Map(read_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) };
+            }
             if map_res.is_ok() && !mapped.pData.is_null() {
                 let row_bytes = (width as usize) * 4;
                 let pitch = mapped.RowPitch as usize;
@@ -283,7 +280,8 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
                         rgba.extend_from_slice(slice);
                     } else if pitch > row_bytes {
                         for y in 0..h {
-                            let row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
+                            let row =
+                                std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
                             rgba.extend_from_slice(row);
                         }
                     }
@@ -303,7 +301,27 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             }
         }
 
-        self.write_idx = read_idx;
+        // 2. Enqueue async GPU DMA copy into a FREE slot and Flush() so the GPU executes it
+        //    asynchronously without stalling Valorant!
+        let target_slot = if !self.slot_ready[write_idx] {
+            Some(write_idx)
+        } else if !self.slot_ready[read_idx] {
+            Some(read_idx)
+        } else {
+            None
+        };
+        if let Some(slot) = target_slot
+            && let Some(dst_tex) = &self.staging[slot]
+        {
+            unsafe {
+                context.CopyResource(dst_tex, frame.as_raw_texture());
+                context.Flush();
+            }
+            self.slot_ready[slot] = true;
+            self.slot_captured_at[slot] = captured_at;
+            self.write_idx = 1 - slot;
+        }
+
         Ok(())
     }
 
@@ -468,5 +486,31 @@ mod tests {
             assert_ne!(w.hwnd, 0);
             assert!(!w.title.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn live_monitor_capture_delivers_frames_via_ping_pong_staging() {
+        let (producer, consumer) = rustcast_core::LatestFrameMailbox::new();
+        let session = CaptureSession::start_monitor(0, producer).expect("monitor 0 capture starts");
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut received = 0usize;
+        while Instant::now() < deadline && received < 3 {
+            if let Some(frame) = consumer.take_latest() {
+                assert!(frame.width > 0 && frame.height > 0);
+                assert_eq!(
+                    frame.rgba.len(),
+                    (frame.width as usize) * (frame.height as usize) * 4
+                );
+                consumer.recycle_buffer(frame.rgba);
+                received += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        session.stop();
+        assert!(
+            received >= 1,
+            "ping-pong D3D11 staging ring must deliver live frames without stalling or dropping all frames"
+        );
     }
 }
