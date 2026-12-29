@@ -4,6 +4,7 @@ mod app;
 mod chat_overlay;
 mod config;
 mod connect;
+mod history;
 mod hotkeys;
 mod icons;
 mod layout;

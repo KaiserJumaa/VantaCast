@@ -11,6 +11,7 @@ use crate::config::{
     default_recordings_dir,
 };
 use crate::connect;
+use crate::history::{StudioSnapshot, UndoHistory};
 use crate::hotkeys::{
     GlobalHotkeyListener, HOTKEY_BINDINGS, HotkeyAction, current_process_ram_mb,
     is_current_process_foreground, set_current_thread_below_normal,
@@ -245,6 +246,7 @@ pub struct RustCastApp {
     scenes: Vec<Scene>,
     active_scene: usize,
     selected_layer_id: Option<u64>,
+    undo_history: UndoHistory,
     dragging_layer: bool,
     canvas_drag_mode: CanvasDragMode,
     canvas_drag_aspect: f32,
@@ -498,7 +500,7 @@ impl RustCastApp {
                     id: 10,
                     name: "Primary Display".to_owned(),
                     kind: LayerKind::DisplayCapture { monitor_index: 0 },
-                    transform: LayerTransform::fullscreen(),
+                    transform: LayerTransform::fullscreen_stretch(),
                     vertical_transform: None,
                     visible: true,
                     visible_vertical: true,
@@ -741,6 +743,11 @@ impl RustCastApp {
             app_is_foreground: true,
             last_fg_check: Instant::now(),
             show_creator_rail,
+            undo_history: UndoHistory::new(StudioSnapshot {
+                scenes: scenes.clone(),
+                active_scene,
+                selected_layer_id,
+            }),
             scenes,
             active_scene,
             selected_layer_id,
@@ -912,6 +919,7 @@ impl RustCastApp {
     }
 
     fn reload_saved_static_layers(&mut self) {
+        let mut uploaded_ids = Vec::new();
         if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
             for scene in &self.scenes {
                 for layer in &scene.layers {
@@ -932,9 +940,56 @@ impl RustCastApp {
                                 rgba,
                             },
                         );
+                        uploaded_ids.push(layer.id);
                     }
                 }
             }
+        }
+        for id in uploaded_ids {
+            if let Some(up) = self.overlay_pixel_cache.get(&id) {
+                self.push_overlay_to_gpu_streams(up);
+            }
+        }
+    }
+
+    fn apply_undo_snapshot(&mut self, snap: StudioSnapshot) {
+        self.dragging_layer = false;
+        self.canvas_drag_mode = CanvasDragMode::None;
+        self.canvas_drag_start_transform = None;
+        self.scenes = snap.scenes;
+        self.active_scene = snap
+            .active_scene
+            .min(self.scenes.len().saturating_sub(1));
+        self.selected_layer_id = snap.selected_layer_id;
+        self.reload_saved_static_layers();
+        self.sync_scene_captures();
+        self.canvas_dirty = true;
+        let _ = self.save_studio_config();
+    }
+
+    fn perform_undo(&mut self) {
+        if let Some(snap) =
+            self.undo_history
+                .undo(&self.scenes, self.active_scene, self.selected_layer_id)
+        {
+            self.apply_undo_snapshot(snap);
+            let left = self.undo_history.undo_len();
+            if left > 0 {
+                self.toast(format!("Undid change ({left} left)"));
+            } else {
+                self.toast("Undid last change");
+            }
+        } else {
+            self.toast("Nothing to undo");
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        if let Some(snap) = self.undo_history.redo() {
+            self.apply_undo_snapshot(snap);
+            self.toast("Redid change");
+        } else {
+            self.toast("Nothing to redo");
         }
     }
 
@@ -1316,7 +1371,11 @@ impl RustCastApp {
         };
 
         let mut primary_capture: Option<FrameConsumer> = None;
-        let mut primary_transform = LayerTransform::fullscreen();
+        let mut primary_transform = if target == CanvasTarget::Landscape {
+            LayerTransform::fullscreen_stretch()
+        } else {
+            LayerTransform::fullscreen()
+        };
         let mut overlays: Vec<GpuOverlaySpec> = Vec::new();
 
         for layer in &scene.layers {
@@ -4638,7 +4697,7 @@ impl RustCastApp {
                                                 kind: LayerKind::DisplayCapture {
                                                     monitor_index: mon_idx,
                                                 },
-                                                transform: LayerTransform::fullscreen(),
+                                                transform: LayerTransform::fullscreen_stretch(),
                                                 vertical_transform: None,
                                                 visible: true,
                                                 visible_vertical: true,
@@ -4658,9 +4717,7 @@ impl RustCastApp {
                                                     hwnd: win.hwnd,
                                                     title: win.title.clone(),
                                                 },
-                                                transform: LayerTransform::from_box(
-                                                    0.15, 0.15, 0.65, 0.65, 1.0, 0.02,
-                                                ),
+                                                transform: LayerTransform::fullscreen_stretch(),
                                                 vertical_transform: None,
                                                 visible: true,
                                                 visible_vertical: true,
@@ -4741,7 +4798,7 @@ impl RustCastApp {
                                                                     monitor_index: mon_idx,
                                                                 },
                                                                 transform:
-                                                                    LayerTransform::fullscreen(),
+                                                                    LayerTransform::fullscreen_stretch(),
                                                                 vertical_transform: None,
                                                                 visible: true,
                                                                 visible_vertical: true,
@@ -4806,10 +4863,8 @@ impl RustCastApp {
                                                                     hwnd: win.hwnd,
                                                                     title: win.title.clone(),
                                                                 },
-                                                                transform: LayerTransform::from_box(
-                                                                    0.15, 0.15, 0.65, 0.65, 1.0,
-                                                                    0.02,
-                                                                ),
+                                                                transform:
+                                                                    LayerTransform::fullscreen_stretch(),
                                                                 vertical_transform: None,
                                                                 visible: true,
                                                                 visible_vertical: true,
@@ -8975,6 +9030,7 @@ impl RustCastApp {
 
                 // Clean, non-overlapping transform inspector bar pinned cleanly ABOVE the canvas(es)
                 let mut z_action: Option<(usize, bool)> = None;
+                let mut history_action: Option<bool> = None;
                 let mut refresh_web_id: Option<u64> = None;
                 let mut open_web_window: Option<(String, u32, u32)> = None;
                 let active_target = self.active_canvas;
@@ -9103,7 +9159,11 @@ impl RustCastApp {
 
                                     if ui.small_button("Fit Full").clicked() {
                                         *layer.transform_mut_for(active_target) =
-                                            LayerTransform::fullscreen();
+                                            if active_target == CanvasTarget::Landscape {
+                                                LayerTransform::fullscreen_stretch()
+                                            } else {
+                                                LayerTransform::fullscreen()
+                                            };
                                         self.canvas_dirty = true;
                                     }
                                 });
@@ -9113,6 +9173,27 @@ impl RustCastApp {
                                 }
                                 if ui.small_button("Down").on_hover_text("Send Back").clicked() {
                                     z_action = Some((idx, false));
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        self.undo_history.can_undo(),
+                                        egui::Button::new("Undo").small(),
+                                    )
+                                    .on_hover_text("Undo last change (Alt+Z or Ctrl+Z)")
+                                    .clicked()
+                                {
+                                    history_action = Some(false);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.undo_history.can_redo(),
+                                        egui::Button::new("Redo").small(),
+                                    )
+                                    .on_hover_text("Redo change (Alt+Shift+Z or Ctrl+Y)")
+                                    .clicked()
+                                {
+                                    history_action = Some(true);
                                 }
                                 if let LayerKind::WebOverlay {
                                     url, width, height, ..
@@ -9164,6 +9245,13 @@ impl RustCastApp {
                         scene.move_layer_down(idx);
                     }
                     self.canvas_dirty = true;
+                }
+                if let Some(is_redo) = history_action {
+                    if is_redo {
+                        self.perform_redo();
+                    } else {
+                        self.perform_undo();
+                    }
                 }
 
                 // Use remaining rect BELOW the layer bar so the canvas(es) NEVER overlap it!
@@ -9445,6 +9533,40 @@ impl eframe::App for RustCastApp {
                 .frame(egui::Frame::new().fill(theme::BG_DEEP))
                 .show(ui, |_| {});
         } else {
+            // Studio Undo (Alt+Z / Ctrl+Z) & Redo (Alt+Shift+Z / Ctrl+Shift+Z / Ctrl+Y)
+            // Guarded so typing inside text fields is never intercepted.
+            if !ui.ctx().egui_wants_keyboard_input() {
+                let (want_undo, want_redo) = ui.ctx().input(|i| {
+                    let alt_z = i.modifiers.alt
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.command
+                        && !i.modifiers.shift
+                        && i.key_pressed(egui::Key::Z);
+                    let ctrl_z = (i.modifiers.ctrl || i.modifiers.command)
+                        && !i.modifiers.alt
+                        && !i.modifiers.shift
+                        && i.key_pressed(egui::Key::Z);
+                    let alt_shift_z = i.modifiers.alt
+                        && i.modifiers.shift
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.command
+                        && i.key_pressed(egui::Key::Z);
+                    let ctrl_shift_z = (i.modifiers.ctrl || i.modifiers.command)
+                        && i.modifiers.shift
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::Z);
+                    let ctrl_y = (i.modifiers.ctrl || i.modifiers.command)
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::Y);
+                    (alt_z || ctrl_z, alt_shift_z || ctrl_shift_z || ctrl_y)
+                });
+                if want_undo {
+                    self.perform_undo();
+                } else if want_redo {
+                    self.perform_redo();
+                }
+            }
+
             self.draw_top_bar(ui);
             self.draw_status_bar(ui);
             self.draw_creator_rail(ui);
@@ -9458,6 +9580,15 @@ impl eframe::App for RustCastApp {
             self.draw_add_source_modal(ui.ctx());
             self.draw_settings_modal(ui.ctx());
             self.draw_tikfinity_confirm_modal(ui.ctx());
+
+            let interaction_active =
+                self.dragging_layer || ui.ctx().input(|i| i.pointer.any_down());
+            self.undo_history.observe(
+                &self.scenes,
+                self.active_scene,
+                self.selected_layer_id,
+                interaction_active,
+            );
         }
 
         // Frame-paced repaints: NEVER busy-spin uncapped on Mailbox/unlocked swapchains!

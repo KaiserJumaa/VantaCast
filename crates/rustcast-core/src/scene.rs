@@ -284,6 +284,16 @@ impl LayerTransform {
         }
     }
 
+    /// Fullscreen stretched framing for 16:9 Landscape gameplay capture so 4:3 stretched
+    /// resolutions (e.g. Valorant `1440x1080` -> `1920x1080`) fill edge-to-edge with zero
+    /// top, bottom, or side cropping.
+    pub fn fullscreen_stretch() -> Self {
+        Self {
+            fit_mode: LayerFitMode::Stretch,
+            ..Self::fullscreen()
+        }
+    }
+
     pub fn from_box(
         x: f32,
         y: f32,

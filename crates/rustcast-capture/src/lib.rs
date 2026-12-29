@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     ID3D11Device, ID3D11Texture2D,
@@ -340,22 +340,46 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
         let device = frame.device();
         let context = frame.device_context();
         let src_desc = *frame.desc();
+        let copy_w = width.min(src_desc.Width);
+        let copy_h = height.min(src_desc.Height);
+        if copy_w == 0 || copy_h == 0 {
+            return Ok(());
+        }
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: copy_w,
+            bottom: copy_h,
+            back: 1,
+        };
 
         // ZERO-COPY GPU-DIRECT FAST PATH (0.0 MB/s PCIe, 0% CPU):
-        // Copies WGC texture into ping-pong DXGI shared texture in VRAM, Flushes, and wakes NVENC!
+        // Uses `CopySubresourceRegion` with exact content bounds `[0..copy_w, 0..copy_h]` so
+        // mid-stream resolution switches (e.g. 1920x1080 <-> 1440x1080 Valorant stretched) NEVER
+        // fail silently or include stale WGC pool borders!
         if gpu_direct {
-            self.ensure_shared_ring(device, width, height, &src_desc)?;
+            self.ensure_shared_ring(device, copy_w, copy_h, &src_desc)?;
             let s_idx = self.shared_write_idx;
             if let Some((dst_shared, handle_raw)) = &self.shared_ring[s_idx] {
                 unsafe {
-                    context.CopyResource(dst_shared, frame.as_raw_texture());
+                    context.CopySubresourceRegion(
+                        dst_shared,
+                        0,
+                        0,
+                        0,
+                        0,
+                        frame.as_raw_texture(),
+                        0,
+                        Some(&src_box),
+                    );
                     context.Flush();
                 }
                 self.shared_seq = self.shared_seq.wrapping_add(1);
                 self.producer.publish_gpu_shared(GpuSharedFrame {
                     shared_handle: *handle_raw,
-                    width,
-                    height,
+                    width: copy_w,
+                    height: copy_h,
                     seq: self.shared_seq,
                     captured_at,
                 });
@@ -368,7 +392,9 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             return Ok(());
         }
 
-        self.ensure_staging_ring(device, width, height, &src_desc)?;
+        self.ensure_staging_ring(device, copy_w, copy_h, &src_desc)?;
+        let width = copy_w;
+        let height = copy_h;
 
         let write_idx = self.write_idx;
         let read_idx = 1 - write_idx;
@@ -449,7 +475,16 @@ impl GraphicsCaptureApiHandler for MonitorCaptureHandler {
             && let Some(dst_tex) = &self.staging[slot]
         {
             unsafe {
-                context.CopyResource(dst_tex, frame.as_raw_texture());
+                context.CopySubresourceRegion(
+                    dst_tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    frame.as_raw_texture(),
+                    0,
+                    Some(&src_box),
+                );
                 context.Flush();
             }
             self.slot_ready[slot] = true;

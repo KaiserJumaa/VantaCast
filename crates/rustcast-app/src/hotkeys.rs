@@ -54,6 +54,8 @@ pub const HOTKEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl + Shift + R", "Start / Stop Recording"),
     ("Ctrl + Shift + S", "Save Last 30s Clip"),
     ("Ctrl + Shift + G", "Toggle Gaming Mode (0% UI GPU)"),
+    ("Alt + Z / Ctrl + Z", "Undo Last Studio Change"),
+    ("Alt + Shift + Z / Ctrl + Y", "Redo Studio Change"),
 ];
 
 /// Background global hotkey listener using native Win32 `RegisterHotKey`.

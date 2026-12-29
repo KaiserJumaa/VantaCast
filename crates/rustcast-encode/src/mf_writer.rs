@@ -3,7 +3,7 @@
 
 use crate::EncodeError;
 use crate::convert::pack_u64;
-use crate::sample_pool::MfSamplePool;
+use crate::sample_pool::{MfSamplePool, MfSessionGuard};
 use std::path::Path;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
@@ -110,7 +110,7 @@ pub struct Mp4HardwareWriter {
     last_audio_hns: i64,
     video_pool: MfSamplePool,
     audio_pool: MfSamplePool,
-    mf_started: bool,
+    _mf_guard: MfSessionGuard,
 }
 
 impl Mp4HardwareWriter {
@@ -281,7 +281,7 @@ impl Mp4HardwareWriter {
                     last_audio_hns: -1,
                     video_pool: MfSamplePool::new(6),
                     audio_pool: MfSamplePool::new(4),
-                    mf_started: true,
+                    _mf_guard: MfSessionGuard,
                 })
             })();
 
@@ -347,31 +347,14 @@ impl Mp4HardwareWriter {
     }
 
     /// Flushes encoders and writes the final `.mp4` `moov` index so the file is playable.
-    pub fn finalize(mut self) -> Result<(), EncodeError> {
+    pub fn finalize(self) -> Result<(), EncodeError> {
         unsafe {
             self.writer
                 .Finalize()
                 .map_err(|e| EncodeError::MediaFoundation(format!("Finalize: {e}")))?;
         }
-        // Prevent double shutdown on Drop after successful finalize
-        if self.mf_started {
-            self.mf_started = false;
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
+        // `self` drops here: `writer`, `video_pool`, `audio_pool` release BEFORE `_mf_guard` runs `MFShutdown()`!
         Ok(())
-    }
-}
-
-impl Drop for Mp4HardwareWriter {
-    fn drop(&mut self) {
-        if self.mf_started {
-            self.mf_started = false;
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
     }
 }
 

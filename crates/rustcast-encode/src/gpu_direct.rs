@@ -11,7 +11,7 @@ use crate::convert::pack_u64;
 use crate::h264::is_keyframe_annex_b;
 use crate::live_encoder::EncodedVideoPacket;
 use crate::mf_writer::Mp4EncoderConfig;
-use crate::sample_pool::com_refcount;
+use crate::sample_pool::{MfSessionGuard, com_refcount};
 use std::collections::HashMap;
 use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
@@ -109,36 +109,39 @@ struct CachedOverlayTex {
 /// on NVIDIA's fixed-function Video Processing Engine (`ID3D11VideoProcessor`) -> feeds pooled VRAM
 /// `DXGI_FORMAT_NV12` surface straight into `NVIDIA H.264 Encoder MFT` via `IMFDXGIDeviceManager`!
 pub struct GpuDirectH264Encoder {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
-    vp_enum: ID3D11VideoProcessorEnumerator,
-    vp: ID3D11VideoProcessor,
-    vp_src_size: [u32; 2],
-    out_size: [u32; 2],
-    max_input_streams: usize,
+    // Media Foundation MFT & samples MUST be declared (and therefore dropped) BEFORE D3D11 device
+    // and BEFORE `_mf_guard` calls `MFShutdown()`!
+    mft: IMFTransform,
+    codec_api: Option<ICodecAPI>,
+    event_gen: Option<IMFMediaEventGenerator>,
+    reusable_out_sample: Option<IMFSample>,
+    /// Ring of pooled VRAM NV12 surfaces checked via COM refcount before reuse (0 VRAM allocs/frame!).
+    nv12_pool: Vec<PooledNv12Surface>,
+    /// Media Foundation DXGI device manager kept alive for the lifetime of the MFT.
+    _dxgi_mgr: IMFDXGIDeviceManager,
     /// Cached opened shared capture textures keyed by raw Win32 DXGI shared `HANDLE` value
     /// (supports 2-slot ping-pong shared ring with zero per-frame `OpenSharedResource` overhead!).
     cached_shared: HashMap<isize, (ID3D11Texture2D, ID3D11VideoProcessorInputView, [u32; 2])>,
     /// Static/web overlay textures cached in VRAM (uploaded ONLY when changed).
     overlays: HashMap<u64, CachedOverlayTex>,
-    /// Ring of pooled VRAM NV12 surfaces checked via COM refcount before reuse (0 VRAM allocs/frame!).
-    nv12_pool: Vec<PooledNv12Surface>,
-    /// Media Foundation DXGI device manager kept alive for the lifetime of the MFT.
-    _dxgi_mgr: IMFDXGIDeviceManager,
-    mft: IMFTransform,
-    codec_api: Option<ICodecAPI>,
-    event_gen: Option<IMFMediaEventGenerator>,
+    vp: ID3D11VideoProcessor,
+    vp_enum: ID3D11VideoProcessorEnumerator,
+    video_context: ID3D11VideoContext,
+    video_device: ID3D11VideoDevice,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
+    vp_src_size: [u32; 2],
+    out_size: [u32; 2],
+    max_input_streams: usize,
     encoder_name: String,
     provides_samples: bool,
     output_buf_size: u32,
-    reusable_out_sample: Option<IMFSample>,
     pending_input_requests: usize,
     gop_frames: u64,
     frames_submitted: u64,
     vpe_frames_encoded: u64,
-    mf_started: bool,
+    /// MUST stay the very last field so `MFShutdown()` runs after all COM/MFT/D3D11 drops!
+    _mf_guard: MfSessionGuard,
 }
 
 impl GpuDirectH264Encoder {
@@ -309,7 +312,7 @@ impl GpuDirectH264Encoder {
                         gop_frames,
                         frames_submitted: 0,
                         vpe_frames_encoded: 0,
-                        mf_started: true,
+                        _mf_guard: MfSessionGuard,
                     });
                 }
                 Err(e) => last_err = e,
@@ -804,12 +807,8 @@ impl GpuDirectH264Encoder {
 
 impl Drop for GpuDirectH264Encoder {
     fn drop(&mut self) {
-        if self.mf_started {
-            self.mf_started = false;
-            unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = MFShutdown();
-            }
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
     }
 }

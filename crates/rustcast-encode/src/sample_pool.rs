@@ -12,8 +12,26 @@
 
 use crate::EncodeError;
 use std::ffi::c_void;
-use windows::Win32::Media::MediaFoundation::{IMFSample, MFCreateMemoryBuffer, MFCreateSample};
+use windows::Win32::Media::MediaFoundation::{
+    IMFSample, MFCreateMemoryBuffer, MFCreateSample, MFShutdown,
+};
 use windows::core::Interface;
+
+/// RAII guard that calls `MFShutdown()` ONLY AFTER every Media Foundation COM object
+/// (`IMFTransform`, `IMFSample`, `IMFDXGIDeviceManager`, `IMFSinkWriter`) has been released.
+///
+/// Always place `_mf_guard: MfSessionGuard` as the **VERY LAST** field of any encoder struct
+/// so Rust's top-to-bottom field drop order guarantees zero use-after-`MFShutdown` crashes
+/// when multiple hardware encoders tear down concurrently (e.g. dual 16:9 + 9:16 streaming).
+pub(crate) struct MfSessionGuard;
+
+impl Drop for MfSessionGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
 
 struct PooledSample {
     sample: IMFSample,

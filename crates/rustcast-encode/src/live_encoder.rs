@@ -5,7 +5,7 @@ use crate::EncodeError;
 use crate::convert::pack_u64;
 use crate::h264::is_keyframe_annex_b;
 use crate::mf_writer::Mp4EncoderConfig;
-use crate::sample_pool::MfSamplePool;
+use crate::sample_pool::{MfSamplePool, MfSessionGuard};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -60,7 +60,7 @@ pub struct LiveH264Encoder {
     pending_input_requests: usize,
     gop_frames: u64,
     frames_submitted: u64,
-    mf_started: bool,
+    _mf_guard: MfSessionGuard,
 }
 
 impl LiveH264Encoder {
@@ -288,7 +288,7 @@ impl LiveH264Encoder {
             pending_input_requests: 0,
             gop_frames,
             frames_submitted: 0,
-            mf_started: true,
+            _mf_guard: MfSessionGuard,
         })
     }
 
@@ -454,12 +454,8 @@ impl LiveH264Encoder {
 
 impl Drop for LiveH264Encoder {
     fn drop(&mut self) {
-        if self.mf_started {
-            self.mf_started = false;
-            unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = MFShutdown();
-            }
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
     }
 }
@@ -471,7 +467,7 @@ pub struct LiveAacEncoder {
     output_buf_size: u32,
     reusable_out_sample: Option<IMFSample>,
     input_pool: MfSamplePool,
-    mf_started: bool,
+    _mf_guard: MfSessionGuard,
 }
 
 impl LiveAacEncoder {
@@ -602,7 +598,7 @@ impl LiveAacEncoder {
                     output_buf_size,
                     reusable_out_sample,
                     input_pool: MfSamplePool::new(4),
-                    mf_started: true,
+                    _mf_guard: MfSessionGuard,
                 })
             })();
 
@@ -650,12 +646,8 @@ impl LiveAacEncoder {
 
 impl Drop for LiveAacEncoder {
     fn drop(&mut self) {
-        if self.mf_started {
-            self.mf_started = false;
-            unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = MFShutdown();
-            }
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
     }
 }
