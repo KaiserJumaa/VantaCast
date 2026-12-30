@@ -232,14 +232,14 @@ impl RustCastApp {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new("Reply login (optional):")
+                                                RichText::new("Auth (Follows & Reply):")
                                                     .size(10.5)
                                                     .color(theme::MUTED),
                                             );
                                             if ui
                                                 .small_button("Get Twitch Auth")
                                                 .on_hover_text(
-                                                    "Opens twitchtokengenerator.com — select 'Bot Chat Token', copy Access Token, then click Paste Token",
+                                                    "Opens pre-configured VantaCast Twitch Auth (Follow alerts, Chat reply, Title sync) — authorize, copy Access Token, then click Paste Token",
                                                 )
                                                 .clicked()
                                             {
@@ -248,7 +248,7 @@ impl RustCastApp {
                                                 ) {
                                                     Ok(()) => {
                                                         toast_msg = Some(
-                                                            "Opened Twitch Token Generator — select Bot Chat Token, copy Access Token & click Paste Token"
+                                                            "Opened VantaCast Twitch Auth (scopes pre-selected) — copy Access Token & click Paste Token"
                                                                 .to_owned(),
                                                         );
                                                     }
@@ -1104,7 +1104,7 @@ impl RustCastApp {
                                                     if ui
                                                         .small_button("Get Twitch Auth")
                                                         .on_hover_text(
-                                                            "On twitchtokengenerator.com, choose Custom Scope Token, check 'channel:manage:broadcast' (+ chat:read/edit), copy Access Token, then click Paste Token",
+                                                            "Opens pre-configured VantaCast Twitch Auth (Title/Game sync + Follow alerts + Chat) — authorize, copy Access Token, then click Paste Token",
                                                         )
                                                         .clicked()
                                                     {
@@ -1112,7 +1112,7 @@ impl RustCastApp {
                                                             connect::TWITCH_CHAT_OAUTH_URL,
                                                         );
                                                         toast_msg = Some(
-                                                            "Enable 'channel:manage:broadcast' on twitchtokengenerator.com, copy Access Token & click Paste Token"
+                                                            "Opened VantaCast Twitch Auth (scopes pre-selected) — copy Access Token & click Paste Token"
                                                                 .to_owned(),
                                                         );
                                                     }

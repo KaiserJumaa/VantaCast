@@ -6,12 +6,11 @@
 
 use super::{FastConnectTab, RustCastApp};
 use crate::alerts::ActivityFilter;
-use crate::icons;
-use crate::{theme, widgets};
+use crate::{connect, icons, theme, widgets};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use rustcast_chat::{
-    ActivityKind, ChatBadge, ChatPlatform, PlatformConnectionState, UnifiedActivityEvent,
-    UnifiedChatMessage,
+    ActivityKind, ChatBadge, ChatPlatform, PlatformConnectionState, TwitchFollowAlertState,
+    UnifiedActivityEvent, UnifiedChatMessage,
 };
 
 impl RustCastApp {
@@ -108,7 +107,97 @@ impl RustCastApp {
                             self.activity_filter = filt;
                         }
                     }
+                    if self.chat_manager.twitch_follow_state() == TwitchFollowAlertState::Ready {
+                        ui.label(
+                            RichText::new("Follows Live")
+                                .size(10.0)
+                                .strong()
+                                .color(theme::OK),
+                        )
+                        .on_hover_text(
+                            "Twitch EventSub live Follow alerts are active (0% idle CPU/GPU)",
+                        );
+                    }
                 });
+
+                // 1-click helper banner if Twitch is connected without live Follow alert permission
+                let tw_follow_state = self.chat_manager.twitch_follow_state();
+                if matches!(
+                    tw_follow_state,
+                    TwitchFollowAlertState::NoToken | TwitchFollowAlertState::MissingScope
+                ) {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::ELEVATED)
+                        .stroke(Stroke::new(1.0, theme::LINE_STRONG))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            let hint = if tw_follow_state == TwitchFollowAlertState::MissingScope {
+                                "Refresh Twitch Auth to enable live Follow alerts"
+                            } else {
+                                "Connect Twitch Auth to get live Follow alerts"
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(hint).size(10.5).color(theme::INK),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if ui
+                                    .small_button("Get Twitch Auth")
+                                    .on_hover_text(
+                                        "Opens pre-filled VantaCast Twitch Auth (Follows + Chat + Title), copy Access Token, then click Paste Token",
+                                    )
+                                    .clicked()
+                                {
+                                    match connect::open_url_in_browser(
+                                        connect::TWITCH_CHAT_OAUTH_URL,
+                                    ) {
+                                        Ok(()) => self.toast(
+                                            "Authorize VantaCast on Twitch, copy Access Token, then click Paste Token",
+                                        ),
+                                        Err(e) => self.toast(e),
+                                    }
+                                }
+                                if ui.small_button("Paste Token").clicked() {
+                                    if let Some(tok) = connect::read_clipboard_text()
+                                        .and_then(|s| connect::normalize_twitch_oauth_token(&s))
+                                    {
+                                        self.twitch_oauth_draft = tok;
+                                        self.auto_connect_chat = true;
+                                        if !self.twitch_channel_draft.trim().is_empty() {
+                                            if self.twitch_username_draft.trim().is_empty() {
+                                                self.twitch_username_draft =
+                                                    self.twitch_channel_draft.clone();
+                                            }
+                                            let _ = self.chat_manager.connect_twitch(
+                                                &self.twitch_channel_draft,
+                                                Some(&self.twitch_username_draft),
+                                                Some(&self.twitch_oauth_draft),
+                                            );
+                                            self.toast(
+                                                "Twitch Auth saved — live Follow alerts connecting",
+                                            );
+                                        } else {
+                                            self.trigger_twitch_login_resolve();
+                                            self.toast(
+                                                "Twitch Auth saved — connecting channel and live Follow alerts",
+                                            );
+                                        }
+                                        let _ = self.save_studio_config();
+                                    } else {
+                                        self.toast(
+                                            "Clipboard empty — click Get Twitch Auth first",
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                }
                 ui.separator();
 
                 let matching: Vec<&UnifiedActivityEvent> = self

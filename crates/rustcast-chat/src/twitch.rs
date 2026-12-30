@@ -9,7 +9,7 @@ use crate::{
     ActivityKind, ChatBadge, ChatEmoteSpan, ChatError, ChatEvent, ChatPlatform,
     PlatformConnectionState, UnifiedActivityEvent, UnifiedChatMessage, set_status,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -20,13 +20,44 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, connect};
 
 const TWITCH_IRC_WS_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+const TWITCH_EVENTSUB_WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 const DEFAULT_TWITCH_RGB: [u8; 3] = [169, 112, 255];
+
+/// Live connection state of Twitch EventSub `channel.follow` v2 alerts (0% idle CPU/GPU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchFollowAlertState {
+    Inactive,
+    NoToken,
+    Connecting,
+    Ready,
+    MissingScope,
+    Error(String),
+}
+
+/// Parsed Twitch EventSub WebSocket frame action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchEventSubAction {
+    Welcome {
+        session_id: String,
+    },
+    Follow {
+        message_id: String,
+        event: UnifiedActivityEvent,
+    },
+    Reconnect {
+        url: String,
+    },
+    Keepalive,
+    Revoked,
+    Ignored,
+}
 
 /// Result of parsing one IRC line from Twitch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwitchParsedLine {
     Ping(String),
     Chat(UnifiedChatMessage),
+    ChatAndActivity(UnifiedChatMessage, UnifiedActivityEvent),
     Activity(UnifiedActivityEvent),
     Ignored,
 }
@@ -186,14 +217,27 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                 .map(|raw| parse_twitch_emotes_tag(raw, char_offset, clean_body.chars().count()))
                 .unwrap_or_default();
 
-            TwitchParsedLine::Chat(UnifiedChatMessage {
+            let chat_msg = UnifiedChatMessage {
                 platform: ChatPlatform::Twitch,
-                author,
+                author: author.clone(),
                 author_rgb: color_rgb,
                 badges,
                 body: clean_body,
                 emotes,
-            })
+            };
+
+            if let Some(bits) = bits_amount.filter(|&b| b > 0) {
+                let alert = UnifiedActivityEvent {
+                    platform: ChatPlatform::Twitch,
+                    kind: ActivityKind::Bits,
+                    user: author,
+                    action: format!("cheered {bits} Bits on Twitch"),
+                    age: "now".to_owned(),
+                };
+                TwitchParsedLine::ChatAndActivity(chat_msg, alert)
+            } else {
+                TwitchParsedLine::Chat(chat_msg)
+            }
         }
         "USERNOTICE" => {
             let user = display_name
@@ -425,15 +469,424 @@ fn load_7tv_emotes_into(room_id: &str, target: &Arc<Mutex<HashMap<String, String
     });
 }
 
+/// Parses one JSON message from Twitch EventSub WebSocket (`wss://eventsub.wss.twitch.tv/ws`).
+pub fn parse_twitch_eventsub_message(raw_json: &str) -> TwitchEventSubAction {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return TwitchEventSubAction::Ignored;
+    };
+    let msg_type = val
+        .pointer("/metadata/message_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match msg_type {
+        "session_welcome" => {
+            if let Some(id) = val
+                .pointer("/payload/session/id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                TwitchEventSubAction::Welcome {
+                    session_id: id.to_owned(),
+                }
+            } else {
+                TwitchEventSubAction::Ignored
+            }
+        }
+        "session_keepalive" => TwitchEventSubAction::Keepalive,
+        "session_reconnect" => {
+            if let Some(url) = val
+                .pointer("/payload/session/reconnect_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("wss://"))
+            {
+                TwitchEventSubAction::Reconnect {
+                    url: url.to_owned(),
+                }
+            } else {
+                TwitchEventSubAction::Ignored
+            }
+        }
+        "revocation" => TwitchEventSubAction::Revoked,
+        "notification" => {
+            let sub_type = val
+                .pointer("/metadata/subscription_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if sub_type != "channel.follow" {
+                return TwitchEventSubAction::Ignored;
+            }
+            let message_id = val
+                .pointer("/metadata/message_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let user = val
+                .pointer("/payload/event/user_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    val.pointer("/payload/event/user_login")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("Twitch Viewer")
+                .to_owned();
+            TwitchEventSubAction::Follow {
+                message_id,
+                event: UnifiedActivityEvent {
+                    platform: ChatPlatform::Twitch,
+                    kind: ActivityKind::Follow,
+                    user,
+                    action: "just followed on Twitch".to_owned(),
+                    age: "now".to_owned(),
+                },
+            }
+        }
+        _ => TwitchEventSubAction::Ignored,
+    }
+}
+
+fn set_follow_state(
+    slot: &Arc<Mutex<TwitchFollowAlertState>>,
+    state: TwitchFollowAlertState,
+) {
+    if let Ok(mut g) = slot.lock() {
+        *g = state;
+    }
+}
+
+struct EventSubIdentity {
+    client_id: String,
+    user_id: String,
+    broadcaster_id: String,
+    clean_token: String,
+}
+
+fn resolve_eventsub_identity(
+    oauth_token: &str,
+    channel: &str,
+) -> Result<EventSubIdentity, TwitchFollowAlertState> {
+    let token = strip_twitch_oauth_prefix(oauth_token);
+    if token.is_empty() {
+        return Err(TwitchFollowAlertState::NoToken);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| TwitchFollowAlertState::Error(format!("runtime error: {e}")))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| TwitchFollowAlertState::Error(format!("http client: {e}")))?;
+
+        let val_resp = client
+            .get("https://id.twitch.tv/oauth2/validate")
+            .header("Authorization", format!("OAuth {token}"))
+            .send()
+            .await
+            .map_err(|e| TwitchFollowAlertState::Error(format!("validate failed: {e}")))?;
+        if val_resp.status().as_u16() == 401 {
+            return Err(TwitchFollowAlertState::MissingScope);
+        }
+        if !val_resp.status().is_success() {
+            return Err(TwitchFollowAlertState::Error(format!(
+                "validate HTTP {}",
+                val_resp.status().as_u16()
+            )));
+        }
+        let val_json: serde_json::Value = val_resp
+            .json()
+            .await
+            .map_err(|e| TwitchFollowAlertState::Error(format!("validate JSON: {e}")))?;
+
+        let client_id = val_json
+            .get("client_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| TwitchFollowAlertState::Error("missing client_id".to_owned()))?
+            .to_owned();
+        let user_id = val_json
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| TwitchFollowAlertState::Error("missing user_id".to_owned()))?
+            .to_owned();
+        let login = val_json
+            .get("login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let has_follow_scope = val_json
+            .get("scopes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|s| s.as_str() == Some("moderator:read:followers"))
+            })
+            .unwrap_or(false);
+        if !has_follow_scope {
+            return Err(TwitchFollowAlertState::MissingScope);
+        }
+
+        let broadcaster_id = if login.eq_ignore_ascii_case(channel) {
+            user_id.clone()
+        } else {
+            let user_resp = client
+                .get("https://api.twitch.tv/helix/users")
+                .query(&[("login", channel)])
+                .header("Client-Id", &client_id)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .map_err(|e| TwitchFollowAlertState::Error(format!("lookup channel: {e}")))?;
+            if !user_resp.status().is_success() {
+                return Err(TwitchFollowAlertState::Error(format!(
+                    "lookup channel HTTP {}",
+                    user_resp.status().as_u16()
+                )));
+            }
+            let uj: serde_json::Value = user_resp
+                .json()
+                .await
+                .map_err(|e| TwitchFollowAlertState::Error(format!("users JSON: {e}")))?;
+            uj.pointer("/data/0/id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| user_id.clone())
+        };
+
+        Ok(EventSubIdentity {
+            client_id,
+            user_id,
+            broadcaster_id,
+            clean_token: token,
+        })
+    })
+}
+
+fn subscribe_eventsub_follow(
+    ident: &EventSubIdentity,
+    session_id: &str,
+) -> Result<(), TwitchFollowAlertState> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| TwitchFollowAlertState::Error(format!("runtime error: {e}")))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| TwitchFollowAlertState::Error(format!("http client: {e}")))?;
+
+        let body = serde_json::json!({
+            "type": "channel.follow",
+            "version": "2",
+            "condition": {
+                "broadcaster_user_id": ident.broadcaster_id,
+                "moderator_user_id": ident.user_id
+            },
+            "transport": {
+                "method": "websocket",
+                "session_id": session_id
+            }
+        });
+
+        let resp = client
+            .post("https://api.twitch.tv/helix/eventsub/subscriptions")
+            .header("Client-Id", &ident.client_id)
+            .header("Authorization", format!("Bearer {}", ident.clean_token))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| TwitchFollowAlertState::Error(format!("EventSub subscribe failed: {e}")))?;
+
+        let code = resp.status().as_u16();
+        if resp.status().is_success() {
+            Ok(())
+        } else if code == 401 || code == 403 {
+            Err(TwitchFollowAlertState::MissingScope)
+        } else {
+            let txt = resp.text().await.unwrap_or_default();
+            Err(TwitchFollowAlertState::Error(format!(
+                "EventSub HTTP {code}: {txt}"
+            )))
+        }
+    })
+}
+
+fn run_twitch_eventsub_loop(
+    channel: String,
+    oauth_token: String,
+    event_tx: crate::ChatEventSender,
+    follow_state: Arc<Mutex<TwitchFollowAlertState>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    set_follow_state(&follow_state, TwitchFollowAlertState::Connecting);
+
+    let ident = loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        match resolve_eventsub_identity(&oauth_token, &channel) {
+            Ok(id) => break id,
+            Err(TwitchFollowAlertState::MissingScope) => {
+                set_follow_state(&follow_state, TwitchFollowAlertState::MissingScope);
+                return;
+            }
+            Err(TwitchFollowAlertState::NoToken) => {
+                set_follow_state(&follow_state, TwitchFollowAlertState::NoToken);
+                return;
+            }
+            Err(other) => {
+                set_follow_state(&follow_state, other);
+                sleep_interruptible(Duration::from_secs(15), &stop_flag);
+            }
+        }
+    };
+
+    let mut next_url = TWITCH_EVENTSUB_WS_URL.to_owned();
+    let mut is_reconnect = false;
+    let mut seen_ids: VecDeque<String> = VecDeque::with_capacity(64);
+
+    while !stop_flag.load(Ordering::Acquire) {
+        match connect(next_url.as_str()) {
+            Ok((mut ws, _)) => {
+                set_ws_read_timeout(ws.get_ref(), Some(Duration::from_millis(200)));
+                let mut requested_reconnect: Option<String> = None;
+
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        let _ = ws.close(None);
+                        return;
+                    }
+                    match ws.read() {
+                        Ok(Message::Text(txt)) => {
+                            match parse_twitch_eventsub_message(txt.as_str()) {
+                                TwitchEventSubAction::Welcome { session_id } => {
+                                    if is_reconnect {
+                                        set_follow_state(&follow_state, TwitchFollowAlertState::Ready);
+                                    } else {
+                                        match subscribe_eventsub_follow(&ident, &session_id) {
+                                            Ok(()) => {
+                                                set_follow_state(
+                                                    &follow_state,
+                                                    TwitchFollowAlertState::Ready,
+                                                );
+                                            }
+                                            Err(TwitchFollowAlertState::MissingScope) => {
+                                                set_follow_state(
+                                                    &follow_state,
+                                                    TwitchFollowAlertState::MissingScope,
+                                                );
+                                                let _ = ws.close(None);
+                                                return;
+                                            }
+                                            Err(err_state) => {
+                                                set_follow_state(&follow_state, err_state);
+                                                let _ = ws.close(None);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                TwitchEventSubAction::Follow { message_id, event } => {
+                                    let is_dup = !message_id.is_empty()
+                                        && seen_ids.iter().any(|id| id == &message_id);
+                                    if !is_dup {
+                                        if !message_id.is_empty() {
+                                            if seen_ids.len() >= 64 {
+                                                seen_ids.pop_front();
+                                            }
+                                            seen_ids.push_back(message_id);
+                                        }
+                                        let _ = event_tx.send(ChatEvent::Activity(event));
+                                    }
+                                }
+                                TwitchEventSubAction::Reconnect { url } => {
+                                    requested_reconnect = Some(url);
+                                    let _ = ws.close(None);
+                                    break;
+                                }
+                                TwitchEventSubAction::Revoked => {
+                                    set_follow_state(
+                                        &follow_state,
+                                        TwitchFollowAlertState::MissingScope,
+                                    );
+                                    let _ = ws.close(None);
+                                    return;
+                                }
+                                TwitchEventSubAction::Keepalive | TwitchEventSubAction::Ignored => {}
+                            }
+                        }
+                        Ok(Message::Ping(data)) => {
+                            let _ = ws.send(Message::Pong(data));
+                        }
+                        Ok(Message::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(ref e))
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut => {}
+                        Err(err) => {
+                            if !stop_flag.load(Ordering::Acquire) {
+                                tracing::warn!(%err, "Twitch EventSub read error, reconnecting");
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(url) = requested_reconnect {
+                    next_url = url;
+                    is_reconnect = true;
+                    continue;
+                }
+            }
+            Err(err) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                tracing::warn!(%err, "Twitch EventSub connect failed");
+                set_follow_state(
+                    &follow_state,
+                    TwitchFollowAlertState::Error(err.to_string()),
+                );
+            }
+        }
+
+        next_url = TWITCH_EVENTSUB_WS_URL.to_owned();
+        is_reconnect = false;
+        sleep_interruptible(Duration::from_secs(8), &stop_flag);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_twitch_worker(
     channel: String,
     username: Option<String>,
     oauth_token: Option<String>,
     event_tx: crate::ChatEventSender,
     status_slot: Arc<Mutex<PlatformConnectionState>>,
+    follow_state: Arc<Mutex<TwitchFollowAlertState>>,
     outbound_rx: Receiver<String>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, ChatError> {
+    if let Some(tok) = oauth_token.clone() {
+        let es_channel = channel.clone();
+        let es_tx = event_tx.clone();
+        let es_state = Arc::clone(&follow_state);
+        let es_stop = Arc::clone(&stop_flag);
+        let _ = thread::Builder::new()
+            .name(format!("rustcast-tw-eventsub-{es_channel}"))
+            .spawn(move || {
+                run_twitch_eventsub_loop(es_channel, tok, es_tx, es_state, es_stop);
+            });
+    } else {
+        set_follow_state(&follow_state, TwitchFollowAlertState::NoToken);
+    }
+
     thread::Builder::new()
         .name(format!("rustcast-chat-tw-{channel}"))
         .spawn(move || {
@@ -567,6 +1020,15 @@ fn run_twitch_loop(
                                             merge_word_emotes(&msg.body, &map, &mut msg.emotes);
                                         }
                                         let _ = event_tx.send(ChatEvent::Message(msg));
+                                    }
+                                    TwitchParsedLine::ChatAndActivity(mut msg, act) => {
+                                        if let Ok(map) = third_party_emotes.lock()
+                                            && !map.is_empty()
+                                        {
+                                            merge_word_emotes(&msg.body, &map, &mut msg.emotes);
+                                        }
+                                        let _ = event_tx.send(ChatEvent::Message(msg));
+                                        let _ = event_tx.send(ChatEvent::Activity(act));
                                     }
                                     TwitchParsedLine::Activity(act) => {
                                         let _ = event_tx.send(ChatEvent::Activity(act));
@@ -991,5 +1453,54 @@ mod tests {
             "No-Backseating".to_owned(),
         ]);
         assert_eq!(tags, vec!["RankedFPS".to_owned(), "NoBackseating".to_owned()]);
+    }
+
+    #[test]
+    fn parses_twitch_bits_cheer_as_chat_and_activity() {
+        let line = "@bits=500;color=#9146FF;display-name=Kaiser :kaiser!k@k.tmi.twitch.tv PRIVMSG #friend :Cheer500 insane clutch!\r\n";
+        match parse_twitch_irc_line(line) {
+            TwitchParsedLine::ChatAndActivity(msg, act) => {
+                assert_eq!(msg.author, "Kaiser");
+                assert!(msg.badges.contains(&ChatBadge::Bits));
+                assert_eq!(act.kind, ActivityKind::Bits);
+                assert_eq!(act.user, "Kaiser");
+                assert_eq!(act.action, "cheered 500 Bits on Twitch");
+            }
+            other => panic!("expected ChatAndActivity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_twitch_eventsub_welcome_follow_and_reconnect() {
+        let welcome = r#"{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess_123"}}}"#;
+        assert_eq!(
+            parse_twitch_eventsub_message(welcome),
+            TwitchEventSubAction::Welcome {
+                session_id: "sess_123".to_owned()
+            }
+        );
+
+        let follow = r#"{"metadata":{"message_id":"msg_99","message_type":"notification","subscription_type":"channel.follow"},"payload":{"event":{"user_login":"kaiser","user_name":"Kaiser"}}}"#;
+        assert_eq!(
+            parse_twitch_eventsub_message(follow),
+            TwitchEventSubAction::Follow {
+                message_id: "msg_99".to_owned(),
+                event: UnifiedActivityEvent {
+                    platform: ChatPlatform::Twitch,
+                    kind: ActivityKind::Follow,
+                    user: "Kaiser".to_owned(),
+                    action: "just followed on Twitch".to_owned(),
+                    age: "now".to_owned(),
+                }
+            }
+        );
+
+        let reconnect = r#"{"metadata":{"message_type":"session_reconnect"},"payload":{"session":{"reconnect_url":"wss://eventsub.wss.twitch.tv/ws?id=abc"}}}"#;
+        assert_eq!(
+            parse_twitch_eventsub_message(reconnect),
+            TwitchEventSubAction::Reconnect {
+                url: "wss://eventsub.wss.twitch.tv/ws?id=abc".to_owned()
+            }
+        );
     }
 }

@@ -16,8 +16,9 @@ pub use tiktok::{
     DEFAULT_TIKFINITY_WS_URL, normalize_tiktok_relay_url, parse_tiktok_bridge_json,
 };
 pub use twitch::{
-    TwitchBroadcastUpdate, TwitchParsedLine, TwitchSyncResult, normalize_twitch_channel,
-    parse_twitch_irc_line, resolve_twitch_login_from_token, sync_twitch_broadcast_info,
+    TwitchBroadcastUpdate, TwitchEventSubAction, TwitchFollowAlertState, TwitchParsedLine,
+    TwitchSyncResult, normalize_twitch_channel, parse_twitch_eventsub_message, parse_twitch_irc_line,
+    resolve_twitch_login_from_token, sync_twitch_broadcast_info,
 };
 pub use youtube::{YouTubeTarget, normalize_youtube_target, parse_youtube_chat_response};
 
@@ -156,6 +157,7 @@ pub struct UnifiedChatManager {
     event_rx: Receiver<ChatEvent>,
     pending_events: Arc<AtomicBool>,
     twitch_status: Arc<Mutex<PlatformConnectionState>>,
+    twitch_follow_state: Arc<Mutex<TwitchFollowAlertState>>,
     tiktok_status: Arc<Mutex<PlatformConnectionState>>,
     youtube_status: Arc<Mutex<PlatformConnectionState>>,
     kick_status: Arc<Mutex<PlatformConnectionState>>,
@@ -186,6 +188,7 @@ impl UnifiedChatManager {
             event_rx,
             pending_events,
             twitch_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
+            twitch_follow_state: Arc::new(Mutex::new(TwitchFollowAlertState::Inactive)),
             tiktok_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             youtube_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
             kick_status: Arc::new(Mutex::new(PlatformConnectionState::Disconnected)),
@@ -232,6 +235,7 @@ impl UnifiedChatManager {
             token,
             self.event_tx.clone(),
             Arc::clone(&self.twitch_status),
+            Arc::clone(&self.twitch_follow_state),
             out_rx,
             Arc::clone(&stop_flag),
         )?;
@@ -251,6 +255,7 @@ impl UnifiedChatManager {
         }
         // Swap to a fresh status Arc so the winding-down worker can never overwrite new state.
         self.twitch_status = Arc::new(Mutex::new(PlatformConnectionState::Disconnected));
+        self.twitch_follow_state = Arc::new(Mutex::new(TwitchFollowAlertState::Inactive));
         let _ = self.event_tx.send(ChatEvent::Status {
             platform: ChatPlatform::Twitch,
             state: PlatformConnectionState::Disconnected,
@@ -383,6 +388,13 @@ impl UnifiedChatManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or(PlatformConnectionState::Disconnected)
+    }
+
+    pub fn twitch_follow_state(&self) -> TwitchFollowAlertState {
+        self.twitch_follow_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(TwitchFollowAlertState::Inactive)
     }
 
     pub fn tiktok_status(&self) -> PlatformConnectionState {
