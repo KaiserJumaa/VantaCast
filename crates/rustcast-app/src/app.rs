@@ -20,8 +20,8 @@ use crate::alerts::{
 };
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
-    AlertSoundConfig, AlertSoundRouting, BroadcastInfo, ChatHudConfig, SavedAudioTrack,
-    SavedStreamTarget, StudioConfig, default_recordings_dir,
+    AlertSoundConfig, AlertSoundRouting, BroadcastInfo, ChatHudConfig, LocalSecretVault,
+    SavedAudioTrack, SavedStreamTarget, StudioConfig, default_recordings_dir,
 };
 use crate::connect;
 use crate::history::{StudioSnapshot, UndoHistory};
@@ -680,6 +680,11 @@ impl RustCastApp {
                 canvas: CanvasTarget::Landscape,
             },
         ];
+        let fallback_vault = if saved_cfg.is_none() {
+            LocalSecretVault::load_default()
+        } else {
+            None
+        };
         let stream_targets: Vec<StreamTarget> = match &saved_cfg {
             Some(cfg) if !cfg.stream_targets.is_empty() => cfg
                 .stream_targets
@@ -687,7 +692,28 @@ impl RustCastApp {
                 .cloned()
                 .map(SavedStreamTarget::into_target)
                 .collect(),
-            _ => default_targets,
+            _ => {
+                let mut targets = default_targets;
+                if let Some(vault) = &fallback_vault {
+                    for t in &mut targets {
+                        let plat = match t.platform {
+                            StreamPlatform::Twitch => "twitch",
+                            StreamPlatform::TikTok => "tiktok",
+                            StreamPlatform::YouTube => "youtube",
+                            StreamPlatform::Kick => "kick",
+                            StreamPlatform::Custom => "custom",
+                        };
+                        if let Some(k) = vault
+                            .stream_keys
+                            .get(&t.id)
+                            .or_else(|| vault.platform_stream_keys.get(plat))
+                        {
+                            t.stream_key = k.clone();
+                        }
+                    }
+                }
+                targets
+            }
         };
         let next_target_id = stream_targets.iter().map(|t| t.id).max().unwrap_or(9) + 1;
         let stream_bitrate_kbps = saved_cfg
@@ -714,14 +740,17 @@ impl RustCastApp {
         let twitch_channel_draft = saved_cfg
             .as_ref()
             .map(|c| c.twitch_channel.clone())
+            .or_else(|| fallback_vault.as_ref().map(|v| v.twitch_channel.clone()))
             .unwrap_or_default();
         let twitch_username_draft = saved_cfg
             .as_ref()
             .map(|c| c.twitch_username.clone())
+            .or_else(|| fallback_vault.as_ref().map(|v| v.twitch_username.clone()))
             .unwrap_or_default();
         let twitch_oauth_draft = saved_cfg
             .as_ref()
             .map(|c| c.twitch_oauth.clone())
+            .or_else(|| fallback_vault.as_ref().map(|v| v.twitch_oauth.clone()))
             .unwrap_or_default();
         let chat_hud_cfg = saved_cfg
             .as_ref()

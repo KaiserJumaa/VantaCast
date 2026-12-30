@@ -281,7 +281,7 @@ impl RustCastApp {
                                                             Some(&self.twitch_oauth_draft),
                                                         );
                                                         toast_msg = Some(
-                                                            "Saved Twitch token & auto-connected chat!"
+                                                            "Saved Twitch Auth securely to your PC & connected live chat + Follow alerts"
                                                                 .to_owned(),
                                                         );
                                                     } else {

@@ -381,15 +381,34 @@ impl RustCastApp {
                                     );
                                     if ui
                                         .small_button("Paste")
-                                        .on_hover_text("Paste Twitch Access Token from clipboard")
+                                        .on_hover_text(
+                                            "Paste Twitch Access Token from clipboard (saved encrypted to your Windows account)",
+                                        )
                                         .clicked()
                                     {
                                         if let Some(tok) = connect::read_clipboard_text()
                                             .and_then(|s| connect::normalize_twitch_oauth_token(&s))
                                         {
                                             self.twitch_oauth_draft = tok;
-                                            toast_msg =
-                                                Some("Pasted Twitch chat auth token".to_owned());
+                                            self.auto_connect_chat = true;
+                                            if !self.twitch_channel_draft.trim().is_empty() {
+                                                if self.twitch_username_draft.trim().is_empty() {
+                                                    self.twitch_username_draft =
+                                                        self.twitch_channel_draft.clone();
+                                                }
+                                                let _ = self.chat_manager.connect_twitch(
+                                                    &self.twitch_channel_draft,
+                                                    Some(&self.twitch_username_draft),
+                                                    Some(&self.twitch_oauth_draft),
+                                                );
+                                            } else {
+                                                self.trigger_twitch_login_resolve();
+                                            }
+                                            let _ = self.save_studio_config();
+                                            toast_msg = Some(
+                                                "Saved Twitch Auth securely to your PC & connected live chat + Follow alerts"
+                                                    .to_owned(),
+                                            );
                                         } else {
                                             toast_msg =
                                                 Some("Clipboard is empty".to_owned());
@@ -415,8 +434,13 @@ impl RustCastApp {
                                         }
                                     }
                                 });
+                                let vault_note = if !self.twitch_oauth_draft.trim().is_empty() {
+                                    "  |  Auth saved locally (Windows encrypted)"
+                                } else {
+                                    ""
+                                };
                                 ui.label(
-                                    RichText::new(format!("Status: {:?}", tw_status))
+                                    RichText::new(format!("Status: {:?}{}", tw_status, vault_note))
                                         .monospace()
                                         .size(10.5)
                                         .color(theme::MUTED),
