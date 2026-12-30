@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible};
 use windows_capture::monitor::Monitor;
 
 pub const THUMB_WIDTH: u32 = 240;
@@ -97,6 +97,9 @@ pub fn capture_window_thumbnail(hwnd_raw: isize) -> Option<ThumbnailImage> {
 
     // SAFETY: Win32 GDI handles are paired with ReleaseDC/DeleteDC/DeleteObject before return.
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return None;

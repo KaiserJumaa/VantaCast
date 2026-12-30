@@ -184,7 +184,7 @@ impl RustCastApp {
                         if self.show_privacy_popover {
                             self.close_other_top_popovers("privacy");
                             self.windows = list_windows().unwrap_or_default();
-                            self.spawn_thumbnail_capture();
+                            self.spawn_thumbnail_capture(false);
                         }
                     }
 

@@ -7,7 +7,7 @@
 use super::{RustCastApp, ThumbKey};
 use crate::icons::{self, IconKind};
 use crate::{theme, widgets};
-use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, TextureHandle};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use rustcast_capture::list_windows;
 
 impl RustCastApp {
@@ -356,21 +356,21 @@ impl RustCastApp {
                             .max_height(grid_h)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                                let wins = self.windows.clone();
+                                let wins: Vec<_> = self
+                                    .windows
+                                    .iter()
+                                    .filter(|w| !w.title.trim().is_empty())
+                                    .cloned()
+                                    .collect();
                                 for chunk in wins.chunks(cols) {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = gap;
                                         for win in chunk {
                                             let clean_title = win.title.trim();
-                                            if clean_title.is_empty() {
-                                                continue;
-                                            }
                                             let is_allowed =
                                                 self.privacy_shield.contains(clean_title);
-                                            let tex = self
-                                                .source_thumbs
-                                                .get(&ThumbKey::Window(win.hwnd))
-                                                .map(TextureHandle::id);
+                                            let (tex, loading) =
+                                                self.thumb_state(&ThumbKey::Window(win.hwnd));
                                             let sub = if is_allowed {
                                                 format!("ALLOWED · {}", win.process_name)
                                             } else if win.process_name.is_empty() {
@@ -385,6 +385,7 @@ impl RustCastApp {
                                                 &sub,
                                                 card_w,
                                                 is_allowed,
+                                                loading,
                                             );
                                             if resp.clicked() {
                                                 if is_allowed {
@@ -422,7 +423,7 @@ impl RustCastApp {
 
         if refresh_now {
             self.windows = list_windows().unwrap_or_default();
-            self.spawn_thumbnail_capture();
+            self.spawn_thumbnail_capture(false);
         }
         if changed {
             self.sync_gpu_direct_streams();

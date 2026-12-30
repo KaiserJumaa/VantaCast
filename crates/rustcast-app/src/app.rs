@@ -301,8 +301,8 @@ pub struct RustCastApp {
     ext_width_draft: u32,
     ext_height_draft: u32,
     ext_refresh_draft: u32,
-    source_thumbs: HashMap<ThumbKey, TextureHandle>,
-    thumb_rx: Option<Receiver<(ThumbKey, ThumbnailImage)>>,
+    source_thumbs: HashMap<ThumbKey, Option<TextureHandle>>,
+    thumb_rx: Option<Receiver<(ThumbKey, Option<ThumbnailImage>)>>,
     web_overlay_workers: HashMap<u64, WebOverlayWorker>,
     web_overlay_tx: Sender<WebOverlayFrame>,
     web_overlay_rx: Receiver<WebOverlayFrame>,
@@ -3405,7 +3405,7 @@ impl RustCastApp {
         self.add_source_focus_idx = 0;
         self.add_source_open_spring
             .set_target(1.0, self.reduced_motion);
-        self.spawn_thumbnail_capture();
+        self.spawn_thumbnail_capture(true);
     }
 
     fn close_add_source_modal(&mut self, restore_focus: bool) {
@@ -3463,9 +3463,21 @@ impl RustCastApp {
             || !self.toast_spring.is_settled()
     }
 
-    fn spawn_thumbnail_capture(&mut self) {
+    fn thumb_state(&self, key: &ThumbKey) -> (Option<TextureId>, bool) {
+        match self.source_thumbs.get(key) {
+            Some(Some(handle)) => (Some(handle.id()), false),
+            Some(None) => (None, false),
+            None => (None, self.thumb_rx.is_some()),
+        }
+    }
+
+    fn spawn_thumbnail_capture(&mut self, include_monitors: bool) {
         self.source_thumbs.clear();
-        let monitor_count = self.monitors.len();
+        let monitor_count = if include_monitors {
+            self.monitors.len()
+        } else {
+            0
+        };
         let hwnds: Vec<isize> = self.windows.iter().map(|w| w.hwnd).collect();
         let (tx, rx) = mpsc::channel();
         self.thumb_rx = Some(rx);
@@ -3474,16 +3486,14 @@ impl RustCastApp {
             .name("rustcast-thumbs".to_owned())
             .spawn(move || {
                 for idx in 0..monitor_count {
-                    if let Some(img) = capture_monitor_thumbnail(idx)
-                        && tx.send((ThumbKey::Monitor(idx), img)).is_err()
-                    {
+                    let img = capture_monitor_thumbnail(idx);
+                    if tx.send((ThumbKey::Monitor(idx), img)).is_err() {
                         return;
                     }
                 }
                 for hwnd in hwnds {
-                    if let Some(img) = capture_window_thumbnail(hwnd)
-                        && tx.send((ThumbKey::Window(hwnd), img)).is_err()
-                    {
+                    let img = capture_window_thumbnail(hwnd);
+                    if tx.send((ThumbKey::Window(hwnd), img)).is_err() {
                         return;
                     }
                 }
@@ -3494,9 +3504,9 @@ impl RustCastApp {
     fn drain_thumbnails(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.thumb_rx else { return };
         let mut disconnected = false;
-        for _ in 0..4 {
+        for _ in 0..8 {
             match rx.try_recv() {
-                Ok((key, img)) => {
+                Ok((key, Some(img))) => {
                     let color_img = ColorImage::from_rgba_unmultiplied(
                         [img.width as usize, img.height as usize],
                         &img.rgba,
@@ -3506,7 +3516,10 @@ impl RustCastApp {
                         color_img,
                         TextureOptions::LINEAR,
                     );
-                    self.source_thumbs.insert(key, handle);
+                    self.source_thumbs.insert(key, Some(handle));
+                }
+                Ok((key, None)) => {
+                    self.source_thumbs.insert(key, None);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -4853,6 +4866,12 @@ impl eframe::App for RustCastApp {
                 } else if want_redo {
                     self.perform_redo();
                 }
+            }
+
+            if self.show_add_source_modal || self.show_privacy_popover {
+                self.drain_thumbnails(ui.ctx());
+            } else if self.thumb_rx.is_some() {
+                self.thumb_rx = None;
             }
 
             self.draw_top_bar(ui);

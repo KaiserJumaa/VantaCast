@@ -223,6 +223,7 @@ pub fn source_preview_card(
     subtitle: &str,
     card_width: f32,
     focused: bool,
+    loading: bool,
 ) -> Response {
     let thumb_h = (card_width * 9.0 / 16.0).round();
     let card_h = thumb_h + 44.0;
@@ -270,7 +271,11 @@ pub fn source_preview_card(
         p.text(
             thumb_rect.center(),
             Align2::CENTER_CENTER,
-            "Loading preview...",
+            if loading {
+                "Loading preview..."
+            } else {
+                "Preview unavailable"
+            },
             FontId::proportional(11.0),
             theme::MUTED,
         );

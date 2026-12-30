@@ -5,7 +5,7 @@ use crate::icons::IconKind;
 use crate::layout;
 use crate::theme;
 use crate::widgets::{self, StudioButtonStyle};
-use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, TextureHandle};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use rustcast_capture::{list_monitors, list_windows};
 use rustcast_core::{Layer, LayerKind, LayerTransform};
 use rustcast_encode::GpuOverlayUpload;
@@ -17,9 +17,6 @@ impl RustCastApp {
         let anim_t = self.add_source_open_spring.value.clamp(0.0, 1.0);
         if !self.show_add_source_modal && anim_t <= 0.01 {
             return;
-        }
-        if self.show_add_source_modal {
-            self.drain_thumbnails(ctx);
         }
 
         let interactive = self.show_add_source_modal && !self.add_source_submitted;
@@ -389,10 +386,9 @@ impl RustCastApp {
                                                     {
                                                         let flat_idx = row_idx * cols + col_idx;
                                                         let mon = &self.monitors[mon_idx];
-                                                        let tex = self
-                                                            .source_thumbs
-                                                            .get(&ThumbKey::Monitor(mon_idx))
-                                                            .map(TextureHandle::id);
+                                                        let (tex, loading) = self.thumb_state(
+                                                            &ThumbKey::Monitor(mon_idx),
+                                                        );
                                                         let sub = format!(
                                                             "{}x{} · {} Hz",
                                                             mon.width,
@@ -408,6 +404,7 @@ impl RustCastApp {
                                                             &sub,
                                                             card_w,
                                                             is_focused,
+                                                            loading,
                                                         );
                                                         if resp.hovered() {
                                                             self.add_source_focus_idx = flat_idx;
@@ -455,10 +452,9 @@ impl RustCastApp {
                                                             + row_idx * cols
                                                             + col_idx;
                                                         let win = &self.windows[win_idx];
-                                                        let tex = self
-                                                            .source_thumbs
-                                                            .get(&ThumbKey::Window(win.hwnd))
-                                                            .map(TextureHandle::id);
+                                                        let (tex, loading) = self.thumb_state(
+                                                            &ThumbKey::Window(win.hwnd),
+                                                        );
                                                         let sub = if win.process_name.is_empty() {
                                                             "Window".to_owned()
                                                         } else {
@@ -473,6 +469,7 @@ impl RustCastApp {
                                                             &sub,
                                                             card_w,
                                                             is_focused,
+                                                            loading,
                                                         );
                                                         if resp.hovered() {
                                                             self.add_source_focus_idx = flat_idx;
@@ -805,7 +802,7 @@ impl RustCastApp {
         if refresh_previews {
             self.monitors = list_monitors().unwrap_or_default();
             self.windows = list_windows().unwrap_or_default();
-            self.spawn_thumbnail_capture();
+            self.spawn_thumbnail_capture(true);
         }
 
         if let Some(layer) = added_layer {
