@@ -454,6 +454,222 @@ pub fn render_alert_banner_rgba(ev: &UnifiedActivityEvent) -> GpuOverlayUpload {
     }
 }
 
+/// Renders a custom user Text source into a tightly-fitted transparent RGBA8 texture ONCE
+/// using native Win32 GDI anti-aliased Segoe UI (0.00% per-frame CPU/GPU cost while streaming).
+pub fn render_text_overlay_rgba(
+    layer_id: u64,
+    text: &str,
+    font_size: u32,
+    color: [u8; 3],
+    shadow: bool,
+    background_box: bool,
+) -> GpuOverlayUpload {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteDC, DeleteObject,
+        DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD,
+        GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    use windows::core::PCWSTR;
+
+    let display_text = if text.trim().is_empty() {
+        "Text"
+    } else {
+        text
+    };
+    let px_size = font_size.clamp(20, 140) as i32;
+    let pad_x: i32 = if background_box { 26 } else { 14 };
+    let pad_y: i32 = if background_box { 16 } else { 10 };
+
+    let (out_w, out_h, rgba) = unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let font = CreateFontW(
+            -px_size,
+            0,
+            0,
+            0,
+            FW_BOLD.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(4), // ANTIALIASED_QUALITY
+            0,
+            PCWSTR(face.as_ptr()),
+        );
+        let old_font = SelectObject(mem_dc, font.into());
+
+        // Measure exact bounding box (supports both single-line and multi-line text)
+        let mut text_w: Vec<u16> = display_text.encode_utf16().collect();
+        let mut calc = RECT {
+            left: 0,
+            top: 0,
+            right: 1480,
+            bottom: 0,
+        };
+        let _ = DrawTextW(
+            mem_dc,
+            &mut text_w,
+            &mut calc,
+            DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        let text_px_w = (calc.right - calc.left).clamp(24, 1520);
+        let text_px_h = (calc.bottom - calc.top).clamp(px_size, 600);
+
+        // Even dimensions for hardware D3D11 VideoProcessor compatibility
+        let out_w = ((text_px_w + pad_x * 2 + 6).clamp(64, 1600) as u32 + 1) & !1;
+        let out_h = ((text_px_h + pad_y * 2 + 6).clamp(40, 640) as u32 + 1) & !1;
+        let w = out_w as usize;
+        let h = out_h as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+
+        // Optional sleek obsidian rounded pill backdrop
+        if background_box {
+            let radius = 14.0f32.min((h as f32) * 0.45);
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f32 + 0.5;
+                    let fy = y as f32 + 0.5;
+                    let dx = (radius - fx).max(0.0).max(fx - (w as f32 - radius));
+                    let dy = (radius - fy).max(0.0).max(fy - (h as f32 - radius));
+                    let dist = (dx * dx + dy * dy).sqrt() - radius;
+                    if dist > 0.75 {
+                        continue;
+                    }
+                    let cov = (0.75 - dist).clamp(0.0, 1.0);
+                    let idx = (y * w + x) * 4;
+                    if dist > -1.35 {
+                        rgba[idx] = 74;
+                        rgba[idx + 1] = 74;
+                        rgba[idx + 2] = 82;
+                        rgba[idx + 3] = (210.0 * cov) as u8;
+                    } else {
+                        rgba[idx] = 10;
+                        rgba[idx + 1] = 10;
+                        rgba[idx + 2] = 13;
+                        rgba[idx + 3] = (222.0 * cov) as u8;
+                    }
+                }
+            }
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: out_w as i32,
+                biHeight: -(out_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        if let Ok(dib) =
+            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            && !bits_ptr.is_null()
+        {
+            let old_bmp = SelectObject(mem_dc, dib.into());
+            let dib_slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, w * h * 4);
+            dib_slice.fill(0);
+
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+
+            let mut draw_r = RECT {
+                left: pad_x,
+                top: pad_y,
+                right: (out_w as i32 - pad_x).max(pad_x + 16),
+                bottom: (out_h as i32 - pad_y).max(pad_y + 16),
+            };
+            let _ = DrawTextW(
+                mem_dc,
+                &mut text_w,
+                &mut draw_r,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+
+            // Composite soft drop shadow first (readable over bright Valorant frames even with no box)
+            if shadow {
+                let sh_x: usize = 2;
+                let sh_y: usize = 3;
+                for y in 0..h.saturating_sub(sh_y) {
+                    for x in 0..w.saturating_sub(sh_x) {
+                        let s_idx = (y * w + x) * 4;
+                        let mask = dib_slice[s_idx]
+                            .max(dib_slice[s_idx + 1])
+                            .max(dib_slice[s_idx + 2]);
+                        if mask > 6 {
+                            let sa = (mask as f32 / 255.0) * 0.78;
+                            let d_idx = ((y + sh_y) * w + (x + sh_x)) * 4;
+                            let dst_a = rgba[d_idx + 3] as f32 / 255.0;
+                            let out_a = sa + dst_a * (1.0 - sa);
+                            if out_a > 0.001 {
+                                let factor = (dst_a * (1.0 - sa)) / out_a;
+                                rgba[d_idx] = (rgba[d_idx] as f32 * factor) as u8;
+                                rgba[d_idx + 1] = (rgba[d_idx + 1] as f32 * factor) as u8;
+                                rgba[d_idx + 2] = (rgba[d_idx + 2] as f32 * factor) as u8;
+                                rgba[d_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Composite anti-aliased foreground text in chosen RGB color
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let mask = dib_slice[idx]
+                        .max(dib_slice[idx + 1])
+                        .max(dib_slice[idx + 2]);
+                    if mask > 4 {
+                        let fa = mask as f32 / 255.0;
+                        let dst_a = rgba[idx + 3] as f32 / 255.0;
+                        let out_a = fa + dst_a * (1.0 - fa);
+                        if out_a > 0.001 {
+                            let w_fg = fa / out_a;
+                            let w_bg = (dst_a * (1.0 - fa)) / out_a;
+                            rgba[idx] = (color[0] as f32 * w_fg + rgba[idx] as f32 * w_bg)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 1] = (color[1] as f32 * w_fg + rgba[idx + 1] as f32 * w_bg)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 2] = (color[2] as f32 * w_fg + rgba[idx + 2] as f32 * w_bg)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(dib.into());
+        }
+
+        SelectObject(mem_dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        (out_w, out_h, rgba)
+    };
+
+    GpuOverlayUpload {
+        layer_id,
+        width: out_w,
+        height: out_h,
+        rgba,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +736,25 @@ mod tests {
         assert!(!ActivityFilter::Follows.matches(&sub));
         assert!(ActivityFilter::Subs.matches(&sub));
         assert!(ActivityFilter::Gifts.matches(&gift));
+    }
+
+    #[test]
+    fn render_text_overlay_produces_valid_visible_rgba() {
+        let up = render_text_overlay_rgba(
+            42,
+            "Road to Immortal\n!socials",
+            52,
+            [248, 248, 252],
+            true,
+            false,
+        );
+        assert_eq!(up.layer_id, 42);
+        assert!(up.width >= 64 && up.width.is_multiple_of(2));
+        assert!(up.height >= 40 && up.height.is_multiple_of(2));
+        assert_eq!(up.rgba.len(), (up.width as usize) * (up.height as usize) * 4);
+        assert!(
+            up.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+            "expected visible rasterized text pixels"
+        );
     }
 }

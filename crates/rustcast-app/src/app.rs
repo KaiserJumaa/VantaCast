@@ -16,7 +16,7 @@ mod ui_top_bar;
 
 use crate::alerts::{
     ALERT_OVERLAY_LAYER_ID, ActivityFilter, AlertTickUpdate, StreamAlertQueue, alert_dest_rect,
-    is_viewer_interaction,
+    is_viewer_interaction, render_text_overlay_rgba,
 };
 use crate::chat_overlay::ChatOverlayHud;
 use crate::config::{
@@ -144,6 +144,7 @@ enum AddSourceTab {
     Capture,
     WebOverlay,
     Image,
+    Text,
 }
 
 impl AddSourceTab {
@@ -152,6 +153,7 @@ impl AddSourceTab {
             Self::Capture => 0,
             Self::WebOverlay => 1,
             Self::Image => 2,
+            Self::Text => 3,
         }
     }
 
@@ -159,6 +161,7 @@ impl AddSourceTab {
         match idx {
             1 => Self::WebOverlay,
             2 => Self::Image,
+            3 => Self::Text,
             _ => Self::Capture,
         }
     }
@@ -296,6 +299,11 @@ pub struct RustCastApp {
     add_source_submitted: bool,
     image_path_draft: String,
     image_picker_rx: Option<Receiver<(Option<String>, bool)>>,
+    text_overlay_draft: String,
+    text_overlay_font_size: u32,
+    text_overlay_color: [u8; 3],
+    text_overlay_shadow: bool,
+    text_overlay_bg_box: bool,
     ext_name_draft: String,
     ext_url_draft: String,
     ext_width_draft: u32,
@@ -863,6 +871,11 @@ impl RustCastApp {
             add_source_submitted: false,
             image_path_draft: String::new(),
             image_picker_rx: None,
+            text_overlay_draft: String::new(),
+            text_overlay_font_size: 52,
+            text_overlay_color: [248, 248, 252],
+            text_overlay_shadow: true,
+            text_overlay_bg_box: false,
             ext_name_draft: "Valorant Rank Overlay".to_owned(),
             ext_url_draft: String::new(),
             ext_width_draft: 520,
@@ -1074,29 +1087,91 @@ impl RustCastApp {
         app
     }
 
+    fn upload_text_layer(
+        &mut self,
+        layer_id: u64,
+        text: &str,
+        font_size: u32,
+        color: [u8; 3],
+        shadow: bool,
+        background_box: bool,
+    ) -> [u32; 2] {
+        let upload = render_text_overlay_rgba(
+            layer_id,
+            text,
+            font_size,
+            color,
+            shadow,
+            background_box,
+        );
+        let dims = [upload.width, upload.height];
+        if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
+            comp.upload_layer_rgba(
+                &state.device,
+                &state.queue,
+                layer_id,
+                upload.width,
+                upload.height,
+                &upload.rgba,
+            );
+        }
+        self.push_overlay_to_gpu_streams(&upload);
+        self.overlay_pixel_cache.insert(layer_id, upload);
+        dims
+    }
+
     fn reload_saved_static_layers(&mut self) {
         let mut uploaded_ids = Vec::new();
         if let (Some(state), Some(comp)) = (&self.wgpu_state, &mut self.compositor) {
             for scene in &self.scenes {
                 for layer in &scene.layers {
-                    if let LayerKind::ImageOverlay { path } = &layer.kind
-                        && let Ok((w, h, rgba)) = comp.load_image_layer_rgba(
-                            &state.device,
-                            &state.queue,
-                            layer.id,
-                            Path::new(path),
-                        )
-                    {
-                        self.overlay_pixel_cache.insert(
-                            layer.id,
-                            GpuOverlayUpload {
-                                layer_id: layer.id,
-                                width: w,
-                                height: h,
-                                rgba,
-                            },
-                        );
-                        uploaded_ids.push(layer.id);
+                    match &layer.kind {
+                        LayerKind::ImageOverlay { path } => {
+                            if let Ok((w, h, rgba)) = comp.load_image_layer_rgba(
+                                &state.device,
+                                &state.queue,
+                                layer.id,
+                                Path::new(path),
+                            ) {
+                                self.overlay_pixel_cache.insert(
+                                    layer.id,
+                                    GpuOverlayUpload {
+                                        layer_id: layer.id,
+                                        width: w,
+                                        height: h,
+                                        rgba,
+                                    },
+                                );
+                                uploaded_ids.push(layer.id);
+                            }
+                        }
+                        LayerKind::TextOverlay {
+                            text,
+                            font_size,
+                            color,
+                            shadow,
+                            background_box,
+                        } => {
+                            let upload = render_text_overlay_rgba(
+                                layer.id,
+                                text,
+                                *font_size,
+                                *color,
+                                *shadow,
+                                *background_box,
+                            );
+                            comp.upload_layer_rgba(
+                                &state.device,
+                                &state.queue,
+                                layer.id,
+                                upload.width,
+                                upload.height,
+                                &upload.rgba,
+                            );
+                            self.overlay_pixel_cache.insert(layer.id, upload);
+                            uploaded_ids.push(layer.id);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1569,7 +1644,9 @@ impl RustCastApp {
                         primary_transform = tf;
                     }
                 }
-                LayerKind::ImageOverlay { .. } | LayerKind::WebOverlay { .. } => {
+                LayerKind::ImageOverlay { .. }
+                | LayerKind::TextOverlay { .. }
+                | LayerKind::WebOverlay { .. } => {
                     let left = ((tf.x * out_w as f32).round() as i32).clamp(0, (out_w as i32 - 2).max(0));
                     let top = ((tf.y * out_h as f32).round() as i32).clamp(0, (out_h as i32 - 2).max(0));
                     let right = (((tf.x + tf.width) * out_w as f32).round() as i32)
@@ -4384,6 +4461,7 @@ impl RustCastApp {
                 let mut history_action: Option<bool> = None;
                 let mut refresh_web_id: Option<u64> = None;
                 let mut open_web_window: Option<(String, u32, u32)> = None;
+                let mut rerender_text: Option<(u64, String, u32, [u8; 3], bool, bool)> = None;
                 let active_target = self.active_canvas;
                 if let Some(sel_id) = self.selected_layer_id
                     && let Some(scene) = self.scenes.get_mut(self.active_scene)
@@ -4568,9 +4646,102 @@ impl RustCastApp {
                                         open_web_window = Some((url.clone(), *width, *height));
                                     }
                                 }
+                                if let LayerKind::TextOverlay {
+                                    text,
+                                    font_size,
+                                    color,
+                                    shadow,
+                                    background_box,
+                                } = &mut layer.kind
+                                {
+                                    let mut text_changed = false;
+                                    ui.separator();
+                                    ui.label(RichText::new("Text").size(11.5).color(theme::MUTED));
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(text)
+                                                .hint_text("Write text...")
+                                                .desired_width(160.0),
+                                        )
+                                        .changed()
+                                    {
+                                        let trimmed = text.trim();
+                                        layer.name = if trimmed.is_empty() {
+                                            "Text".to_owned()
+                                        } else {
+                                            let first = trimmed.lines().next().unwrap_or(trimmed);
+                                            let preview: String = first.chars().take(24).collect();
+                                            format!("Text: {preview}")
+                                        };
+                                        text_changed = true;
+                                    }
+                                    ui.label(RichText::new("Size").size(11.5).color(theme::MUTED));
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(font_size)
+                                                .speed(1)
+                                                .range(20..=140),
+                                        )
+                                        .changed()
+                                    {
+                                        text_changed = true;
+                                    }
+                                    const TEXT_COLORS: [[u8; 3]; 6] = [
+                                        [248, 248, 252],
+                                        [16, 16, 20],
+                                        [83, 252, 24],
+                                        [169, 112, 255],
+                                        [255, 69, 58],
+                                        [255, 214, 10],
+                                    ];
+                                    for swatch in TEXT_COLORS {
+                                        let active = *color == swatch;
+                                        let sw_col =
+                                            Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            egui::vec2(14.0, 14.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().circle_filled(r.center(), 6.0, sw_col);
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            6.5,
+                                            Stroke::new(
+                                                if active { 1.8 } else { 1.0 },
+                                                if active { theme::ACCENT } else { theme::LINE },
+                                            ),
+                                        );
+                                        if resp.clicked() && !active {
+                                            *color = swatch;
+                                            text_changed = true;
+                                        }
+                                    }
+                                    if ui.checkbox(shadow, "Shadow").changed() {
+                                        text_changed = true;
+                                    }
+                                    if ui.checkbox(background_box, "Box").changed() {
+                                        text_changed = true;
+                                    }
+                                    if text_changed {
+                                        rerender_text = Some((
+                                            layer.id,
+                                            text.clone(),
+                                            *font_size,
+                                            *color,
+                                            *shadow,
+                                            *background_box,
+                                        ));
+                                        self.canvas_dirty = true;
+                                    }
+                                }
                             });
                         });
                     ui.add_space(8.0);
+                }
+                if let Some((tid, txt, fsize, col, sh, bg)) = rerender_text {
+                    self.upload_text_layer(tid, &txt, fsize, col, sh, bg);
+                    self.sync_gpu_direct_streams();
+                    let _ = self.save_studio_config();
                 }
                 if let Some(id) = refresh_web_id
                     && let Some(worker) = self.web_overlay_workers.get(&id)

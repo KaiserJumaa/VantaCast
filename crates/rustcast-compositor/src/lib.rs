@@ -58,6 +58,7 @@ impl LayerUniform {
             LayerKind::DisplayCapture { .. }
             | LayerKind::WindowCapture { .. }
             | LayerKind::ImageOverlay { .. }
+            | LayerKind::TextOverlay { .. }
             | LayerKind::WebOverlay { .. } => {
                 if tex_size.is_some() {
                     ([1.0, 1.0, 1.0, 1.0], 1.0)

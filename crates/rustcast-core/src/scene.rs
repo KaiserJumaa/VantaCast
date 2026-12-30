@@ -6,6 +6,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_text_font_size() -> u32 {
+    52
+}
+
+fn default_text_color() -> [u8; 3] {
+    [248, 248, 252]
+}
+
 fn default_zoom() -> f32 {
     1.0
 }
@@ -419,6 +427,17 @@ pub enum LayerKind {
     DisplayCapture { monitor_index: usize },
     WindowCapture { hwnd: isize, title: String },
     ImageOverlay { path: String },
+    TextOverlay {
+        text: String,
+        #[serde(default = "default_text_font_size")]
+        font_size: u32,
+        #[serde(default = "default_text_color")]
+        color: [u8; 3],
+        #[serde(default = "default_true")]
+        shadow: bool,
+        #[serde(default)]
+        background_box: bool,
+    },
     SolidColor { rgba: [f32; 4] },
     WebOverlay { url: String, width: u32, height: u32, refresh_secs: u32 },
 }
@@ -463,6 +482,16 @@ impl Layer {
                 y: 0.04,
                 width: 0.34,
                 height: 0.18,
+                fit_mode: LayerFitMode::Contain,
+                corner_radius: self.transform.corner_radius,
+                opacity: self.transform.opacity,
+                ..LayerTransform::fullscreen()
+            },
+            LayerKind::TextOverlay { .. } => LayerTransform {
+                x: 0.08,
+                y: 0.10,
+                width: 0.84,
+                height: 0.10,
                 fit_mode: LayerFitMode::Contain,
                 corner_radius: self.transform.corner_radius,
                 opacity: self.transform.opacity,

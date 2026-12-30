@@ -62,6 +62,7 @@ impl RustCastApp {
         let mut close_clicked = false;
         let mut added_layer: Option<Layer> = None;
         let mut load_img_request: Option<(u64, String)> = None;
+        let mut load_text_request: Option<(u64, String, u32, [u8; 3], bool, bool)> = None;
         let mut refresh_previews = false;
         let mut next_id = self.next_id;
         let mut alloc = || {
@@ -164,11 +165,11 @@ impl RustCastApp {
                                 ui,
                                 "add_source_tabs",
                                 None,
-                                &["Capture", "Web Overlay", "Image"],
+                                &["Capture", "Web Overlay", "Image", "Text"],
                                 self.add_source_tab.index(),
                                 self.add_source_tab_spring.value,
                                 30.0,
-                                92.0,
+                                78.0,
                             ) {
                                 self.add_source_tab = AddSourceTab::from_index(tab_idx);
                                 self.add_source_tab_spring
@@ -793,6 +794,139 @@ impl RustCastApp {
                                     });
                                 }
                             }
+                            AddSourceTab::Text => {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("TEXT OVERLAY (0% IN-GAME GPU COST)")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Write a label, title, socials, or match note to place anywhere on stream. Rasterized once into VRAM — edit live anytime from the top bar.",
+                                    )
+                                    .size(11.5)
+                                    .color(theme::MUTED),
+                                );
+                                ui.add_space(8.0);
+                                ui.add_sized(
+                                    egui::vec2(inner_w - 8.0, 96.0),
+                                    egui::TextEdit::multiline(&mut self.text_overlay_draft)
+                                        .hint_text("Type your text here (Enter for new line)..."),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+                                    ui.label(
+                                        RichText::new("Font Size")
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.text_overlay_font_size)
+                                            .speed(1)
+                                            .range(20..=140),
+                                    );
+
+                                    ui.label(
+                                        RichText::new("Color")
+                                            .size(11.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    const SWATCHES: [([u8; 3], &str); 6] = [
+                                        ([248, 248, 252], "White"),
+                                        ([16, 16, 20], "Black"),
+                                        ([83, 252, 24], "Green"),
+                                        ([169, 112, 255], "Purple"),
+                                        ([255, 69, 58], "Red"),
+                                        ([255, 214, 10], "Gold"),
+                                    ];
+                                    for (rgb, name) in SWATCHES {
+                                        let active = self.text_overlay_color == rgb;
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            egui::vec2(18.0, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            r.center(),
+                                            7.5,
+                                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                        );
+                                        ui.painter().circle_stroke(
+                                            r.center(),
+                                            8.2,
+                                            Stroke::new(
+                                                if active { 2.0 } else { 1.0 },
+                                                if active { theme::ACCENT } else { theme::LINE },
+                                            ),
+                                        );
+                                        if resp.on_hover_text(name).clicked() {
+                                            self.text_overlay_color = rgb;
+                                        }
+                                    }
+
+                                    ui.checkbox(&mut self.text_overlay_shadow, "Drop Shadow");
+                                    ui.checkbox(&mut self.text_overlay_bg_box, "Dark Box");
+                                });
+
+                                ui.add_space(14.0);
+                                let can_add = !self.text_overlay_draft.trim().is_empty();
+                                ui.add_enabled_ui(can_add, |ui| {
+                                    if widgets::studio_button(
+                                        ui,
+                                        "+ Add Text to Scene",
+                                        Some(IconKind::Text),
+                                        StudioButtonStyle::Primary,
+                                        34.0,
+                                    )
+                                    .clicked()
+                                        && added_layer.is_none()
+                                    {
+                                        let text = self.text_overlay_draft.trim().to_owned();
+                                        let first_line =
+                                            text.lines().next().unwrap_or(&text).trim();
+                                        let short: String = first_line.chars().take(24).collect();
+                                        let id = alloc();
+                                        let font_size = self.text_overlay_font_size;
+                                        let color = self.text_overlay_color;
+                                        let shadow = self.text_overlay_shadow;
+                                        let background_box = self.text_overlay_bg_box;
+                                        added_layer = Some(Layer {
+                                            id,
+                                            name: format!("Text: {short}"),
+                                            kind: LayerKind::TextOverlay {
+                                                text: text.clone(),
+                                                font_size,
+                                                color,
+                                                shadow,
+                                                background_box,
+                                            },
+                                            transform: LayerTransform {
+                                                x: 0.04,
+                                                y: 0.06,
+                                                width: 0.34,
+                                                height: 0.11,
+                                                fit_mode: rustcast_core::LayerFitMode::Contain,
+                                                ..LayerTransform::fullscreen()
+                                            },
+                                            vertical_transform: None,
+                                            visible: true,
+                                            visible_vertical: true,
+                                            locked: false,
+                                        });
+                                        load_text_request = Some((
+                                            id,
+                                            text,
+                                            font_size,
+                                            color,
+                                            shadow,
+                                            background_box,
+                                        ));
+                                    }
+                                });
+                            }
                         }
                     });
             });
@@ -805,7 +939,7 @@ impl RustCastApp {
             self.spawn_thumbnail_capture(true);
         }
 
-        if let Some(layer) = added_layer {
+        if let Some(mut layer) = added_layer {
             self.add_source_submitted = true;
             let new_id = layer.id;
             if let Some((img_id, path_str)) = load_img_request
@@ -834,13 +968,24 @@ impl RustCastApp {
                     }
                 }
             }
+            if let Some((tid, txt, fsize, col, sh, bg)) = load_text_request {
+                let [tw, th] = self.upload_text_layer(tid, &txt, fsize, col, sh, bg);
+                // Match initial bounding box cleanly to the rendered text proportions on 16:9
+                let [cw, ch] = self.landscape_res.dimensions();
+                let norm_w = (tw as f32 / cw.max(1) as f32).clamp(0.10, 0.72);
+                let norm_h = (th as f32 / ch.max(1) as f32).clamp(0.05, 0.45);
+                layer.transform.width = norm_w;
+                layer.transform.height = norm_h;
+            }
             if let Some(scene) = self.scenes.get_mut(self.active_scene) {
                 scene.layers.push(layer);
             }
             self.selected_layer_id = Some(new_id);
             self.image_path_draft.clear();
+            self.text_overlay_draft.clear();
             self.canvas_dirty = true;
             self.sync_scene_captures();
+            let _ = self.save_studio_config();
             self.close_add_source_modal(true);
         } else if close_clicked {
             self.close_add_source_modal(true);

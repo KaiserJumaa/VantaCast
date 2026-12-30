@@ -261,6 +261,7 @@ impl RustCastApp {
                                         LayerKind::DisplayCapture { .. } => IconKind::Monitor,
                                         LayerKind::WindowCapture { .. } => IconKind::Camera,
                                         LayerKind::ImageOverlay { .. } => IconKind::Image,
+                                        LayerKind::TextOverlay { .. } => IconKind::Text,
                                         LayerKind::WebOverlay { .. } => IconKind::Globe,
                                         LayerKind::SolidColor { .. } => IconKind::Bolt,
                                     };

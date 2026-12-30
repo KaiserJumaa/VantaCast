@@ -10,6 +10,7 @@ pub enum IconKind {
     Monitor,
     Camera,
     Image,
+    Text,
     Speaker,
     Mic,
     Gear,
@@ -150,6 +151,12 @@ pub fn paint(p: &Painter, rect: Rect, kind: IconKind, color: Color32) {
                 Pos2::new(x(0.86), y(0.76)),
             ];
             p.line(mtns, stroke);
+        }
+        IconKind::Text => {
+            let t_stroke = Stroke::new(1.65, color);
+            p.line_segment([Pos2::new(x(0.18), y(0.20)), Pos2::new(x(0.82), y(0.20))], t_stroke);
+            p.line_segment([Pos2::new(x(0.50), y(0.20)), Pos2::new(x(0.50), y(0.84))], t_stroke);
+            p.line_segment([Pos2::new(x(0.36), y(0.84)), Pos2::new(x(0.64), y(0.84))], stroke);
         }
         IconKind::Speaker => {
             let cone = vec![
