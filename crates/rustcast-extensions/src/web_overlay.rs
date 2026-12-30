@@ -428,6 +428,13 @@ fn run_web_overlay_loop(
                         }
                     }
                 }
+                Err(cdp_err) if cdp_err.starts_with("SITE_UNREACHABLE:") => {
+                    // Target website failed to load (e.g. brief DNS/network blip or site down):
+                    // NEVER fall back to CLI --screenshot (which would overwrite the good rank card
+                    // on stream with Chrome's "This site can't be reached" grey error box!).
+                    frame_result = Err(cdp_err);
+                    break;
+                }
                 Err(cdp_err) => {
                     // 2. Fallback path: direct `--headless=new --screenshot` with watchdog timeout
                     match render_via_cli_screenshot(
@@ -483,14 +490,25 @@ fn run_web_overlay_loop(
                 visible
             }
             Err(err) => {
-                if !stop_flag.load(Ordering::Acquire) && last_error_msg.as_deref() != Some(&err) {
-                    last_error_msg = Some(err.clone());
+                // If we already have a good cached overlay on stream and hit a transient site blip,
+                // keep the good overlay intact silently and retry automatically!
+                let is_site_blip = err.starts_with("SITE_UNREACHABLE:");
+                let display_err = err
+                    .strip_prefix("SITE_UNREACHABLE:")
+                    .unwrap_or(&err)
+                    .trim()
+                    .to_owned();
+                if !stop_flag.load(Ordering::Acquire)
+                    && !(has_rendered_once && is_site_blip)
+                    && last_error_msg.as_deref() != Some(&display_err)
+                {
+                    last_error_msg = Some(display_err.clone());
                     let _ = frame_tx.send(WebOverlayFrame {
                         layer_id,
                         width: 0,
                         height: 0,
                         rgba: Vec::new(),
-                        error: Some(err),
+                        error: Some(display_err),
                     });
                     pending_wake.store(true, Ordering::Release);
                 }
@@ -500,6 +518,8 @@ fn run_web_overlay_loop(
 
         let wait_dur = if succeeded {
             interval
+        } else if has_rendered_once {
+            Duration::from_secs(10)
         } else {
             Duration::from_secs(4)
         };
@@ -782,15 +802,23 @@ fn render_via_cdp(
 
     let mut session_id = attach_and_configure(&mut ws, &mut next_id, &target_id)?;
 
-    // 3. Real wall-clock hydration loop: wait for DOM + async fetch() text + <img> rank icons!
+    // 3. Real wall-clock hydration loop: wait for DOM + async fetch() text + <img> rank icons,
+    //    and explicitly reject Chromium error pages ("This site can't be reached") so a transient
+    //    network blip NEVER overwrites a working rank overlay on stream!
     let probe_expr = r#"(() => {
         const ready = document.readyState === 'complete';
+        const href = (window.location && window.location.href) ? window.location.href : '';
         const body = document.body;
-        const textLen = (body && body.innerText) ? body.innerText.trim().length : 0;
+        const bodyText = (body && body.innerText) ? body.innerText.trim() : '';
+        const textLen = bodyText.length;
+        const isErrorPage = href.startsWith('chrome-error://')
+            || href.startsWith('edge-error://')
+            || document.querySelector('#main-frame-error, .neterror, .interstitial-wrapper') !== null
+            || /this site can['\u2019]t be reached|err_name_not_resolved|err_connection_|err_internet_disconnected|err_timed_out|dns_probe_/i.test(bodyText);
         const imgs = Array.from(document.images || []);
         const imgsLoaded = imgs.every(i => i.complete && i.naturalWidth > 0);
         const hasMedia = imgs.some(i => i.naturalWidth > 0) || document.querySelector('svg, canvas') !== null;
-        return JSON.stringify({ ready, textLen, imgsLoaded, hasMedia });
+        return JSON.stringify({ ready, textLen, imgsLoaded, hasMedia, isErrorPage });
     })()"#;
 
     let hydrate_deadline = Instant::now() + CDP_HYDRATION_TIMEOUT;
@@ -809,6 +837,20 @@ fn render_via_cdp(
                 if let Some(s) = res.pointer("/result/value").and_then(Value::as_str)
                     && let Ok(st) = serde_json::from_str::<Value>(s)
                 {
+                    if st.get("isErrorPage").and_then(Value::as_bool).unwrap_or(false) {
+                        let _ = cdp_call(
+                            &mut ws,
+                            &mut next_id,
+                            None,
+                            "Browser.close",
+                            json!({}),
+                            Duration::from_millis(400),
+                        );
+                        return Err(
+                            "SITE_UNREACHABLE: Overlay site unreachable - retrying automatically"
+                                .to_owned(),
+                        );
+                    }
                     let ready = st.get("ready").and_then(Value::as_bool).unwrap_or(false);
                     let text_len = st.get("textLen").and_then(Value::as_u64).unwrap_or(0);
                     let imgs_loaded = st.get("imgsLoaded").and_then(Value::as_bool).unwrap_or(false);
@@ -1100,5 +1142,25 @@ mod tests {
         // Bottom-right corner outside the 260x80 pill must remain transparent alpha (0)!
         let corner_alpha = rgba[((135 * 400 + 390) * 4) + 3];
         assert_eq!(corner_alpha, 0, "expected transparent background outside pill");
+    }
+
+    #[test]
+    fn cdp_renderer_rejects_unreachable_site_error_page() {
+        let dead_port = pick_free_local_port().expect("pick dead port");
+        let browsers = find_all_chromium_browsers();
+        assert!(!browsers.is_empty());
+        let profile = std::env::temp_dir().join(format!("vc_cdp_err_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&profile);
+        let stop = AtomicBool::new(false);
+
+        let url = format!("http://127.0.0.1:{dead_port}/unreachable");
+        let res = render_via_cdp(&browsers[0], &profile, &url, 400, 140, &stop);
+        let _ = std::fs::remove_dir_all(&profile);
+
+        let err = res.expect_err("expected SITE_UNREACHABLE error, never error-page screenshot");
+        assert!(
+            err.starts_with("SITE_UNREACHABLE:"),
+            "unexpected error: {err}"
+        );
     }
 }
