@@ -10,7 +10,7 @@ pub mod sample_pool;
 
 pub use convert::{f32_pcm_to_i16_le, pack_u64, rgba_to_nv12};
 pub use gpu_direct::{
-    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect,
+    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuPrivacyFrame, GpuVideoRect,
     is_foreground_window_in_allowlist, is_foreground_window_matching,
 };
 pub use h264::{

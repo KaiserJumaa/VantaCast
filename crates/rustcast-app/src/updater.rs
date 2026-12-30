@@ -16,6 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/KaiserJumaa/VantaCast/releases";
+pub const COMMITS_API_URL: &str =
+    "https://api.github.com/repos/KaiserJumaa/VantaCast/commits?per_page=10";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/KaiserJumaa/VantaCast/releases";
 const EXPECTED_ASSET_NAME: &str = "VantaCast.exe";
 const TRUSTED_DOWNLOAD_PREFIX: &str =
@@ -32,6 +34,7 @@ pub struct ReleaseInfo {
     pub download_url: String,
     pub html_url: String,
     pub notes: String,
+    pub changelog: Vec<String>,
 }
 
 /// Live UI state for the on-demand updater.
@@ -78,6 +81,9 @@ pub enum CheckOutcome {
 /// Coordinator owned by `RustCastApp` — polls a non-blocking channel + atomic byte counter.
 pub struct UpdateController {
     pub state: UpdateState,
+    /// When `true`, displays the interactive "Update Available" prompt modal listing all updates.
+    pub prompt_modal_open: bool,
+    silent_check: bool,
     rx: Option<Receiver<UpdateTaskMsg>>,
     dl_bytes: Arc<AtomicU64>,
     dl_total: Arc<AtomicU64>,
@@ -94,6 +100,8 @@ impl UpdateController {
     pub fn new() -> Self {
         Self {
             state: UpdateState::Idle,
+            prompt_modal_open: false,
+            silent_check: false,
             rx: None,
             dl_bytes: Arc::new(AtomicU64::new(0)),
             dl_total: Arc::new(AtomicU64::new(0)),
@@ -108,13 +116,24 @@ impl UpdateController {
         )
     }
 
-    /// Triggers a one-shot background check against GitHub Releases.
+    /// Triggers a one-shot background check against GitHub Releases (user-initiated).
     pub fn start_check(&mut self) {
+        self.start_check_internal(false);
+    }
+
+    /// Runs ONE silent check on launch: stays invisible if up-to-date/offline, and opens the
+    /// interactive "Update Available" prompt listing all updates when a newer build exists!
+    pub fn start_check_on_launch(&mut self) {
+        self.start_check_internal(true);
+    }
+
+    fn start_check_internal(&mut self, silent: bool) {
         if self.is_busy() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        self.silent_check = silent;
         self.active_download = None;
         self.state = UpdateState::Checking;
 
@@ -173,34 +192,47 @@ impl UpdateController {
                 local_sha_short,
             }))) => {
                 self.rx = None;
+                let was_silent = self.silent_check;
+                self.silent_check = false;
                 self.state = UpdateState::UpToDate {
                     tag: tag.clone(),
                     local_sha_short,
                 };
-                (Some(format!("VantaCast is up to date ({tag})")), false)
+                if was_silent {
+                    (None, false)
+                } else {
+                    (Some(format!("VantaCast is up to date ({tag})")), false)
+                }
             }
             Ok(UpdateTaskMsg::CheckDone(Ok(CheckOutcome::Available {
                 release,
                 local_sha_short,
             }))) => {
                 self.rx = None;
+                self.silent_check = false;
                 let tag = release.tag_name.clone();
                 let mb = release.asset_size as f64 / (1024.0 * 1024.0);
                 self.state = UpdateState::Available {
                     release,
                     local_sha_short,
                 };
+                self.prompt_modal_open = true;
                 (
-                    Some(format!(
-                        "Update available: {tag} ({mb:.1} MB) - open Settings or click Update in the status bar"
-                    )),
+                    Some(format!("Update available: {tag} ({mb:.1} MB)")),
                     false,
                 )
             }
             Ok(UpdateTaskMsg::CheckDone(Err(err))) => {
                 self.rx = None;
-                self.state = UpdateState::Error(err.clone());
-                (Some(format!("Update check failed: {err}")), false)
+                let was_silent = self.silent_check;
+                self.silent_check = false;
+                if was_silent {
+                    self.state = UpdateState::Idle;
+                    (None, false)
+                } else {
+                    self.state = UpdateState::Error(err.clone());
+                    (Some(format!("Update check failed: {err}")), false)
+                }
             }
             Ok(UpdateTaskMsg::InstallDone(Ok(tag))) => {
                 self.rx = None;
@@ -309,6 +341,7 @@ pub fn parse_latest_release(releases_json: &Value) -> Result<ReleaseInfo, String
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
 
+        let changelog = parse_changelog_bullets(&notes, None);
         return Ok(ReleaseInfo {
             tag_name,
             published_at,
@@ -318,6 +351,7 @@ pub fn parse_latest_release(releases_json: &Value) -> Result<ReleaseInfo, String
             download_url,
             html_url,
             notes,
+            changelog,
         });
     }
 
@@ -341,6 +375,58 @@ pub fn compare_local_and_remote(local_sha256: &str, release: ReleaseInfo) -> Che
     }
 }
 
+/// Builds clean human-readable changelog lines from recent GitHub commits + release notes
+/// (strips conventional commit prefixes, arrows, and duplicates).
+pub fn parse_changelog_bullets(release_notes: &str, commits_json: Option<&Value>) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let push_clean = |raw: &str, out: &mut Vec<String>| {
+        let mut s = raw
+            .trim()
+            .trim_start_matches(['-', '*', '•', '#'])
+            .trim()
+            .to_owned();
+        for prefix in ["feat:", "fix:", "perf:", "ui:", "chore:", "refactor:"] {
+            if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                s = s[prefix.len()..].trim().to_owned();
+                break;
+            }
+        }
+        // Keep clean plain English without ASCII/Unicode arrows
+        s = s
+            .replace("->", "to")
+            .replace("=>", "to")
+            .replace('→', "to");
+        if s.is_empty() {
+            return;
+        }
+        let mut chars = s.chars();
+        if let Some(first) = chars.next() {
+            let cap = format!("{}{}", first.to_uppercase(), chars.as_str());
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&cap)) {
+                out.push(cap);
+            }
+        }
+    };
+
+    if let Some(arr) = commits_json.and_then(Value::as_array) {
+        for c in arr.iter().take(10) {
+            if let Some(msg) = c.pointer("/commit/message").and_then(Value::as_str)
+                && let Some(first_line) = msg.lines().next()
+            {
+                push_clean(first_line, &mut items);
+            }
+        }
+    }
+
+    if items.is_empty() {
+        for line in release_notes.lines().take(12) {
+            push_clean(line, &mut items);
+        }
+    }
+
+    items
+}
+
 fn run_check_sync() -> Result<CheckOutcome, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
     let local_sha = sha256_file(&exe).map_err(|e| format!("cannot hash current exe: {e}"))?;
@@ -350,7 +436,7 @@ fn run_check_sync() -> Result<CheckOutcome, String> {
         .build()
         .map_err(|e| format!("network runtime error: {e}"))?;
 
-    let releases_val: Value = rt.block_on(async {
+    let (releases_val, commits_val): (Value, Option<Value>) = rt.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .user_agent(format!("VantaCast-Updater/{}", env!("CARGO_PKG_VERSION")))
@@ -367,12 +453,31 @@ fn run_check_sync() -> Result<CheckOutcome, String> {
         if !resp.status().is_success() {
             return Err(format!("GitHub returned HTTP {}", resp.status().as_u16()));
         }
-        resp.json::<Value>()
+        let rel_json = resp
+            .json::<Value>()
             .await
-            .map_err(|e| format!("invalid GitHub JSON: {e}"))
+            .map_err(|e| format!("invalid GitHub JSON: {e}"))?;
+
+        // Best-effort fetch of latest commit list so the update prompt lists every recent change!
+        let commits_json = match client
+            .get(COMMITS_API_URL)
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(cr) if cr.status().is_success() => cr.json::<Value>().await.ok(),
+            _ => None,
+        };
+
+        Ok::<(Value, Option<Value>), String>((rel_json, commits_json))
     })?;
 
-    let release = parse_latest_release(&releases_val)?;
+    let mut release = parse_latest_release(&releases_val)?;
+    let parsed_list = parse_changelog_bullets(&release.notes, commits_val.as_ref());
+    if !parsed_list.is_empty() {
+        release.changelog = parsed_list;
+    }
     Ok(compare_local_and_remote(&local_sha, release))
 }
 
@@ -716,5 +821,17 @@ mod tests {
         assert!(!is_trusted_download_url(
             "http://github.com/KaiserJumaa/VantaCast/releases/download/v0.1.0-preview/VantaCast.exe"
         ));
+    }
+
+    #[test]
+    fn parses_clean_changelog_bullets_without_prefixes_or_arrows() {
+        let commits = json!([
+            { "commit": { "message": "feat: add custom image -> GIF privacy screen\n\nExtra details" } },
+            { "commit": { "message": "fix: web overlay hydration on cold connections" } }
+        ]);
+        let bullets = parse_changelog_bullets("", Some(&commits));
+        assert_eq!(bullets.len(), 2);
+        assert_eq!(bullets[0], "Add custom image to GIF privacy screen");
+        assert_eq!(bullets[1], "Web overlay hydration on cold connections");
     }
 }

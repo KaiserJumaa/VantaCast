@@ -4,7 +4,7 @@
 //! telemetry, `Game Mode`, `Rail`) fits comfortably even at `1280x720` and `1440x1080` while LIVE
 //! — zero clipping, zero stacked redundant status pills, zero arrows, zero emojis.
 
-use super::{FastConnectTab, RustCastApp, SettingsTab, ViewportMode};
+use super::{FastConnectTab, RustCastApp, ViewportMode};
 use crate::icons::{self, IconKind};
 use crate::updater::UpdateState;
 use crate::{theme, widgets};
@@ -533,8 +533,7 @@ impl RustCastApp {
                             );
                         if upd_resp.clicked() {
                             if matches!(self.updater.state, UpdateState::Available { .. }) {
-                                self.settings_tab = SettingsTab::HotkeysStorage;
-                                self.show_settings_modal = true;
+                                self.updater.prompt_modal_open = true;
                             } else {
                                 self.updater.start_check();
                             }

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe.workspace = true
+image.workspace = true
 rustcast-audio = { path = "../rustcast-audio" }
 rustcast-capture = { path = "../rustcast-capture" }
 rustcast-chat = { path = "../rustcast-chat" }

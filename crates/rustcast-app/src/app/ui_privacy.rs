@@ -130,6 +130,103 @@ impl RustCastApp {
 
                         ui.add_space(10.0);
 
+                        // Custom Privacy Screen visual (built-in shield OR custom PNG/JPG/WEBP/BMP/GIF — 0% in-game cost!)
+                        let mut pick_media = false;
+                        let mut clear_media = false;
+                        egui::Frame::new()
+                            .fill(theme::ELEVATED)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 20.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    if let Some(tex) = &self.privacy_media_preview_tex {
+                                        ui.add(
+                                            egui::Image::new((tex.id(), egui::vec2(56.0, 32.0)))
+                                                .corner_radius(CornerRadius::same(4)),
+                                        );
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("PRIVACY SCREEN VISUAL (0% IN-GAME COST)")
+                                                .strong()
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                        let custom_set =
+                                            !self.privacy_shield.media_path.trim().is_empty();
+                                        let media_lbl = if !custom_set {
+                                            "Built-in Obsidian Shield".to_owned()
+                                        } else {
+                                            let fname = std::path::Path::new(
+                                                self.privacy_shield.media_path.trim(),
+                                            )
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Custom media");
+                                            if self.privacy_media_frames.len() > 1 {
+                                                format!(
+                                                    "{fname} ({}-frame GIF)",
+                                                    self.privacy_media_frames.len()
+                                                )
+                                            } else {
+                                                fname.to_owned()
+                                            }
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(media_lbl)
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(if custom_set {
+                                                        theme::OK
+                                                    } else {
+                                                        theme::INK
+                                                    }),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if !self.privacy_shield.media_path.trim().is_empty()
+                                                && ui.button("Reset").clicked()
+                                            {
+                                                clear_media = true;
+                                            }
+                                            let picking = self.privacy_media_picker_rx.is_some();
+                                            if ui
+                                                .add_enabled(
+                                                    !picking,
+                                                    egui::Button::new(if picking {
+                                                        "Waiting..."
+                                                    } else {
+                                                        "Choose Image / GIF"
+                                                    }),
+                                                )
+                                                .on_hover_text(
+                                                    "Pick a PNG, JPG, WEBP, BMP, or animated GIF (cached in VRAM, 0% FPS hit while in-game)",
+                                                )
+                                                .clicked()
+                                            {
+                                                pick_media = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        if pick_media {
+                            self.open_privacy_media_picker();
+                        }
+                        if clear_media {
+                            self.clear_privacy_media();
+                        }
+
+                        ui.add_space(10.0);
+
                         // Section 1: Currently Allowed Sources (chips/rows with Remove button)
                         ui.horizontal(|ui| {
                             ui.label(

@@ -429,6 +429,8 @@ pub struct StudioConfig {
     pub privacy_shield_game: String,
     #[serde(default)]
     pub privacy_shield_allowed: Vec<String>,
+    #[serde(default)]
+    pub privacy_screen_path: String,
     #[serde(default = "default_true_flag")]
     pub on_stream_alerts: bool,
     #[serde(default)]
@@ -552,6 +554,7 @@ mod tests {
             privacy_shield_enabled: true,
             privacy_shield_game: "VALORANT".to_owned(),
             privacy_shield_allowed: vec!["VALORANT".to_owned(), "Discord".to_owned()],
+            privacy_screen_path: "D:\\media\\brb.gif".to_owned(),
             on_stream_alerts: true,
             alert_sound: AlertSoundConfig {
                 enabled: true,

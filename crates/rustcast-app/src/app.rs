@@ -31,7 +31,7 @@ use crate::hotkeys::{
 };
 use crate::icons::IconKind;
 use crate::motion::{Spring1D, SpringConfig, os_prefers_reduced_motion};
-use crate::privacy::PrivacyShieldConfig;
+use crate::privacy::{PrivacyShieldConfig, load_privacy_media_frames};
 use crate::widgets;
 use crate::{layout, theme};
 use eframe::egui::{
@@ -60,7 +60,8 @@ use rustcast_core::{
     PipelineMetrics, Scene, VerticalResolution,
 };
 use rustcast_encode::{
-    GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, Mp4EncoderConfig, detect_hardware_h264_encoder,
+    GpuOverlaySpec, GpuOverlayUpload, GpuPrivacyFrame, GpuVideoRect, Mp4EncoderConfig,
+    detect_hardware_h264_encoder,
 };
 use rustcast_extensions::{WebOverlayFrame, WebOverlayWorker, launch_live_overlay_window};
 use rustcast_output::{
@@ -113,6 +114,7 @@ pub(super) enum AlertSoundSlot {
 }
 
 type AlertSoundDecodeMsg = (String, Result<Arc<[f32]>, String>, bool, ActivityKind);
+type PrivacyMediaLoadMsg = (String, Result<Vec<GpuPrivacyFrame>, String>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FastConnectTab {
@@ -352,6 +354,10 @@ pub struct RustCastApp {
     privacy_shield: PrivacyShieldConfig,
     privacy_add_draft: String,
     show_privacy_popover: bool,
+    privacy_media_frames: Vec<GpuPrivacyFrame>,
+    privacy_media_preview_tex: Option<TextureHandle>,
+    privacy_media_picker_rx: Option<Receiver<Option<String>>>,
+    privacy_media_load_rx: Option<Receiver<PrivacyMediaLoadMsg>>,
     locked_reject_spring: Spring1D,
     toast_spring: Spring1D,
 
@@ -917,11 +923,16 @@ impl RustCastApp {
                         c.privacy_shield_enabled,
                         &c.privacy_shield_game,
                         c.privacy_shield_allowed.clone(),
+                        c.privacy_screen_path.clone(),
                     )
                 })
                 .unwrap_or_default(),
             privacy_add_draft: String::new(),
             show_privacy_popover: false,
+            privacy_media_frames: Vec::new(),
+            privacy_media_preview_tex: None,
+            privacy_media_picker_rx: None,
+            privacy_media_load_rx: None,
             locked_reject_spring: Spring1D::new(0.0, SpringConfig::bounce()),
             toast_spring: Spring1D::new(0.0, SpringConfig::sheet()),
             audio_mixer,
@@ -974,6 +985,12 @@ impl RustCastApp {
         // Reload saved ImageOverlay textures & start saved WebOverlay workers
         app.reload_saved_static_layers();
         app.sync_scene_web_overlays();
+        if !app.privacy_shield.media_path.trim().is_empty() {
+            let p = app.privacy_shield.media_path.clone();
+            app.spawn_privacy_media_loader(p);
+        }
+        // Check GitHub Releases once on launch (silent if up-to-date; prompts with changelog if newer build exists)
+        app.updater.start_check_on_launch();
 
         // Pure-Win32 0%-GPU background watcher: lets VantaCast drop to TRUE 0.00 Hz SwapChain
         // Presents while tabbed into Valorant (even with Chat HUD & On-Stream Alerts ON!),
@@ -1157,6 +1174,7 @@ impl RustCastApp {
                 .cloned()
                 .unwrap_or_else(|| "VALORANT".to_owned()),
             privacy_shield_allowed: self.privacy_shield.allowed_sources.clone(),
+            privacy_screen_path: self.privacy_shield.media_path.clone(),
             on_stream_alerts: self.alert_queue.is_enabled(),
             alert_sound: self.alert_sound_cfg.clone(),
         };
@@ -1768,6 +1786,9 @@ impl RustCastApp {
             };
             match start_res {
                 Ok(session) => {
+                    if session.is_gpu_direct() && !self.privacy_media_frames.is_empty() {
+                        session.set_gpu_privacy_media(self.privacy_media_frames.clone());
+                    }
                     gpu_direct_active |= session.is_gpu_direct();
                     self.stream_audio_sink_landscape = sink_id;
                     self.stream_session_landscape = Some(session);
@@ -1828,6 +1849,9 @@ impl RustCastApp {
             };
             match start_res {
                 Ok(session) => {
+                    if session.is_gpu_direct() && !self.privacy_media_frames.is_empty() {
+                        session.set_gpu_privacy_media(self.privacy_media_frames.clone());
+                    }
                     gpu_direct_active |= session.is_gpu_direct();
                     self.stream_audio_sink_vertical = sink_id;
                     self.stream_session_vertical = Some(session);
@@ -2169,6 +2193,116 @@ impl RustCastApp {
             s.remove_gpu_overlay(ALERT_OVERLAY_LAYER_ID);
         }
         self.sync_gpu_direct_streams();
+    }
+
+    pub(super) fn open_privacy_media_picker(&mut self) {
+        if self.privacy_media_picker_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.privacy_media_picker_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("vantacast-privacy-picker".to_owned())
+            .spawn(move || {
+                let picked = connect::pick_privacy_media_file_dialog();
+                let _ = tx.send(picked);
+            });
+    }
+
+    pub(super) fn spawn_privacy_media_loader(&mut self, path: String) {
+        let (tx, rx) = mpsc::channel();
+        self.privacy_media_load_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("vantacast-privacy-decode".to_owned())
+            .spawn(move || {
+                let res = load_privacy_media_frames(Path::new(&path));
+                let _ = tx.send((path, res));
+            });
+    }
+
+    pub(super) fn clear_privacy_media(&mut self) {
+        self.privacy_shield.media_path.clear();
+        self.privacy_media_frames.clear();
+        self.privacy_media_preview_tex = None;
+        if let Some(s) = &self.stream_session_landscape {
+            s.set_gpu_privacy_media(Vec::new());
+        }
+        if let Some(s) = &self.stream_session_vertical {
+            s.set_gpu_privacy_media(Vec::new());
+        }
+        let _ = self.save_studio_config();
+        self.toast("Privacy screen reset to built-in obsidian shield");
+    }
+
+    fn drain_privacy_media_workers(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.privacy_media_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.privacy_media_picker_rx = None;
+                    if let Some(path) = picked {
+                        self.privacy_shield.media_path = path.clone();
+                        let _ = self.save_studio_config();
+                        self.toast("Loading custom privacy screen...");
+                        self.spawn_privacy_media_loader(path);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.privacy_media_picker_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.privacy_media_load_rx {
+            match rx.try_recv() {
+                Ok((path, res)) => {
+                    self.privacy_media_load_rx = None;
+                    match res {
+                        Ok(frames) => {
+                            if let Some(first) = frames.first() {
+                                let img = ColorImage::from_rgba_unmultiplied(
+                                    [first.width as usize, first.height as usize],
+                                    &first.rgba,
+                                );
+                                self.privacy_media_preview_tex = Some(ctx.load_texture(
+                                    "privacy_media_preview",
+                                    img,
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
+                            let frame_count = frames.len();
+                            self.privacy_media_frames = frames;
+                            if let Some(s) = &self.stream_session_landscape {
+                                s.set_gpu_privacy_media(self.privacy_media_frames.clone());
+                            }
+                            if let Some(s) = &self.stream_session_vertical {
+                                s.set_gpu_privacy_media(self.privacy_media_frames.clone());
+                            }
+                            let fname = Path::new(&path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&path);
+                            if frame_count > 1 {
+                                self.toast(format!(
+                                    "Privacy screen set to {fname} ({frame_count}-frame GIF, 0% in-game cost)"
+                                ));
+                            } else {
+                                self.toast(format!(
+                                    "Privacy screen set to {fname} (0% in-game cost)"
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.toast(format!("Privacy media error: {err}"));
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.privacy_media_load_rx = None;
+                }
+            }
+        }
     }
 
     pub(super) fn open_alert_sound_picker(&mut self, slot: AlertSoundSlot) {
@@ -4616,6 +4750,7 @@ impl eframe::App for RustCastApp {
 
         self.process_global_hotkeys();
         self.drain_image_file_picker();
+        self.drain_privacy_media_workers(ui.ctx());
         self.drain_alert_sound_workers();
         self.poll_and_composite();
         self.monitor_stream_health();
@@ -4733,6 +4868,7 @@ impl eframe::App for RustCastApp {
             self.draw_go_live_modal(ui.ctx());
             self.draw_add_source_modal(ui.ctx());
             self.draw_settings_modal(ui.ctx());
+            self.draw_update_prompt_modal(ui.ctx());
             self.draw_tikfinity_confirm_modal(ui.ctx());
 
             // Drag-and-drop PNG/JPG/WEBP/BMP files directly onto VantaCast to add as Image Overlay

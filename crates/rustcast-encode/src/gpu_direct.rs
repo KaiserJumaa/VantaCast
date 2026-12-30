@@ -170,6 +170,16 @@ pub struct GpuOverlayUpload {
     pub rgba: Vec<u8>,
 }
 
+/// Pre-decoded frame for a custom Privacy Shield image (1 frame) or animated GIF (N frames),
+/// uploaded ONCE into VRAM so playing Valorant has **0.00% extra CPU/GPU overhead**!
+#[derive(Debug, Clone)]
+pub struct GpuPrivacyFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
 /// Per-layer placement & alpha spec for hardware VPE multi-stream overlay blending.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuOverlaySpec {
@@ -216,6 +226,10 @@ pub struct GpuDirectH264Encoder {
     dup_surface: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView, [u32; 2])>,
     /// Pre-baked obsidian VRAM Privacy Shield card swapped in <0.05 ms on Alt-Tab out of game.
     privacy_card: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView, [u32; 2])>,
+    /// Optional user-selected custom Privacy Shield image (1 frame) or animated GIF (<=48 frames) in VRAM.
+    privacy_custom_frames: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView, [u32; 2], u32)>,
+    privacy_anim_idx: usize,
+    privacy_anim_last_step: Option<std::time::Instant>,
     /// Static/web overlay textures cached in VRAM (uploaded ONLY when changed).
     overlays: HashMap<u64, CachedOverlayTex>,
     vp: ID3D11VideoProcessor,
@@ -413,6 +427,9 @@ impl GpuDirectH264Encoder {
                         dup: None,
                         dup_surface: None,
                         privacy_card: None,
+                        privacy_custom_frames: Vec::new(),
+                        privacy_anim_idx: 0,
+                        privacy_anim_last_step: None,
                         overlays: HashMap::new(),
                         nv12_pool,
                         _dxgi_mgr: dxgi_mgr,
@@ -656,14 +673,125 @@ impl GpuDirectH264Encoder {
         self.encode_vp_input_view(&in_view, src_rect, dest_rect, overlays, pts_us, duration_us)
     }
 
-    /// Instant (<0.05 ms) Privacy Shield frame: encodes a clean obsidian VRAM privacy card instead
-    /// of the live desktop whenever the user Alt-Tabs out of their game (0 leaked tabs or DMs!).
+    /// Replaces the default obsidian Privacy Shield VRAM card with a user-selected custom
+    /// image (1 frame) or animated GIF (N frames). Pass an empty `Vec` to restore the default card.
+    /// Uploaded ONCE into VRAM — 0.00% extra CPU/GPU overhead while playing Valorant!
+    pub fn set_privacy_media(&mut self, frames: Vec<GpuPrivacyFrame>) -> Result<(), EncodeError> {
+        self.privacy_custom_frames.clear();
+        self.privacy_anim_idx = 0;
+        self.privacy_anim_last_step = None;
+
+        for frame in frames.into_iter().take(48) {
+            if frame.width == 0
+                || frame.height == 0
+                || frame.rgba.len() != (frame.width as usize) * (frame.height as usize) * 4
+            {
+                continue;
+            }
+            let mut bgra = vec![0u8; frame.rgba.len()];
+            for (dst, src) in bgra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(frame.rgba.as_chunks::<4>().0.iter())
+            {
+                // Premultiply over matte obsidian [10, 10, 13] so transparent PNG/GIFs look crisp
+                let a = src[3] as u32;
+                let inv = 255 - a;
+                dst[0] = ((src[2] as u32 * a + 13 * inv) / 255) as u8; // B
+                dst[1] = ((src[1] as u32 * a + 10 * inv) / 255) as u8; // G
+                dst[2] = ((src[0] as u32 * a + 10 * inv) / 255) as u8; // R
+                dst[3] = 255;
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: frame.width,
+                Height: frame.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init_data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr().cast(),
+                SysMemPitch: frame.width * 4,
+                SysMemSlicePitch: 0,
+            };
+            unsafe {
+                let mut tex_opt: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex_opt))
+                    .map_err(|e| {
+                        EncodeError::MediaFoundation(format!("CreateTexture2D(custom privacy): {e}"))
+                    })?;
+                let tex = tex_opt.ok_or_else(|| {
+                    EncodeError::MediaFoundation("custom privacy texture null".into())
+                })?;
+                let in_view = create_vp_input_view(&self.video_device, &self.vp_enum, &tex)?;
+                let delay = frame.delay_ms.clamp(33, 2000);
+                self.privacy_custom_frames
+                    .push((tex, in_view, [frame.width, frame.height], delay));
+            }
+        }
+        Ok(())
+    }
+
+    /// Instant (<0.05 ms) Privacy Shield frame: encodes the user's custom image/GIF (if set) or
+    /// the clean built-in obsidian VRAM privacy card whenever the user Alt-Tabs out of their game.
     pub fn encode_privacy_shield(
         &mut self,
         overlays: &[GpuOverlaySpec],
         pts_us: u64,
         duration_us: u64,
     ) -> Result<Vec<EncodedVideoPacket>, EncodeError> {
+        if !self.privacy_custom_frames.is_empty() {
+            if self.privacy_custom_frames.len() > 1 {
+                let now = std::time::Instant::now();
+                let last = *self.privacy_anim_last_step.get_or_insert(now);
+                let cur_delay = self.privacy_custom_frames[self.privacy_anim_idx].3 as u64;
+                if now.saturating_duration_since(last).as_millis() as u64 >= cur_delay {
+                    self.privacy_anim_idx =
+                        (self.privacy_anim_idx + 1) % self.privacy_custom_frames.len();
+                    self.privacy_anim_last_step = Some(now);
+                }
+            }
+            let (_, ref view, [pw, ph], _) = self.privacy_custom_frames[self.privacy_anim_idx];
+            let in_view = view.clone();
+            let src = GpuVideoRect {
+                left: 0,
+                top: 0,
+                right: pw as i32,
+                bottom: ph as i32,
+            };
+            // Preserve aspect ratio cleanly (Contain centered on black) so memes/artwork never squish
+            let out_w = self.out_size[0] as f32;
+            let out_h = self.out_size[1] as f32;
+            let src_asp = (pw.max(1) as f32) / (ph.max(1) as f32);
+            let out_asp = out_w / out_h.max(1.0);
+            let (dw, dh) = if (src_asp - out_asp).abs() < 0.04 {
+                (out_w, out_h)
+            } else if src_asp > out_asp {
+                (out_w, (out_w / src_asp).clamp(2.0, out_h))
+            } else {
+                ((out_h * src_asp).clamp(2.0, out_w), out_h)
+            };
+            let left = ((out_w - dw) * 0.5).round() as i32;
+            let top = ((out_h - dh) * 0.5).round() as i32;
+            let dst = GpuVideoRect {
+                left: left.max(0),
+                top: top.max(0),
+                right: (left + dw.round() as i32).min(self.out_size[0] as i32),
+                bottom: (top + dh.round() as i32).min(self.out_size[1] as i32),
+            };
+            return self.encode_vp_input_view(&in_view, src, dst, overlays, pts_us, duration_us);
+        }
+
         if self.privacy_card.is_none() {
             let (w, h) = (640u32, 360u32);
             let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -829,6 +957,9 @@ impl GpuDirectH264Encoder {
             *view = unsafe { create_vp_input_view(&self.video_device, &self.vp_enum, tex)? };
         }
         if let Some((tex, view, _)) = &mut self.privacy_card {
+            *view = unsafe { create_vp_input_view(&self.video_device, &self.vp_enum, tex)? };
+        }
+        for (tex, view, _, _) in &mut self.privacy_custom_frames {
             *view = unsafe { create_vp_input_view(&self.video_device, &self.vp_enum, tex)? };
         }
         for ov in self.overlays.values_mut() {

@@ -22,8 +22,8 @@ use rustcast_core::{
     MixedAudioPacket,
 };
 use rustcast_encode::{
-    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuVideoRect, HighResTimer,
-    LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into,
+    GpuDirectH264Encoder, GpuOverlaySpec, GpuOverlayUpload, GpuPrivacyFrame, GpuVideoRect,
+    HighResTimer, LiveAacEncoder, LiveH264Encoder, Mp4EncoderConfig, annex_b_to_avcc_into,
     build_aac_audio_specific_config, build_avc_decoder_config, extract_sps_pps, f32_pcm_to_i16_le,
     is_foreground_window_in_allowlist, lower_current_thread_priority, rgba_to_nv12,
 };
@@ -523,6 +523,7 @@ impl Default for GpuDirectSceneState {
 enum GpuOverlayCommand {
     Upsert(GpuOverlayUpload),
     Remove(u64),
+    SetPrivacyMedia(Vec<GpuPrivacyFrame>),
 }
 
 /// Computes exact hardware `ID3D11VideoProcessor` source & destination pixel rectangles
@@ -1270,6 +1271,9 @@ impl MultiStreamSession {
                             GpuOverlayCommand::Remove(id) => {
                                 gpu_h264.remove_overlay(id);
                             }
+                            GpuOverlayCommand::SetPrivacyMedia(frames) => {
+                                let _ = gpu_h264.set_privacy_media(frames);
+                            }
                         }
                     }
 
@@ -1645,6 +1649,14 @@ impl MultiStreamSession {
     pub fn remove_gpu_overlay(&self, layer_id: u64) {
         if let Some(tx) = &self.gpu_overlay_tx {
             let _ = tx.try_send(GpuOverlayCommand::Remove(layer_id));
+        }
+    }
+
+    /// Uploads a custom Privacy Shield image (1 frame) or animated GIF (N frames) into VRAM,
+    /// or resets to the built-in obsidian shield when `frames` is empty.
+    pub fn set_gpu_privacy_media(&self, frames: Vec<GpuPrivacyFrame>) {
+        if let Some(tx) = &self.gpu_overlay_tx {
+            let _ = tx.try_send(GpuOverlayCommand::SetPrivacyMedia(frames));
         }
     }
 

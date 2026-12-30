@@ -913,6 +913,239 @@ impl RustCastApp {
         self.show_settings_modal = open;
     }
 
+    /// Clean launch/manual update prompt modal listing every recent update & offering 1-click install.
+    pub(super) fn draw_update_prompt_modal(&mut self, ctx: &egui::Context) {
+        if !self.updater.prompt_modal_open {
+            return;
+        }
+        let is_downloading = matches!(
+            self.updater.state,
+            UpdateState::Downloading { .. } | UpdateState::Restarting { .. }
+        );
+        if !is_downloading && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.updater.prompt_modal_open = false;
+            return;
+        }
+
+        let mut close_now = false;
+        let mut install_release: Option<crate::updater::ReleaseInfo> = None;
+        let mut open_url: Option<String> = None;
+
+        egui::Window::new("VantaCast Update Available")
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(470.0, 340.0))
+            .show(ctx, |ui| match &self.updater.state {
+                UpdateState::Available {
+                    release,
+                    local_sha_short,
+                } => {
+                    let mb = release.asset_size as f64 / (1024.0 * 1024.0);
+                    let remote_short: String = release
+                        .asset_sha256
+                        .as_deref()
+                        .unwrap_or("latest")
+                        .chars()
+                        .take(8)
+                        .collect();
+                    ui.horizontal(|ui| {
+                        icons::draw(ui, icons::IconKind::Bolt, 16.0, theme::ACCENT);
+                        ui.label(
+                            RichText::new(format!("New build ready: {}", release.tag_name))
+                                .strong()
+                                .size(14.0)
+                                .color(theme::INK),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("{mb:.1} MB"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                            },
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Installed build: {local_sha_short} · Latest build: {remote_short}"
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("WHAT'S NEW IN THIS UPDATE")
+                            .strong()
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+
+                    egui::Frame::new()
+                        .fill(theme::BG_DEEP)
+                        .stroke(Stroke::new(1.0, theme::LINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_changelog_scroll")
+                                .max_height(170.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if release.changelog.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Performance optimizations, bug fixes, and stability improvements.",
+                                            )
+                                            .size(12.0)
+                                            .color(theme::INK),
+                                        );
+                                    } else {
+                                        for item in &release.changelog {
+                                            ui.horizontal_top(|ui| {
+                                                ui.label(
+                                                    RichText::new("·")
+                                                        .strong()
+                                                        .size(13.0)
+                                                        .color(theme::OK),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(item)
+                                                            .size(12.0)
+                                                            .color(theme::INK),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                });
+                        });
+
+                    ui.add_space(10.0);
+                    let output_busy = self.is_output_active();
+                    if output_busy {
+                        ui.label(
+                            RichText::new(
+                                "Stop your active stream or recording before installing this update.",
+                            )
+                            .size(11.0)
+                            .color(theme::WARN),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("View on GitHub").clicked() {
+                            open_url = Some(release.html_url.clone());
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !output_busy,
+                                        egui::Button::new(
+                                            RichText::new("Update Now")
+                                                .strong()
+                                                .color(theme::INK_ON_WHITE),
+                                        )
+                                        .fill(theme::ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    install_release = Some(release.clone());
+                                }
+                                if ui.button("Not Now").clicked() {
+                                    close_now = true;
+                                }
+                            },
+                        );
+                    });
+                }
+                UpdateState::Downloading {
+                    release,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                    let frac = if *total_bytes > 0 {
+                        (*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.label(
+                        RichText::new(format!("Downloading {}...", release.tag_name))
+                            .strong()
+                            .size(14.0)
+                            .color(theme::INK),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{dl_mb:.1} / {tot_mb:.1} MB (verifying SHA-256 before relaunch)"
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .show_percentage()
+                            .desired_height(18.0),
+                    );
+                }
+                UpdateState::Restarting { tag } => {
+                    ui.label(
+                        RichText::new(format!("Installed {tag} cleanly! Restarting VantaCast..."))
+                            .strong()
+                            .size(13.5)
+                            .color(theme::OK),
+                    );
+                }
+                UpdateState::Error(err) => {
+                    ui.label(
+                        RichText::new(format!("Update failed: {err}"))
+                            .size(12.0)
+                            .color(theme::WARN),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Release Page").clicked() {
+                            open_url = Some(RELEASES_PAGE_URL.to_owned());
+                        }
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+                _ => {
+                    close_now = true;
+                }
+            });
+
+        if close_now {
+            self.updater.prompt_modal_open = false;
+        }
+        if let Some(rel) = install_release {
+            self.updater.start_download_and_install(rel);
+        }
+        if let Some(url) = open_url {
+            let _ = connect::open_url_in_browser(&url);
+        }
+    }
+
     /// Clean popup confirmation dialog explaining TikFinity external performance impact before connecting.
     pub(super) fn draw_tikfinity_confirm_modal(&mut self, ctx: &egui::Context) {
         if !self.show_tikfinity_confirm_modal {
