@@ -164,6 +164,7 @@ pub fn parse_youtube_chat_response(val: &Value) -> YouTubeChatBatch {
                         author_rgb: DEFAULT_YOUTUBE_RGB,
                         badges,
                         body,
+                        emotes: Vec::new(),
                     }),
                 ));
             } else if let Some(paid) = item.get("liveChatPaidMessageRenderer") {
@@ -611,6 +612,7 @@ mod tests {
                 author_rgb: DEFAULT_YOUTUBE_RGB,
                 badges: vec![ChatBadge::Moderator],
                 body: "Clean rust stream!".to_owned(),
+                emotes: Vec::new(),
             })
         );
         assert_eq!(

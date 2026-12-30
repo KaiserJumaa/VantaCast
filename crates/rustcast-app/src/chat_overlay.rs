@@ -13,9 +13,11 @@
 //!   only YOU see the HUD on your single monitor while your stream stays clean.
 
 use crate::config::{ChatHudConfig, HudCorner};
-use rustcast_chat::{ChatPlatform, UnifiedChatMessage};
+use rustcast_chat::{ChatEmoteSpan, ChatPlatform, UnifiedChatMessage};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -55,7 +57,257 @@ struct HudRenderLine {
     author: String,
     author_rgb: [u8; 3],
     body: String,
+    emotes: Vec<ChatEmoteSpan>,
     received_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedEmoteSprite {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+}
+
+enum EmoteCacheEntry {
+    Pending,
+    Ready(CachedEmoteSprite),
+    Failed,
+}
+
+static GLOBAL_EMOTE_CACHE: OnceLock<Mutex<HashMap<String, EmoteCacheEntry>>> = OnceLock::new();
+static EMOTE_FETCH_TX: OnceLock<Sender<(String, isize)>> = OnceLock::new();
+
+fn emote_cache() -> &'static Mutex<HashMap<String, EmoteCacheEntry>> {
+    GLOBAL_EMOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_trusted_emote_url(url: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "https://static-cdn.jtvnw.net/",
+        "https://cdn.7tv.app/",
+        "https://cdn.betterttv.net/",
+        "https://cdn.frankerfacez.com/",
+        "https://files.kick.com/",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| url.starts_with(p))
+}
+
+fn emote_fetch_sender() -> &'static Sender<(String, isize)> {
+    EMOTE_FETCH_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, isize)>();
+        let _ = thread::Builder::new()
+            .name("vantacast-hud-emote-fetch".to_owned())
+            .spawn(move || {
+                crate::hotkeys::set_current_thread_below_normal(true);
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(6))
+                    .user_agent("VantaCast-HUD/0.1")
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok((url, hwnd_raw)) = rx.recv() {
+                    if !is_trusted_emote_url(&url) {
+                        if let Ok(mut map) = emote_cache().lock() {
+                            map.insert(url, EmoteCacheEntry::Failed);
+                        }
+                        continue;
+                    }
+                    let fetched = rt.block_on(async {
+                        let resp = client.get(&url).send().await.ok()?;
+                        if !resp.status().is_success() {
+                            return None;
+                        }
+                        let bytes = resp.bytes().await.ok()?;
+                        if bytes.len() > 2 * 1024 * 1024 {
+                            return None;
+                        }
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let resized = if img.height() > 36 {
+                            let new_w = ((img.width() as f32 * (36.0 / img.height() as f32))
+                                .round() as u32)
+                                .clamp(12, 112);
+                            img.resize_exact(new_w, 36, image::imageops::FilterType::Triangle)
+                        } else {
+                            img
+                        };
+                        let rgba = resized.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        Some(CachedEmoteSprite {
+                            width: w,
+                            height: h,
+                            rgba: Arc::from(rgba.into_raw()),
+                        })
+                    });
+
+                    if let Ok(mut map) = emote_cache().lock() {
+                        if map.len() > 256 {
+                            map.clear();
+                        }
+                        match fetched {
+                            Some(sprite) => {
+                                map.insert(url, EmoteCacheEntry::Ready(sprite));
+                            }
+                            None => {
+                                map.insert(url, EmoteCacheEntry::Failed);
+                            }
+                        }
+                    }
+                    if hwnd_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_HUD_UPDATE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Looks up a cached emote sprite or queues a non-blocking one-shot background download.
+fn get_or_fetch_emote(url: &str, hwnd: HWND) -> Option<CachedEmoteSprite> {
+    if !is_trusted_emote_url(url) {
+        return None;
+    }
+    let mut should_fetch = false;
+    let cached = if let Ok(mut map) = emote_cache().lock() {
+        match map.get(url) {
+            Some(EmoteCacheEntry::Ready(sprite)) => Some(sprite.clone()),
+            Some(EmoteCacheEntry::Pending | EmoteCacheEntry::Failed) => None,
+            None => {
+                map.insert(url.to_owned(), EmoteCacheEntry::Pending);
+                should_fetch = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if should_fetch {
+        let _ = emote_fetch_sender().send((url.to_owned(), hwnd.0 as isize));
+    }
+    cached
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HudBodyToken {
+    Text(String),
+    Emote { fallback: String, url: String },
+}
+
+/// Splits a chat message body into alternating inline word tokens and emote image tokens.
+fn tokenize_body_with_emotes(body: &str, emotes: &[ChatEmoteSpan]) -> Vec<HudBodyToken> {
+    if emotes.is_empty() {
+        return vec![HudBodyToken::Text(body.to_owned())];
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let mut sorted = emotes.to_vec();
+    sorted.sort_by_key(|e| e.start_char);
+
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+
+    let push_text_words = |slice: &[char], out: &mut Vec<HudBodyToken>| {
+        let s: String = slice.iter().collect();
+        let mut cur = String::new();
+        for ch in s.chars() {
+            if ch.is_whitespace() {
+                if !cur.is_empty() {
+                    out.push(HudBodyToken::Text(std::mem::take(&mut cur)));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(HudBodyToken::Text(cur));
+        }
+    };
+
+    for em in sorted {
+        if em.start_char > em.end_char || em.end_char >= chars.len() || em.start_char < pos {
+            continue;
+        }
+        if em.start_char > pos {
+            push_text_words(&chars[pos..em.start_char], &mut tokens);
+        }
+        let fallback: String = chars[em.start_char..=em.end_char].iter().collect();
+        tokens.push(HudBodyToken::Emote {
+            fallback,
+            url: em.url,
+        });
+        pos = em.end_char + 1;
+    }
+    if pos < chars.len() {
+        push_text_words(&chars[pos..], &mut tokens);
+    }
+    tokens
+}
+
+/// Blits a cached RGBA emote sprite scaled cleanly into `dst` with a subtle readability shadow.
+#[allow(clippy::too_many_arguments)]
+fn blit_emote_rgba(
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    sprite: &CachedEmoteSprite,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+) {
+    if dst_w <= 0 || dst_h <= 0 || sprite.width == 0 || sprite.height == 0 {
+        return;
+    }
+    let sw = sprite.width as usize;
+    let sh = sprite.height as usize;
+    let src = &sprite.rgba;
+
+    for py in 0..dst_h {
+        let sy = (((py as f32 + 0.5) * sh as f32 / dst_h as f32) as usize).min(sh - 1);
+        for px in 0..dst_w {
+            let sx = (((px as f32 + 0.5) * sw as f32 / dst_w as f32) as usize).min(sw - 1);
+            let s_idx = (sy * sw + sx) * 4;
+            let a = src[s_idx + 3];
+            if a < 8 {
+                continue;
+            }
+            let sh_a = ((a as u32 * 130) / 255) as u8;
+            blend_over_premul_bgra(
+                dst,
+                width,
+                height,
+                dst_x + px + 1,
+                dst_y + py + 1,
+                0,
+                0,
+                0,
+                sh_a,
+            );
+            blend_over_premul_bgra(
+                dst,
+                width,
+                height,
+                dst_x + px,
+                dst_y + py,
+                src[s_idx],
+                src[s_idx + 1],
+                src[s_idx + 2],
+                a,
+            );
+        }
+    }
 }
 
 /// Filters HUD chat lines to only those newer than `auto_hide_secs` (or all lines if `0`),
@@ -255,6 +507,7 @@ impl ChatOverlayHud {
                         author: m.author.clone(),
                         author_rgb: m.author_rgb,
                         body: m.body.clone(),
+                        emotes: m.emotes.clone(),
                         received_at: ts,
                     }
                 })
@@ -1117,6 +1370,210 @@ unsafe fn render_layered_hud(hwnd: HWND) {
                     break;
                 }
 
+                let author_col = if line.platform == ChatPlatform::System {
+                    [34, 211, 238]
+                } else {
+                    boost_author_color(line.author_rgb)
+                };
+
+                // Measure author prefix width once (used by both emote & plain-text paths)
+                let author_prefix = format!("{}: ", line.author);
+                let mut pref_w_utf16: Vec<u16> = author_prefix.encode_utf16().collect();
+                let mut pref_calc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: max_right - text_left,
+                    bottom: 0,
+                };
+                DrawTextW(
+                    scratch_dc,
+                    &mut pref_w_utf16,
+                    &mut pref_calc,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let author_w = pref_calc.right.min(max_right - text_left);
+
+                if cfg.show_emotes && !line.emotes.is_empty() {
+                    // Inline wrapped layout mixing crisp text words + cached emote pictures!
+                    let emote_h = (single_line_h + 6).clamp(18, 34);
+                    let line_step = emote_h.max(single_line_h) + 3;
+                    let max_line_w = (max_right - text_left).max(40);
+                    let tokens = tokenize_body_with_emotes(&line.body, &line.emotes);
+
+                    struct PlacedItem {
+                        line_idx: i32,
+                        x_off: i32,
+                        w: i32,
+                        content: PlacedContent,
+                    }
+                    enum PlacedContent {
+                        Author(String),
+                        Word(String),
+                        Sprite(CachedEmoteSprite),
+                    }
+
+                    let mut placed: Vec<PlacedItem> = Vec::with_capacity(tokens.len() + 1);
+                    placed.push(PlacedItem {
+                        line_idx: 0,
+                        x_off: 0,
+                        w: author_w,
+                        content: PlacedContent::Author(author_prefix),
+                    });
+
+                    let mut cur_line = 0i32;
+                    let mut cur_x = author_w;
+                    let gap_px = 5i32;
+
+                    for tok in tokens {
+                        match tok {
+                            HudBodyToken::Emote { fallback, url } => {
+                                if let Some(sprite) = get_or_fetch_emote(&url, hwnd) {
+                                    let ew = ((sprite.width as f32
+                                        * (emote_h as f32 / sprite.height.max(1) as f32))
+                                        .round() as i32)
+                                        .clamp(16, (emote_h * 3).min(max_line_w));
+                                    if cur_x > 0 && cur_x + ew > max_line_w {
+                                        cur_line += 1;
+                                        cur_x = 0;
+                                    }
+                                    placed.push(PlacedItem {
+                                        line_idx: cur_line,
+                                        x_off: cur_x,
+                                        w: ew,
+                                        content: PlacedContent::Sprite(sprite),
+                                    });
+                                    cur_x += ew + gap_px;
+                                } else {
+                                    let mut w_u16: Vec<u16> = fallback.encode_utf16().collect();
+                                    let mut wc = RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: max_line_w,
+                                        bottom: 0,
+                                    };
+                                    DrawTextW(
+                                        scratch_dc,
+                                        &mut w_u16,
+                                        &mut wc,
+                                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                                    );
+                                    let ww = wc.right.min(max_line_w);
+                                    if cur_x > 0 && cur_x + ww > max_line_w {
+                                        cur_line += 1;
+                                        cur_x = 0;
+                                    }
+                                    placed.push(PlacedItem {
+                                        line_idx: cur_line,
+                                        x_off: cur_x,
+                                        w: ww,
+                                        content: PlacedContent::Word(fallback),
+                                    });
+                                    cur_x += ww + gap_px;
+                                }
+                            }
+                            HudBodyToken::Text(word) => {
+                                let mut w_u16: Vec<u16> = word.encode_utf16().collect();
+                                let mut wc = RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: max_line_w,
+                                    bottom: 0,
+                                };
+                                DrawTextW(
+                                    scratch_dc,
+                                    &mut w_u16,
+                                    &mut wc,
+                                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                                );
+                                let ww = wc.right.min(max_line_w);
+                                if cur_x > 0 && cur_x + ww > max_line_w {
+                                    cur_line += 1;
+                                    cur_x = 0;
+                                }
+                                placed.push(PlacedItem {
+                                    line_idx: cur_line,
+                                    x_off: cur_x,
+                                    w: ww,
+                                    content: PlacedContent::Word(word),
+                                });
+                                cur_x += ww + gap_px;
+                            }
+                        }
+                    }
+
+                    let row_h = ((cur_line + 1) * line_step).max(icon_size);
+                    let row_top = cursor_y - row_h;
+                    if row_top < top_limit {
+                        break;
+                    }
+
+                    // Draw platform icon aligned with line 1
+                    let icon_y = row_top + ((line_step - icon_size) / 2).max(0);
+                    draw_platform_icon_aa(dst, wu, hu, line.platform, pad_x, icon_y, icon_size);
+
+                    // Clear this row band once in scratch DIB
+                    let band_top = row_top.max(0) as usize;
+                    let band_bot = (cursor_y + 2).min(h) as usize;
+                    if band_top < band_bot {
+                        scratch[band_top * wu * 4..band_bot * wu * 4].fill(0);
+                    }
+
+                    // Draw all text segments into scratch DIB, then composite once; blit sprites directly
+                    let mut sprites_to_blit: Vec<(i32, i32, i32, i32, CachedEmoteSprite)> =
+                        Vec::new();
+                    for item in placed {
+                        let iy = row_top + item.line_idx * line_step;
+                        let ix = text_left + item.x_off;
+                        match item.content {
+                            PlacedContent::Author(s) | PlacedContent::Word(s) => {
+                                let text_y = iy + ((line_step - single_line_h) / 2).max(0);
+                                let mut w_u16: Vec<u16> = s.encode_utf16().collect();
+                                let mut r = RECT {
+                                    left: ix,
+                                    top: text_y,
+                                    right: (ix + item.w + 4).min(max_right),
+                                    bottom: (text_y + single_line_h + 2).min(h),
+                                };
+                                DrawTextW(
+                                    scratch_dc,
+                                    &mut w_u16,
+                                    &mut r,
+                                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            }
+                            PlacedContent::Sprite(sprite) => {
+                                let ey = iy + ((line_step - emote_h) / 2).max(0);
+                                sprites_to_blit.push((ix, ey, item.w, emote_h, sprite));
+                            }
+                        }
+                    }
+
+                    let draw_rect = RECT {
+                        left: text_left,
+                        top: row_top,
+                        right: max_right,
+                        bottom: cursor_y,
+                    };
+                    composite_text_with_shadow(
+                        dst,
+                        scratch,
+                        wu,
+                        hu,
+                        draw_rect,
+                        (text_left + author_w).min(max_right),
+                        row_top + line_step,
+                        author_col,
+                        [246, 249, 255],
+                    );
+
+                    for (sx, sy, sw, sh, sprite) in sprites_to_blit {
+                        blit_emote_rgba(dst, wu, hu, &sprite, sx, sy, sw, sh);
+                    }
+
+                    cursor_y = row_top - 6;
+                    continue;
+                }
+
                 let full_text = format!("{}: {}", line.author, line.body);
                 let mut wide: Vec<u16> = full_text.encode_utf16().collect();
 
@@ -1140,22 +1597,7 @@ unsafe fn render_layered_hud(hwnd: HWND) {
                     break;
                 }
 
-                // Measure author prefix width for clean two-tone coloring on line 1
-                let author_prefix = format!("{}: ", line.author);
-                let mut pref_w_utf16: Vec<u16> = author_prefix.encode_utf16().collect();
-                let mut pref_calc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: max_right - text_left,
-                    bottom: 0,
-                };
-                DrawTextW(
-                    scratch_dc,
-                    &mut pref_w_utf16,
-                    &mut pref_calc,
-                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
-                );
-                let author_end_x = (text_left + pref_calc.right).min(max_right);
+                let author_end_x = (text_left + author_w).min(max_right);
 
                 // Clear only this row's band in scratch DIB for max speed
                 let band_top = row_top.max(0) as usize;
@@ -1182,11 +1624,6 @@ unsafe fn render_layered_hud(hwnd: HWND) {
                 draw_platform_icon_aa(dst, wu, hu, line.platform, pad_x, icon_y, icon_size);
 
                 // Composite shadowed + colored author & crisp white message body
-                let author_col = if line.platform == ChatPlatform::System {
-                    [34, 211, 238]
-                } else {
-                    boost_author_color(line.author_rgb)
-                };
                 composite_text_with_shadow(
                     dst,
                     scratch,
@@ -1294,6 +1731,7 @@ mod tests {
             author: "viewer".to_owned(),
             author_rgb: [255, 255, 255],
             body: body.to_owned(),
+            emotes: Vec::new(),
             received_at: now - Duration::from_secs(age_secs),
         };
         let lines = vec![make("old", 65), make("mid", 45), make("fresh", 5)];
@@ -1310,5 +1748,42 @@ mod tests {
         let (all, none_ms) = filter_active_hud_lines(&lines, 0, now);
         assert_eq!(all.len(), 3);
         assert!(none_ms.is_none());
+    }
+
+    #[test]
+    fn tokenizes_inline_chat_emotes_and_validates_trusted_cdns() {
+        let url = "https://static-cdn.jtvnw.net/emoticons/v2/425618/static/dark/2.0";
+        assert!(is_trusted_emote_url(url));
+        assert!(is_trusted_emote_url("https://cdn.7tv.app/emote/abc/2x.webp"));
+        assert!(!is_trusted_emote_url("https://evil.example.com/x.png"));
+
+        let spans = vec![
+            ChatEmoteSpan {
+                start_char: 0,
+                end_char: 2,
+                url: url.to_owned(),
+            },
+            ChatEmoteSpan {
+                start_char: 4,
+                end_char: 6,
+                url: url.to_owned(),
+            },
+        ];
+        let toks = tokenize_body_with_emotes("LUL LUL nice shot", &spans);
+        assert_eq!(
+            toks,
+            vec![
+                HudBodyToken::Emote {
+                    fallback: "LUL".to_owned(),
+                    url: url.to_owned()
+                },
+                HudBodyToken::Emote {
+                    fallback: "LUL".to_owned(),
+                    url: url.to_owned()
+                },
+                HudBodyToken::Text("nice".to_owned()),
+                HudBodyToken::Text("shot".to_owned()),
+            ]
+        );
     }
 }

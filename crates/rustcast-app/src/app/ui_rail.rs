@@ -373,6 +373,7 @@ impl RustCastApp {
                                     author_rgb: [16, 185, 129],
                                     badges: vec![ChatBadge::Broadcaster],
                                     body,
+                                    emotes: Vec::new(),
                                 });
                             }
                         } else {
@@ -382,6 +383,7 @@ impl RustCastApp {
                                 author_rgb: [16, 185, 129],
                                 badges: Vec::new(),
                                 body,
+                                emotes: Vec::new(),
                             });
                         }
                         self.chat_draft.clear();

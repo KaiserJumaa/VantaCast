@@ -977,6 +977,7 @@ impl RustCastApp {
                 author_rgb: [245, 245, 247],
                 badges: Vec::new(),
                 body: "Unified Twitch + TikTok + YouTube + Kick live chat ready. Click Link to join any channel, or click + in Sources to import a Valorant Rank Overlay / Browser Source URL.".to_owned(),
+                emotes: Vec::new(),
             }],
             chat_message_times: vec![Instant::now()],
             chat_draft: String::new(),

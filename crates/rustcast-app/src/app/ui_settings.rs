@@ -593,6 +593,7 @@ impl RustCastApp {
                                 author_rgb: [169, 112, 255],
                                 badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
                                 body: "Twitch chat with Glitch logo, Mod sword, and Sub star!".to_owned(),
+                                emotes: Vec::new(),
                             });
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::YouTube,
@@ -600,6 +601,7 @@ impl RustCastApp {
                                 author_rgb: [255, 86, 86],
                                 badges: vec![ChatBadge::Subscriber],
                                 body: "YouTube Live coming in crisp!".to_owned(),
+                                emotes: Vec::new(),
                             });
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::Kick,
@@ -607,6 +609,7 @@ impl RustCastApp {
                                 author_rgb: [83, 252, 24],
                                 badges: vec![ChatBadge::Vip],
                                 body: "Kick chat merged right alongside Twitch & YT!".to_owned(),
+                                emotes: Vec::new(),
                             });
                             self.push_chat_message(UnifiedChatMessage {
                                 platform: ChatPlatform::TikTok,
@@ -614,6 +617,7 @@ impl RustCastApp {
                                 author_rgb: [254, 44, 85],
                                 badges: Vec::new(),
                                 body: "Watching from TikTok Live, zero lag!".to_owned(),
+                                emotes: Vec::new(),
                             });
                             toast_msg =
                                 Some("Added sample Twitch + YT + Kick + TikTok chat".to_owned());

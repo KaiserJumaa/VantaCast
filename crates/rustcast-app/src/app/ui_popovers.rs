@@ -6,7 +6,7 @@ use crate::icons::IconKind;
 use crate::theme;
 use crate::widgets::{self, StudioButtonStyle};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
-use rustcast_chat::{ActivityKind, ChatBadge, ChatPlatform, UnifiedChatMessage};
+use rustcast_chat::{ActivityKind, ChatBadge, ChatEmoteSpan, ChatPlatform, UnifiedChatMessage};
 use rustcast_core::{CanvasTarget, LandscapeResolution, LayerFitMode, LayerKind, VerticalResolution};
 
 impl RustCastApp {
@@ -1003,6 +1003,15 @@ impl RustCastApp {
                         ui.add_space(8.0);
                         if ui
                             .checkbox(
+                                &mut self.chat_hud_cfg.show_emotes,
+                                "Show Chat Emote Pictures (Twitch & 7TV, cached static sprites, 0% GPU)",
+                            )
+                            .changed()
+                        {
+                            cfg_dirty = true;
+                        }
+                        if ui
+                            .checkbox(
                                 &mut self.chat_hud_cfg.hide_from_capture,
                                 "Hide HUD from Stream Capture (only visible to you)",
                             )
@@ -1012,7 +1021,7 @@ impl RustCastApp {
                         }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Preview Platform Icons").clicked() {
+                            if ui.button("Preview Chat & Emotes").clicked() {
                                 push_test_msg = true;
                             }
                             if ui.button("Reset Position").clicked() {
@@ -1031,38 +1040,61 @@ impl RustCastApp {
 
         if push_test_msg {
             self.chat_hud_cfg.enabled = true;
-            for (platform, author, rgb_col, body) in [
+            let lul_url = "https://static-cdn.jtvnw.net/emoticons/v2/425618/static/dark/2.0";
+            let samples = [
                 (
                     ChatPlatform::Twitch,
-                    "ViewerGG",
-                    [169, 112, 255],
-                    "Twitch icon looking super crisp with zero box!",
+                    "helmutt__",
+                    [239, 83, 80],
+                    "LUL LUL LUL clean shot!",
+                    vec![
+                        ChatEmoteSpan {
+                            start_char: 0,
+                            end_char: 2,
+                            url: lul_url.to_owned(),
+                        },
+                        ChatEmoteSpan {
+                            start_char: 4,
+                            end_char: 6,
+                            url: lul_url.to_owned(),
+                        },
+                        ChatEmoteSpan {
+                            start_char: 8,
+                            end_char: 10,
+                            url: lul_url.to_owned(),
+                        },
+                    ],
                 ),
                 (
                     ChatPlatform::TikTok,
                     "tok_live",
                     [37, 244, 238],
                     "TikTok chat floating right over gameplay!",
+                    Vec::new(),
                 ),
                 (
                     ChatPlatform::YouTube,
                     "YT_Fan",
                     [255, 110, 110],
                     "YouTube live message coming through clean.",
+                    Vec::new(),
                 ),
                 (
                     ChatPlatform::Kick,
                     "KickClutch",
                     [83, 252, 24],
                     "Kick chat unified right alongside everyone else!",
+                    Vec::new(),
                 ),
-            ] {
+            ];
+            for (platform, author, rgb_col, body, emotes) in samples {
                 self.push_chat_message(UnifiedChatMessage {
                     platform,
                     author: author.to_owned(),
                     author_rgb: rgb_col,
                     badges: vec![ChatBadge::Subscriber],
                     body: body.to_owned(),
+                    emotes,
                 });
             }
         }

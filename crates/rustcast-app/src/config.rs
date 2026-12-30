@@ -271,6 +271,9 @@ pub struct ChatHudConfig {
     /// Seconds before old chat messages disappear from the floating HUD (`0` = Never).
     #[serde(default = "default_hud_auto_hide_secs")]
     pub auto_hide_secs: u32,
+    /// Render Twitch & 7TV emote pictures inline in the transparent Chat HUD (cached static sprites, 0% GPU).
+    #[serde(default = "default_true_flag")]
+    pub show_emotes: bool,
 }
 
 impl Default for ChatHudConfig {
@@ -287,6 +290,7 @@ impl Default for ChatHudConfig {
             hide_from_capture: true,
             click_through: true,
             auto_hide_secs: default_hud_auto_hide_secs(),
+            show_emotes: true,
         }
     }
 }

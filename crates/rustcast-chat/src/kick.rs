@@ -125,6 +125,7 @@ pub fn parse_kick_messages_json(val: &Value) -> Vec<(String, UnifiedChatMessage)
                 author_rgb,
                 badges,
                 body,
+                emotes: Vec::new(),
             },
         ));
     }

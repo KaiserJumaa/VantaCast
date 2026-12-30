@@ -6,9 +6,10 @@
 //! - IRCv3 tags (`display-name`, `color`, `badges`) & `USERNOTICE` subs/raids -> Activity Feed
 
 use crate::{
-    ActivityKind, ChatBadge, ChatError, ChatEvent, ChatPlatform, PlatformConnectionState,
-    UnifiedActivityEvent, UnifiedChatMessage, set_status,
+    ActivityKind, ChatBadge, ChatEmoteSpan, ChatError, ChatEvent, ChatPlatform,
+    PlatformConnectionState, UnifiedActivityEvent, UnifiedChatMessage, set_status,
 };
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -98,6 +99,7 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
     let mut display_name = None;
     let mut color_rgb = DEFAULT_TWITCH_RGB;
     let mut badges = Vec::new();
+    let mut emotes_raw: Option<&str> = None;
     let mut system_msg = None;
     let mut login = None;
     let mut msg_id = None;
@@ -111,6 +113,7 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                     "login" if !v.is_empty() => login = Some(v.to_owned()),
                     "msg-id" if !v.is_empty() => msg_id = Some(v),
                     "bits" if !v.is_empty() => bits_amount = v.parse::<u32>().ok(),
+                    "emotes" if !v.is_empty() => emotes_raw = Some(v),
                     "color" => {
                         if let Some(rgb) = parse_hex_rgb(v) {
                             color_rgb = rgb;
@@ -168,11 +171,20 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
             }
 
             // Handle `/me` action messages cleanly
-            let clean_body = body
-                .strip_prefix("\x01ACTION ")
-                .and_then(|s| s.strip_suffix('\x01'))
-                .map(|s| format!("* {s}"))
-                .unwrap_or(body);
+            let is_action = body.starts_with("\x01ACTION ") && body.ends_with('\x01');
+            let clean_body = if is_action {
+                let inner = body
+                    .strip_prefix("\x01ACTION ")
+                    .and_then(|s| s.strip_suffix('\x01'))
+                    .unwrap_or(&body);
+                format!("* {inner}")
+            } else {
+                body
+            };
+            let char_offset = if is_action { 2 } else { 0 };
+            let emotes = emotes_raw
+                .map(|raw| parse_twitch_emotes_tag(raw, char_offset, clean_body.chars().count()))
+                .unwrap_or_default();
 
             TwitchParsedLine::Chat(UnifiedChatMessage {
                 platform: ChatPlatform::Twitch,
@@ -180,6 +192,7 @@ pub fn parse_twitch_irc_line(raw_line: &str) -> TwitchParsedLine {
                 author_rgb: color_rgb,
                 badges,
                 body: clean_body,
+                emotes,
             })
         }
         "USERNOTICE" => {
@@ -242,6 +255,174 @@ fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
     let g = u8::from_str_radix(&h[2..4], 16).ok()?;
     let b = u8::from_str_radix(&h[4..6], 16).ok()?;
     Some([r, g, b])
+}
+
+/// Parses Twitch IRCv3 `emotes=` tag (`id:start-end,start2-end2/id2:s-e`) into sorted spans.
+pub fn parse_twitch_emotes_tag(
+    raw: &str,
+    char_offset: usize,
+    body_char_len: usize,
+) -> Vec<ChatEmoteSpan> {
+    let mut out = Vec::new();
+    for entry in raw.split('/') {
+        let Some((id, positions)) = entry.split_once(':') else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let url = format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/dark/2.0");
+        for span in positions.split(',') {
+            let Some((s_str, e_str)) = span.split_once('-') else {
+                continue;
+            };
+            let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_str.parse::<usize>()) else {
+                continue;
+            };
+            let start_char = s.saturating_add(char_offset);
+            let end_char = e.saturating_add(char_offset);
+            if start_char <= end_char && end_char < body_char_len {
+                out.push(ChatEmoteSpan {
+                    start_char,
+                    end_char,
+                    url: url.clone(),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|e| e.start_char);
+    out
+}
+
+fn extract_irc_tag<'a>(raw_line: &'a str, key: &str) -> Option<&'a str> {
+    let tags = raw_line.strip_prefix('@')?.split_once(' ')?.0;
+    for pair in tags.split(';') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Matches whitespace-separated 7TV/BTTV emote codes in `body` without overlapping existing spans.
+pub fn merge_word_emotes(
+    body: &str,
+    emote_map: &HashMap<String, String>,
+    spans: &mut Vec<ChatEmoteSpan>,
+) {
+    let mut char_idx = 0usize;
+    let mut word_start: Option<usize> = None;
+    let mut word_buf = String::new();
+
+    let flush = |start: usize,
+                 end_excl: usize,
+                 word: &str,
+                 map: &HashMap<String, String>,
+                 spans: &mut Vec<ChatEmoteSpan>| {
+        if end_excl <= start {
+            return;
+        }
+        let end_char = end_excl - 1;
+        let overlaps = spans
+            .iter()
+            .any(|s| !(end_char < s.start_char || start > s.end_char));
+        if !overlaps && let Some(url) = map.get(word) {
+            spans.push(ChatEmoteSpan {
+                start_char: start,
+                end_char,
+                url: url.clone(),
+            });
+        }
+    };
+
+    for ch in body.chars() {
+        if ch.is_whitespace() {
+            if let Some(st) = word_start.take() {
+                flush(st, char_idx, &word_buf, emote_map, spans);
+                word_buf.clear();
+            }
+        } else {
+            if word_start.is_none() {
+                word_start = Some(char_idx);
+            }
+            word_buf.push(ch);
+        }
+        char_idx += 1;
+    }
+    if let Some(st) = word_start {
+        flush(st, char_idx, &word_buf, emote_map, spans);
+    }
+    spans.sort_by_key(|s| s.start_char);
+}
+
+fn load_7tv_emotes_into(room_id: &str, target: &Arc<Mutex<HashMap<String, String>>>) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(async {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .user_agent("VantaCast/0.1")
+            .build()
+        else {
+            return;
+        };
+
+        let mut loaded: HashMap<String, String> = HashMap::new();
+        let insert_set = |val: &serde_json::Value, out: &mut HashMap<String, String>| {
+            let emotes_arr = val
+                .get("emotes")
+                .or_else(|| val.pointer("/emote_set/emotes"))
+                .and_then(serde_json::Value::as_array);
+            if let Some(arr) = emotes_arr {
+                for e in arr {
+                    let name = e.get("name").and_then(serde_json::Value::as_str);
+                    let id = e
+                        .get("id")
+                        .or_else(|| e.pointer("/data/id"))
+                        .and_then(serde_json::Value::as_str);
+                    if let (Some(n), Some(eid)) = (name, id)
+                        && !n.is_empty()
+                        && !eid.is_empty()
+                    {
+                        out.insert(
+                            n.to_owned(),
+                            format!("https://cdn.7tv.app/emote/{eid}/2x.webp"),
+                        );
+                    }
+                }
+            }
+        };
+
+        if let Ok(r) = client.get("https://7tv.io/v3/emote-sets/global").send().await
+            && r.status().is_success()
+            && let Ok(v) = r.json::<serde_json::Value>().await
+        {
+            insert_set(&v, &mut loaded);
+        }
+        if let Ok(r) = client
+            .get(format!("https://7tv.io/v3/users/twitch/{room_id}"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(v) = r.json::<serde_json::Value>().await
+        {
+            insert_set(&v, &mut loaded);
+        }
+
+        if !loaded.is_empty()
+            && let Ok(mut guard) = target.lock()
+        {
+            guard.extend(loaded);
+        }
+    });
 }
 
 pub(crate) fn spawn_twitch_worker(
@@ -339,6 +520,11 @@ fn run_twitch_loop(
                     PlatformConnectionState::Connected(mode_tag),
                 );
 
+                // 7TV global + channel emote lookup (fetched once on room-id detection, 0% idle cost)
+                let third_party_emotes: Arc<Mutex<HashMap<String, String>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let mut fetched_7tv_room: Option<String> = None;
+
                 loop {
                     if stop_flag.load(Ordering::Acquire) {
                         let _ = ws.close(None);
@@ -356,13 +542,30 @@ fn run_twitch_loop(
                     match ws.read() {
                         Ok(Message::Text(text)) => {
                             for line in text.as_str().lines() {
+                                if fetched_7tv_room.is_none()
+                                    && let Some(room_id) = extract_irc_tag(line, "room-id")
+                                {
+                                    fetched_7tv_room = Some(room_id.to_owned());
+                                    let map_bg = Arc::clone(&third_party_emotes);
+                                    let rid = room_id.to_owned();
+                                    let _ = thread::Builder::new()
+                                        .name("rustcast-7tv-emotes".to_owned())
+                                        .spawn(move || {
+                                            load_7tv_emotes_into(&rid, &map_bg);
+                                        });
+                                }
                                 match parse_twitch_irc_line(line) {
                                     TwitchParsedLine::Ping(payload) => {
                                         let _ = ws.send(Message::Text(
                                             format!("PONG {payload}").into(),
                                         ));
                                     }
-                                    TwitchParsedLine::Chat(msg) => {
+                                    TwitchParsedLine::Chat(mut msg) => {
+                                        if let Ok(map) = third_party_emotes.lock()
+                                            && !map.is_empty()
+                                        {
+                                            merge_word_emotes(&msg.body, &map, &mut msg.emotes);
+                                        }
                                         let _ = event_tx.send(ChatEvent::Message(msg));
                                     }
                                     TwitchParsedLine::Activity(act) => {
@@ -730,8 +933,29 @@ mod tests {
                 author_rgb: [0x1E, 0x90, 0xFF],
                 badges: vec![ChatBadge::Moderator, ChatBadge::Subscriber],
                 body: "Zero input delay feels insane!".to_owned(),
+                emotes: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn parses_twitch_ircv3_emotes_tag_and_merges_7tv_without_overlap() {
+        let line = "@color=#FF4500;display-name=helmutt__;emotes=425618:0-2,4-6 :helmutt__!h@h.tmi.twitch.tv PRIVMSG #kkaiserr1 :LUL LUL KEKW\r\n";
+        let TwitchParsedLine::Chat(mut msg) = parse_twitch_irc_line(line) else {
+            panic!("expected chat message");
+        };
+        assert_eq!(msg.emotes.len(), 2);
+        assert_eq!((msg.emotes[0].start_char, msg.emotes[0].end_char), (0, 2));
+        assert_eq!((msg.emotes[1].start_char, msg.emotes[1].end_char), (4, 6));
+        assert!(msg.emotes[0].url.contains("425618"));
+
+        let mut map = HashMap::new();
+        map.insert("KEKW".to_owned(), "https://cdn.7tv.app/emote/abc/2x.webp".to_owned());
+        map.insert("LUL".to_owned(), "https://cdn.7tv.app/emote/dup/2x.webp".to_owned());
+        merge_word_emotes(&msg.body, &map, &mut msg.emotes);
+        assert_eq!(msg.emotes.len(), 3);
+        assert_eq!((msg.emotes[2].start_char, msg.emotes[2].end_char), (8, 11));
+        assert!(msg.emotes[2].url.contains("7tv.app"));
     }
 
     #[test]

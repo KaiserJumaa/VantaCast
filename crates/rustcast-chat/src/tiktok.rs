@@ -69,6 +69,7 @@ pub fn parse_tiktok_bridge_json(payload: &str) -> Option<ChatEvent> {
                 author_rgb: DEFAULT_TIKTOK_RGB,
                 badges: Vec::new(),
                 body,
+                emotes: Vec::new(),
             }))
         }
         "gift" => {
@@ -245,6 +246,7 @@ mod tests {
                 author_rgb: DEFAULT_TIKTOK_RGB,
                 badges: Vec::new(),
                 body: "Clean 60fps stream!".to_owned(),
+                emotes: Vec::new(),
             }))
         );
 

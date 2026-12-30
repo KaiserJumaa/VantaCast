@@ -77,6 +77,14 @@ pub enum ActivityKind {
     System,
 }
 
+/// One inline emote image span inside a chat message's `body` (inclusive Unicode char indices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEmoteSpan {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub url: String,
+}
+
 /// One chat message normalized across Twitch, TikTok, YouTube, and Kick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedChatMessage {
@@ -85,6 +93,7 @@ pub struct UnifiedChatMessage {
     pub author_rgb: [u8; 3],
     pub badges: Vec<ChatBadge>,
     pub body: String,
+    pub emotes: Vec<ChatEmoteSpan>,
 }
 
 /// One creator activity feed event (sub, raid, follow, gift, Super Chat, live status).
