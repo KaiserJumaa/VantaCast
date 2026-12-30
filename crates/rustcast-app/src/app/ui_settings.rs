@@ -414,24 +414,23 @@ impl RustCastApp {
                                                 Some("Clipboard is empty".to_owned());
                                         }
                                     }
+                                    let auth_busy = self.is_twitch_oauth_flow_active();
                                     if ui
-                                        .small_button("Get Auth")
+                                        .add_enabled(
+                                            !auth_busy,
+                                            egui::Button::new(if auth_busy {
+                                                "Waiting..."
+                                            } else {
+                                                "Get Auth"
+                                            })
+                                            .small(),
+                                        )
                                         .on_hover_text(
-                                            "Opens pre-configured VantaCast Twitch Auth (Follow alerts + Chat + Title sync) — authorize, copy Access Token, then click Paste",
+                                            "Opens fresh 1-click VantaCast Twitch Auth (Follow alerts + Chat + Title sync) — click Authorize and VantaCast connects automatically",
                                         )
                                         .clicked()
                                     {
-                                        match connect::open_url_in_browser(
-                                            connect::TWITCH_CHAT_OAUTH_URL,
-                                        ) {
-                                            Ok(()) => {
-                                                toast_msg = Some(
-                                                    "Opened VantaCast Twitch Auth (scopes pre-selected) — copy Access Token & click Paste"
-                                                        .to_owned(),
-                                                );
-                                            }
-                                            Err(e) => toast_msg = Some(e),
-                                        }
+                                        self.start_twitch_oauth_flow();
                                     }
                                 });
                                 let vault_note = if !self.twitch_oauth_draft.trim().is_empty() {

@@ -16,9 +16,11 @@ pub use tiktok::{
     DEFAULT_TIKFINITY_WS_URL, normalize_tiktok_relay_url, parse_tiktok_bridge_json,
 };
 pub use twitch::{
-    TwitchBroadcastUpdate, TwitchEventSubAction, TwitchFollowAlertState, TwitchParsedLine,
-    TwitchSyncResult, normalize_twitch_channel, parse_twitch_eventsub_message, parse_twitch_irc_line,
-    resolve_twitch_login_from_token, sync_twitch_broadcast_info,
+    TWITCH_OAUTH_SCOPES, TwitchAuthFlowUpdate, TwitchBroadcastUpdate, TwitchEventSubAction,
+    TwitchFollowAlertState, TwitchOAuthGrant, TwitchParsedLine, TwitchSyncResult,
+    normalize_twitch_channel, parse_ttg_status_json, parse_twitch_eventsub_message,
+    parse_twitch_irc_line, refresh_twitch_oauth_token, resolve_twitch_login_from_token,
+    run_twitch_oauth_flow, sync_twitch_broadcast_info,
 };
 pub use youtube::{YouTubeTarget, normalize_youtube_target, parse_youtube_chat_response};
 

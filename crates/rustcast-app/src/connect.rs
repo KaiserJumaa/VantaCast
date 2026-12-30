@@ -4,9 +4,8 @@
 use rustcast_output::StreamPlatform;
 use std::process::Command;
 
-/// Pre-configured VantaCast Twitch OAuth quick link (pre-selects chat:read, chat:edit,
-/// channel:manage:broadcast, moderator:read:followers, and bits:read in 1 click).
-pub const TWITCH_CHAT_OAUTH_URL: &str = "https://twitchtokengenerator.com/api/lt9ltpudwlyr533aahlo";
+/// Manual fallback Twitch OAuth token generator home page (used only if live 1-click flow fails).
+pub const TWITCH_CHAT_OAUTH_URL: &str = "https://twitchtokengenerator.com/";
 
 /// Direct URL to each streaming platform's Stream Key / Broadcast Settings dashboard.
 pub fn platform_stream_key_url(platform: StreamPlatform) -> Option<&'static str> {

@@ -50,8 +50,10 @@ use rustcast_capture::{
 };
 use rustcast_chat::{
     ActivityKind, ChatEvent, ChatPlatform, DEFAULT_TIKFINITY_WS_URL, PlatformConnectionState,
-    TwitchBroadcastUpdate, TwitchSyncResult, UnifiedActivityEvent, UnifiedChatManager,
-    UnifiedChatMessage, resolve_twitch_login_from_token, sync_twitch_broadcast_info,
+    TwitchAuthFlowUpdate, TwitchBroadcastUpdate, TwitchFollowAlertState, TwitchOAuthGrant,
+    TwitchSyncResult, UnifiedActivityEvent, UnifiedChatManager, UnifiedChatMessage,
+    refresh_twitch_oauth_token, resolve_twitch_login_from_token, run_twitch_oauth_flow,
+    sync_twitch_broadcast_info,
 };
 use rustcast_compositor::{GpuCompositor, Nv12CanvasReadback};
 use rustcast_core::{
@@ -385,6 +387,11 @@ pub struct RustCastApp {
     twitch_channel_draft: String,
     twitch_username_draft: String,
     twitch_oauth_draft: String,
+    twitch_refresh_token: String,
+    twitch_oauth_flow_rx: Option<Receiver<TwitchAuthFlowUpdate>>,
+    twitch_oauth_flow_cancel: Option<Arc<AtomicBool>>,
+    twitch_token_refresh_rx: Option<Receiver<Result<TwitchOAuthGrant, String>>>,
+    twitch_refresh_attempted: bool,
     tiktok_bridge_draft: String,
     youtube_channel_draft: String,
     kick_channel_draft: String,
@@ -760,6 +767,11 @@ impl RustCastApp {
             .map(|c| c.twitch_oauth.clone())
             .or_else(|| fallback_vault.as_ref().map(|v| v.twitch_oauth.clone()))
             .unwrap_or_default();
+        let twitch_refresh_token = saved_cfg
+            .as_ref()
+            .map(|c| c.twitch_refresh_token.clone())
+            .or_else(|| fallback_vault.as_ref().map(|v| v.twitch_refresh_token.clone()))
+            .unwrap_or_default();
         let chat_hud_cfg = saved_cfg
             .as_ref()
             .map(|c| c.chat_hud.clone())
@@ -990,6 +1002,11 @@ impl RustCastApp {
             twitch_channel_draft,
             twitch_username_draft,
             twitch_oauth_draft,
+            twitch_refresh_token,
+            twitch_oauth_flow_rx: None,
+            twitch_oauth_flow_cancel: None,
+            twitch_token_refresh_rx: None,
+            twitch_refresh_attempted: false,
             tiktok_bridge_draft,
             youtube_channel_draft,
             kick_channel_draft,
@@ -1082,6 +1099,10 @@ impl RustCastApp {
             if !app.kick_channel_draft.trim().is_empty() {
                 let _ = app.chat_manager.connect_kick(&app.kick_channel_draft);
             }
+        }
+        // Silently renew saved Twitch Auth in background if we have a DPAPI-stored refresh token
+        if !app.twitch_refresh_token.trim().is_empty() {
+            app.trigger_twitch_token_refresh();
         }
 
         app
@@ -1264,6 +1285,7 @@ impl RustCastApp {
             twitch_channel: self.twitch_channel_draft.clone(),
             twitch_username: self.twitch_username_draft.clone(),
             twitch_oauth: self.twitch_oauth_draft.clone(),
+            twitch_refresh_token: self.twitch_refresh_token.clone(),
             tiktok_ws_relay: self.tiktok_bridge_draft.clone(),
             youtube_channel: self.youtube_channel_draft.clone(),
             kick_channel: self.kick_channel_draft.clone(),
@@ -2610,8 +2632,156 @@ impl RustCastApp {
         }
     }
 
-    /// Monitors every active RTMP stream target and alerts immediately on disconnects, stalls,
-    /// key rejections, or live recovery so VantaCast never falsely reports a dropped stream as LIVE.
+    /// Starts a fresh, single-use 1-click Twitch OAuth flow (opens browser + receives token
+    /// automatically with zero copy/pasting and saves both access + refresh tokens encrypted).
+    pub(super) fn start_twitch_oauth_flow(&mut self) {
+        if let Some(prev) = self.twitch_oauth_flow_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        self.twitch_oauth_flow_cancel = Some(Arc::clone(&cancel));
+        self.twitch_oauth_flow_rx = Some(rx);
+        self.toast("Starting 1-click Twitch Auth — click Authorize in your browser...");
+        let _ = thread::Builder::new()
+            .name("vantacast-twitch-oauth".to_owned())
+            .spawn(move || {
+                run_twitch_oauth_flow(tx, cancel);
+            });
+    }
+
+    pub(super) fn is_twitch_oauth_flow_active(&self) -> bool {
+        self.twitch_oauth_flow_rx.is_some()
+    }
+
+    fn apply_twitch_oauth_grant(&mut self, grant: TwitchOAuthGrant, silent: bool) {
+        let normalized = connect::normalize_twitch_oauth_token(&grant.access_token)
+            .unwrap_or_else(|| format!("oauth:{}", grant.access_token.trim()));
+        self.twitch_oauth_draft = normalized;
+        if let Some(rt) = grant.refresh_token
+            && !rt.trim().is_empty()
+        {
+            self.twitch_refresh_token = rt.trim().to_owned();
+        }
+        if let Some(user) = grant.username {
+            if self.twitch_channel_draft.trim().is_empty() {
+                self.twitch_channel_draft = user.clone();
+            }
+            if self.twitch_username_draft.trim().is_empty() {
+                self.twitch_username_draft = user;
+            }
+        }
+        self.auto_connect_chat = true;
+        self.twitch_refresh_attempted = false;
+
+        if !self.twitch_channel_draft.trim().is_empty() {
+            if self.twitch_username_draft.trim().is_empty() {
+                self.twitch_username_draft = self.twitch_channel_draft.clone();
+            }
+            let _ = self.chat_manager.connect_twitch(
+                &self.twitch_channel_draft,
+                Some(&self.twitch_username_draft),
+                Some(&self.twitch_oauth_draft),
+            );
+        } else {
+            self.trigger_twitch_login_resolve();
+        }
+        let _ = self.save_studio_config();
+        if !silent {
+            self.toast("Twitch Auth connected & saved securely (auto-renews automatically)");
+        }
+    }
+
+    fn drain_twitch_oauth_flow(&mut self) {
+        let mut updates = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.twitch_oauth_flow_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(u) => updates.push(u),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut finished = disconnected;
+        for u in updates {
+            match u {
+                TwitchAuthFlowUpdate::OpenedBrowser { auth_url } => {
+                    match connect::open_url_in_browser(&auth_url) {
+                        Ok(()) => {
+                            self.toast(
+                                "Opened Twitch Auth in browser — click Authorize and VantaCast will connect automatically",
+                            );
+                        }
+                        Err(e) => {
+                            self.toast(e);
+                            finished = true;
+                        }
+                    }
+                }
+                TwitchAuthFlowUpdate::Authorized(grant) => {
+                    self.apply_twitch_oauth_grant(grant, false);
+                    finished = true;
+                }
+                TwitchAuthFlowUpdate::Failed(msg) => {
+                    if msg.contains("auth service") || msg.contains("workflow") {
+                        let _ = connect::open_url_in_browser(connect::TWITCH_CHAT_OAUTH_URL);
+                        self.toast(format!(
+                            "{msg} — opened twitchtokengenerator.com so you can copy & Paste Token"
+                        ));
+                    } else {
+                        self.toast(format!("Twitch Auth: {msg}"));
+                    }
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.twitch_oauth_flow_rx = None;
+            self.twitch_oauth_flow_cancel = None;
+        }
+    }
+
+    fn trigger_twitch_token_refresh(&mut self) {
+        if self.twitch_token_refresh_rx.is_some() || self.twitch_refresh_token.trim().is_empty() {
+            return;
+        }
+        self.twitch_refresh_attempted = true;
+        let rt = self.twitch_refresh_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.twitch_token_refresh_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("vantacast-twitch-refresh".to_owned())
+            .spawn(move || {
+                let _ = tx.send(refresh_twitch_oauth_token(&rt));
+            });
+    }
+
+    fn drain_twitch_token_refresh(&mut self) {
+        let res = if let Some(rx) = &self.twitch_token_refresh_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(outcome) = res {
+            self.twitch_token_refresh_rx = None;
+            if let Ok(grant) = outcome {
+                self.apply_twitch_oauth_grant(grant, true);
+            }
+        }
+        // If EventSub ever hits 401/expired token while we have a refresh token, silently renew once
+        if !self.twitch_refresh_attempted
+            && !self.twitch_refresh_token.trim().is_empty()
+            && self.chat_manager.twitch_follow_state() == TwitchFollowAlertState::MissingScope
+        {
+            self.trigger_twitch_token_refresh();
+        }
+    }
+
     /// Resolves the Twitch `login` username from a pasted OAuth token on a background thread
     /// and automatically saves & connects Twitch live chat once discovered.
     fn trigger_twitch_login_resolve(&mut self) {
@@ -4969,6 +5139,8 @@ impl eframe::App for RustCastApp {
         self.poll_and_composite();
         self.monitor_stream_health();
         self.drain_twitch_sync();
+        self.drain_twitch_oauth_flow();
+        self.drain_twitch_token_refresh();
         self.drain_twitch_login_resolve();
         self.drain_chat_events();
         self.tick_stream_alerts(ui.ctx());
@@ -5124,6 +5296,7 @@ impl eframe::App for RustCastApp {
                 || self.source_drag_id.is_some()
                 || self.alert_queue.is_active()
                 || self.thumb_rx.is_some()
+                || self.twitch_oauth_flow_rx.is_some()
                 || self.has_active_animations()
                 || self.updater.is_busy()
             {
@@ -5166,6 +5339,9 @@ impl eframe::App for RustCastApp {
 
 impl Drop for RustCastApp {
     fn drop(&mut self) {
+        if let Some(cancel) = self.twitch_oauth_flow_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.bg_watcher_stop.store(true, Ordering::Release);
         if let Some(h) = self.bg_watcher_handle.take() {
             let _ = h.join();

@@ -145,23 +145,25 @@ impl RustCastApp {
                                 .wrap(),
                             );
                             ui.add_space(3.0);
+                            let auth_busy = self.is_twitch_oauth_flow_active();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if ui
-                                    .small_button("Get Twitch Auth")
+                                    .add_enabled(
+                                        !auth_busy,
+                                        egui::Button::new(if auth_busy {
+                                            "Waiting in browser..."
+                                        } else {
+                                            "Get Twitch Auth"
+                                        })
+                                        .small(),
+                                    )
                                     .on_hover_text(
-                                        "Opens pre-filled VantaCast Twitch Auth (Follows + Chat + Title), copy Access Token, then click Paste Token",
+                                        "Opens fresh 1-click VantaCast Twitch Auth (Follows + Chat + Title) — click Authorize in browser and VantaCast connects automatically",
                                     )
                                     .clicked()
                                 {
-                                    match connect::open_url_in_browser(
-                                        connect::TWITCH_CHAT_OAUTH_URL,
-                                    ) {
-                                        Ok(()) => self.toast(
-                                            "Authorize VantaCast on Twitch, copy Access Token, then click Paste Token",
-                                        ),
-                                        Err(e) => self.toast(e),
-                                    }
+                                    self.start_twitch_oauth_flow();
                                 }
                                 if ui.small_button("Paste Token").clicked() {
                                     if let Some(tok) = connect::read_clipboard_text()

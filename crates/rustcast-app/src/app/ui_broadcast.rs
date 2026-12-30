@@ -230,6 +230,8 @@ impl RustCastApp {
                                             }
                                         });
                                         ui.add_space(4.0);
+                                        let auth_busy = self.is_twitch_oauth_flow_active();
+                                        let mut start_tw_auth = false;
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("Auth (Follows & Reply):")
@@ -237,23 +239,21 @@ impl RustCastApp {
                                                     .color(theme::MUTED),
                                             );
                                             if ui
-                                                .small_button("Get Twitch Auth")
+                                                .add_enabled(
+                                                    !auth_busy,
+                                                    egui::Button::new(if auth_busy {
+                                                        "Waiting in browser..."
+                                                    } else {
+                                                        "Get Twitch Auth"
+                                                    })
+                                                    .small(),
+                                                )
                                                 .on_hover_text(
-                                                    "Opens pre-configured VantaCast Twitch Auth (Follow alerts, Chat reply, Title sync) — authorize, copy Access Token, then click Paste Token",
+                                                    "Opens fresh 1-click VantaCast Twitch Auth (Follow alerts, Chat reply, Title sync) — click Authorize and VantaCast receives it automatically",
                                                 )
                                                 .clicked()
                                             {
-                                                match connect::open_url_in_browser(
-                                                    connect::TWITCH_CHAT_OAUTH_URL,
-                                                ) {
-                                                    Ok(()) => {
-                                                        toast_msg = Some(
-                                                            "Opened VantaCast Twitch Auth (scopes pre-selected) — copy Access Token & click Paste Token"
-                                                                .to_owned(),
-                                                        );
-                                                    }
-                                                    Err(e) => toast_msg = Some(e),
-                                                }
+                                                start_tw_auth = true;
                                             }
                                             if ui
                                                 .small_button("Paste Token")
@@ -299,6 +299,9 @@ impl RustCastApp {
                                                 }
                                             }
                                         });
+                                        if start_tw_auth {
+                                            self.start_twitch_oauth_flow();
+                                        }
                                     });
 
                                 ui.add_space(6.0);
@@ -1101,20 +1104,24 @@ impl RustCastApp {
                                                             );
                                                         }
                                                     }
+                                                    let auth_busy =
+                                                        self.is_twitch_oauth_flow_active();
                                                     if ui
-                                                        .small_button("Get Twitch Auth")
+                                                        .add_enabled(
+                                                            !auth_busy,
+                                                            egui::Button::new(if auth_busy {
+                                                                "Waiting in browser..."
+                                                            } else {
+                                                                "Get Twitch Auth"
+                                                            })
+                                                            .small(),
+                                                        )
                                                         .on_hover_text(
-                                                            "Opens pre-configured VantaCast Twitch Auth (Title/Game sync + Follow alerts + Chat) — authorize, copy Access Token, then click Paste Token",
+                                                            "Opens fresh 1-click VantaCast Twitch Auth (Title/Game sync + Follow alerts + Chat) — click Authorize and VantaCast connects automatically",
                                                         )
                                                         .clicked()
                                                     {
-                                                        let _ = connect::open_url_in_browser(
-                                                            connect::TWITCH_CHAT_OAUTH_URL,
-                                                        );
-                                                        toast_msg = Some(
-                                                            "Opened VantaCast Twitch Auth (scopes pre-selected) — copy Access Token & click Paste Token"
-                                                                .to_owned(),
-                                                        );
+                                                        self.start_twitch_oauth_flow();
                                                     }
                                                 },
                                             );

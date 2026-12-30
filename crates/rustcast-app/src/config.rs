@@ -33,6 +33,8 @@ pub struct LocalSecretVault {
     #[serde(default)]
     pub twitch_oauth: String,
     #[serde(default)]
+    pub twitch_refresh_token: String,
+    #[serde(default)]
     pub twitch_channel: String,
     #[serde(default)]
     pub twitch_username: String,
@@ -556,6 +558,8 @@ pub struct StudioConfig {
     #[serde(default)]
     pub twitch_oauth: String,
     #[serde(default)]
+    pub twitch_refresh_token: String,
+    #[serde(default)]
     pub tiktok_ws_relay: String,
     #[serde(default)]
     pub youtube_channel: String,
@@ -605,6 +609,7 @@ impl StudioConfig {
         let raw = std::fs::read_to_string(path).ok()?;
         let mut cfg: Self = serde_json::from_str(&raw).ok()?;
         let had_legacy_plaintext = !cfg.twitch_oauth.trim().is_empty()
+            || !cfg.twitch_refresh_token.trim().is_empty()
             || cfg
                 .stream_targets
                 .iter()
@@ -613,6 +618,11 @@ impl StudioConfig {
         if let Some(vault) = LocalSecretVault::load_from(vault_path) {
             if cfg.twitch_oauth.trim().is_empty() && !vault.twitch_oauth.trim().is_empty() {
                 cfg.twitch_oauth = vault.twitch_oauth;
+            }
+            if cfg.twitch_refresh_token.trim().is_empty()
+                && !vault.twitch_refresh_token.trim().is_empty()
+            {
+                cfg.twitch_refresh_token = vault.twitch_refresh_token;
             }
             if cfg.twitch_channel.trim().is_empty() && !vault.twitch_channel.trim().is_empty() {
                 cfg.twitch_channel = vault.twitch_channel;
@@ -653,9 +663,10 @@ impl StudioConfig {
             std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
         }
 
-        // 1. Encrypt all sensitive credentials (Twitch Auth + RTMP stream keys) via Windows DPAPI
+        // 1. Encrypt all sensitive credentials (Twitch Auth + Refresh + RTMP stream keys) via Windows DPAPI
         let mut vault = LocalSecretVault {
             twitch_oauth: self.twitch_oauth.clone(),
+            twitch_refresh_token: self.twitch_refresh_token.clone(),
             twitch_channel: self.twitch_channel.clone(),
             twitch_username: self.twitch_username.clone(),
             stream_keys: BTreeMap::new(),
@@ -674,6 +685,7 @@ impl StudioConfig {
         // 2. Scrub secrets out of studio.json so zero plaintext tokens/keys touch the app folder
         let mut scrubbed = self.clone();
         scrubbed.twitch_oauth.clear();
+        scrubbed.twitch_refresh_token.clear();
         for t in &mut scrubbed.stream_targets {
             t.stream_key.clear();
         }
@@ -770,6 +782,7 @@ mod tests {
             twitch_channel: "shroud".to_owned(),
             twitch_username: "shroud".to_owned(),
             twitch_oauth: "oauth:super_secret_token_123".to_owned(),
+            twitch_refresh_token: "refresh_secret_789".to_owned(),
             tiktok_ws_relay: "ws://127.0.0.1:21213/".to_owned(),
             youtube_channel: "@LofiGirl".to_owned(),
             kick_channel: "xqc".to_owned(),
@@ -847,6 +860,7 @@ mod tests {
             twitch_channel: "kkaiserr1".to_owned(),
             twitch_username: "kkaiserr1".to_owned(),
             twitch_oauth: "oauth:legacy_token_abc".to_owned(),
+            twitch_refresh_token: String::new(),
             tiktok_ws_relay: String::new(),
             youtube_channel: String::new(),
             kick_channel: String::new(),

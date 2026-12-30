@@ -21,7 +21,27 @@ use tungstenite::{Message, connect};
 
 const TWITCH_IRC_WS_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const TWITCH_EVENTSUB_WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
+/// All scopes needed for Twitch Chat reply, Broadcast Title/Game sync, Live EventSub Follows, and Bits.
+pub const TWITCH_OAUTH_SCOPES: &str =
+    "chat:read+chat:edit+channel:manage:broadcast+moderator:read:followers+bits:read";
+const TTG_VANTACAST_TITLE_B64: &str = "VmFudGFDYXN0"; // base64("VantaCast")
 const DEFAULT_TWITCH_RGB: [u8; 3] = [169, 112, 255];
+
+/// OAuth token bundle returned by Twitch Token Generator's live 1-click API workflow or refresh endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwitchOAuthGrant {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub username: Option<String>,
+}
+
+/// Progress updates sent from the background 1-click Twitch OAuth flow to the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchAuthFlowUpdate {
+    OpenedBrowser { auth_url: String },
+    Authorized(TwitchOAuthGrant),
+    Failed(String),
+}
 
 /// Live connection state of Twitch EventSub `channel.follow` v2 alerts (0% idle CPU/GPU).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1166,6 +1186,236 @@ pub fn sanitize_twitch_tags(raw_tags: &[String]) -> Vec<String> {
     out
 }
 
+/// Parses one JSON response from `https://twitchtokengenerator.com/api/status/{id}` or `/api/refresh/{refresh}`.
+/// - `Ok(Some(grant))` => user authorized and credentials arrived
+/// - `Ok(None)` => still waiting for the user to click Authorize in browser (`error == 3`)
+/// - `Err(msg)` => expired or failed
+pub fn parse_ttg_status_json(raw: &str) -> Result<Option<TwitchOAuthGrant>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("parse auth JSON: {e}"))?;
+    let success = val
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !success {
+        let err_code = val.get("error").and_then(|v| v.as_u64()).unwrap_or(0);
+        if err_code == 3 {
+            return Ok(None);
+        }
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Twitch authorization did not complete");
+        return Err(msg.to_owned());
+    }
+
+    let access_token = val
+        .get("token")
+        .or_else(|| val.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(strip_twitch_oauth_prefix)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Twitch auth response missing access token".to_owned())?;
+    let refresh_token = val
+        .get("refresh")
+        .or_else(|| val.get("refresh_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let username = val
+        .get("username")
+        .or_else(|| val.get("login"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(Some(TwitchOAuthGrant {
+        access_token,
+        refresh_token,
+        username,
+    }))
+}
+
+/// Runs a fresh single-use 1-click Twitch OAuth flow:
+/// 1. Creates a brand-new workflow on `twitchtokengenerator.com/api/create/...` (never stale/expired!)
+/// 2. Sends `OpenedBrowser { auth_url }` so the UI opens it immediately
+/// 3. Polls `/api/status/{id}` every 2s until the user clicks Authorize, then delivers `Authorized(grant)`
+///    with zero copy-pasting required!
+pub fn run_twitch_oauth_flow(
+    tx: std::sync::mpsc::Sender<TwitchAuthFlowUpdate>,
+    cancel: Arc<AtomicBool>,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = tx.send(TwitchAuthFlowUpdate::Failed(
+            "Failed to initialize HTTP runtime".to_owned(),
+        ));
+        return;
+    };
+
+    rt.block_on(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("VantaCast/0.1")
+            .build()
+        else {
+            let _ = tx.send(TwitchAuthFlowUpdate::Failed(
+                "Failed to create HTTP client".to_owned(),
+            ));
+            return;
+        };
+
+        let create_url = format!(
+            "https://twitchtokengenerator.com/api/create/{TTG_VANTACAST_TITLE_B64}/{TWITCH_OAUTH_SCOPES}"
+        );
+        let create_resp = match client.get(&create_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let _ = tx.send(TwitchAuthFlowUpdate::Failed(format!(
+                    "Twitch auth service returned HTTP {}",
+                    r.status().as_u16()
+                )));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(TwitchAuthFlowUpdate::Failed(format!(
+                    "Could not reach Twitch auth service: {e}"
+                )));
+                return;
+            }
+        };
+
+        let create_json: serde_json::Value = match create_resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(TwitchAuthFlowUpdate::Failed(format!(
+                    "Invalid Twitch auth response: {e}"
+                )));
+                return;
+            }
+        };
+        let Some(flow_id) = create_json
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            let _ = tx.send(TwitchAuthFlowUpdate::Failed(
+                "Twitch auth service did not return a workflow ID".to_owned(),
+            ));
+            return;
+        };
+        let auth_url = create_json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("https://"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://twitchtokengenerator.com/api/{flow_id}"));
+
+        if tx
+            .send(TwitchAuthFlowUpdate::OpenedBrowser { auth_url })
+            .is_err()
+        {
+            return;
+        }
+
+        let status_url = format!("https://twitchtokengenerator.com/api/status/{flow_id}");
+        // Poll every 2s for up to 3 minutes while user clicks Authorize in browser
+        for _ in 0..90 {
+            for _ in 0..10 {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+
+            let Ok(resp) = client.get(&status_url).send().await else {
+                continue;
+            };
+            let Ok(body) = resp.text().await else {
+                continue;
+            };
+            match parse_ttg_status_json(&body) {
+                Ok(Some(mut grant)) => {
+                    if grant.username.is_none()
+                        && let Ok(val_resp) = client
+                            .get("https://id.twitch.tv/oauth2/validate")
+                            .header("Authorization", format!("OAuth {}", grant.access_token))
+                            .send()
+                            .await
+                        && val_resp.status().is_success()
+                        && let Ok(vj) = val_resp.json::<serde_json::Value>().await
+                    {
+                        grant.username = vj
+                            .get("login")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    let _ = tx.send(TwitchAuthFlowUpdate::Authorized(grant));
+                    return;
+                }
+                Ok(None) => continue, // error 3: still waiting for user click
+                Err(msg) => {
+                    let _ = tx.send(TwitchAuthFlowUpdate::Failed(msg));
+                    return;
+                }
+            }
+        }
+
+        let _ = tx.send(TwitchAuthFlowUpdate::Failed(
+            "Twitch auth timed out — click Get Twitch Auth to try again".to_owned(),
+        ));
+    });
+}
+
+/// Silently renews an expired Twitch Access Token using the locally stored refresh token.
+pub fn refresh_twitch_oauth_token(refresh_token: &str) -> Result<TwitchOAuthGrant, String> {
+    let rt_clean = refresh_token.trim();
+    if rt_clean.is_empty() {
+        return Err("Refresh token is empty".to_owned());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("async runtime error: {e}"))?;
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("VantaCast/0.1")
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
+        let url = format!("https://twitchtokengenerator.com/api/refresh/{rt_clean}");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Twitch refresh request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Twitch refresh HTTP {}", resp.status().as_u16()));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("read refresh body: {e}"))?;
+        let mut grant = parse_ttg_status_json(&body)?
+            .ok_or_else(|| "Twitch refresh returned pending status".to_owned())?;
+        if grant.refresh_token.is_none() {
+            grant.refresh_token = Some(rt_clean.to_owned());
+        }
+        Ok(grant)
+    })
+}
+
 /// Resolves the Twitch channel `login` username from an OAuth token via `GET /oauth2/validate`.
 /// Lets VantaCast automatically fill & connect the user's Twitch chat when they paste an auth token.
 pub fn resolve_twitch_login_from_token(oauth_token: &str) -> Result<String, String> {
@@ -1502,5 +1752,34 @@ mod tests {
                 url: "wss://eventsub.wss.twitch.tv/ws?id=abc".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn parses_ttg_status_pending_authorized_and_expired() {
+        let pending = r#"{"error":3,"id":"abc","message":"Not authorized yet","success":false}"#;
+        assert_eq!(parse_ttg_status_json(pending).unwrap(), None);
+
+        let authed = r#"{"success":true,"token":"tok_live_123","refresh":"ref_456","username":"kkaiserr1"}"#;
+        assert_eq!(
+            parse_ttg_status_json(authed).unwrap(),
+            Some(TwitchOAuthGrant {
+                access_token: "tok_live_123".to_owned(),
+                refresh_token: Some("ref_456".to_owned()),
+                username: Some("kkaiserr1".to_owned()),
+            })
+        );
+
+        let authed_alt = r#"{"success":true,"access_token":"oauth:tok_alt","refresh_token":"ref_alt"}"#;
+        assert_eq!(
+            parse_ttg_status_json(authed_alt).unwrap(),
+            Some(TwitchOAuthGrant {
+                access_token: "tok_alt".to_owned(),
+                refresh_token: Some("ref_alt".to_owned()),
+                username: None,
+            })
+        );
+
+        let expired = r#"{"error":4,"message":"Workflow expired","success":false}"#;
+        assert!(parse_ttg_status_json(expired).is_err());
     }
 }
