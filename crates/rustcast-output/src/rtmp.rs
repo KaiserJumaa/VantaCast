@@ -496,6 +496,11 @@ pub struct GpuDirectSceneState {
     /// When the primary source is a Display Capture, enables single-device DXGI Desktop Duplication
     /// directly inside `GpuDirectH264Encoder` (0 WGC thread, 0 cross-device Flush!).
     pub dxgi_monitor_index: Option<usize>,
+    /// When the primary source is a `WindowCapture` (e.g. Minecraft Forge / OpenGL), tracks its
+    /// `(hwnd, title)` so if the game enters exclusive fullscreen (F11) where WGC goes black,
+    /// VantaCast automatically captures its monitor via Single-Device DXGI ONLY while that game
+    /// is foreground fullscreen (and immediately reverts to WindowCapture on Alt-Tab!).
+    pub fullscreen_window_target: Option<(isize, String)>,
     /// When `privacy_shield_enabled` is `true`, ONLY foreground windows matching an entry in
     /// `privacy_shield_allowed` (e.g. `["VALORANT", "Discord"]`) are shown on stream; all other
     /// windows immediately display the obsidian Privacy Shield VRAM card with 0 leaked frames!
@@ -512,6 +517,7 @@ impl Default for GpuDirectSceneState {
         Self {
             primary_capture: None,
             dxgi_monitor_index: None,
+            fullscreen_window_target: None,
             privacy_shield_enabled: false,
             privacy_shield_allowed: Vec::new(),
             primary_transform: LayerTransform::fullscreen(),
@@ -1235,6 +1241,7 @@ impl MultiStreamSession {
 
                 let mut active_consumer: Option<FrameConsumer> = None;
                 let mut dxgi_dup_disabled = false;
+                let mut dxgi_consecutive_errs: u32 = 0;
                 let mut cached_scene = GpuDirectSceneState::default();
                 let mut cached_scene_ver: u64 = 0;
                 let mut last_seq: u64 = 0;
@@ -1318,8 +1325,20 @@ impl MultiStreamSession {
                     }
                     let scene = &cached_scene;
 
-                    // Keep WGC GPU-Direct consumer registered ONLY when using WindowCapture or Optimus fallback
-                    let use_dxgi_path = !dxgi_dup_disabled && scene.dxgi_monitor_index.is_some();
+                    // Determine active Single-Device DXGI monitor:
+                    // 1. DisplayCapture always uses DXGI Desktop Duplication (unless permanently unsupported).
+                    // 2. WindowCapture (e.g. Minecraft OpenGL F11) automatically promotes to DXGI ONLY while
+                    //    that exact game window is foreground fullscreen, and snaps back to WGC on Alt-Tab!
+                    let effective_dxgi_mon: Option<usize> = if dxgi_dup_disabled {
+                        None
+                    } else if let Some(mon_idx) = scene.dxgi_monitor_index {
+                        Some(mon_idx)
+                    } else if let Some((hwnd, ref title)) = scene.fullscreen_window_target {
+                        gpu_h264.fullscreen_monitor_for_window(hwnd, title)
+                    } else {
+                        None
+                    };
+                    let use_dxgi_path = effective_dxgi_mon.is_some();
                     let desired_wgc_consumer = if use_dxgi_path {
                         None
                     } else {
@@ -1347,9 +1366,7 @@ impl MultiStreamSession {
                     // `next_frame_deadline` FIRST, check Privacy ONCE right at boundary, then grab
                     // the freshest scanout frame with 0 ms blocking stall!
                     let encoded_video_batch: Option<(u64, Vec<rustcast_encode::EncodedVideoPacket>)> =
-                        if let Some(mon_idx) =
-                            scene.dxgi_monitor_index.filter(|_| !dxgi_dup_disabled)
-                        {
+                        if let Some(mon_idx) = effective_dxgi_mon {
                             let now = Instant::now();
                             if next_frame_deadline > now {
                                 sleep_accurate(next_frame_deadline - now);
@@ -1383,6 +1400,7 @@ impl MultiStreamSession {
                                 // Non-blocking 0ms acquire right on the 60 Hz boundary -> 0ms stall jitter!
                                 match gpu_h264.try_acquire_dxgi_desktop(mon_idx, 0) {
                                     Ok(Some(src_sz)) => {
+                                        dxgi_consecutive_errs = 0;
                                         let raw_pts = clock.now_pts_us();
                                         let pts_us = if last_video_pts_us == 0 {
                                             raw_pts
@@ -1411,8 +1429,14 @@ impl MultiStreamSession {
                                             .map(|pkts| (pts_us, pkts))
                                     }
                                     Ok(None) => None,
-                                    Err(_) => {
-                                        dxgi_dup_disabled = true;
+                                    Err(err) => {
+                                        dxgi_consecutive_errs =
+                                            dxgi_consecutive_errs.saturating_add(1);
+                                        if err.to_string().contains("unsupported")
+                                            || dxgi_consecutive_errs >= 25
+                                        {
+                                            dxgi_dup_disabled = true;
+                                        }
                                         None
                                     }
                                 }

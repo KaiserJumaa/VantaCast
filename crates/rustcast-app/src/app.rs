@@ -1324,51 +1324,6 @@ impl RustCastApp {
                         }
                     }
                 }
-                HotkeyAction::ToggleMicMute => {
-                    let mut any_muted = false;
-                    let mut target_mute = true;
-                    if let Some(first_mic) = self
-                        .audio_tracks
-                        .iter()
-                        .find(|t| t.kind == AudioDeviceKind::InputMic)
-                    {
-                        target_mute = !first_mic.muted;
-                    }
-                    for track in &mut self.audio_tracks {
-                        if track.kind == AudioDeviceKind::InputMic {
-                            track.muted = target_mute;
-                            any_muted = true;
-                            if let Some(mixer) = &self.audio_mixer {
-                                mixer.set_track_muted(track.id, target_mute);
-                            }
-                        }
-                    }
-                    if any_muted {
-                        self.toast(if target_mute {
-                            "Microphone Muted (Hotkey)"
-                        } else {
-                            "Microphone Unmuted (Hotkey)"
-                        });
-                    }
-                }
-                HotkeyAction::ToggleRecording => {
-                    if self.recording_session.is_some() {
-                        self.stop_recording();
-                    } else {
-                        self.start_recording();
-                    }
-                }
-                HotkeyAction::SaveLast30sClip => {
-                    self.save_replay_clip();
-                }
-                HotkeyAction::ToggleGamingMode => {
-                    self.set_gaming_mode(!self.gaming_mode);
-                    self.toast(if self.gaming_mode {
-                        "Gaming Mode ON (0% UI GPU)"
-                    } else {
-                        "Gaming Mode OFF"
-                    });
-                }
             }
         }
     }
@@ -1636,6 +1591,7 @@ impl RustCastApp {
 
         let mut primary_capture: Option<FrameConsumer> = None;
         let mut dxgi_monitor_index: Option<usize> = None;
+        let mut fullscreen_window_target: Option<(isize, String)> = None;
         let mut primary_transform = if target == CanvasTarget::Landscape {
             LayerTransform::fullscreen_stretch()
         } else {
@@ -1653,15 +1609,17 @@ impl RustCastApp {
                     // Use Single-Device DXGI Desktop Duplication directly inside GpuDirectH264Encoder
                     // (0 WGC thread, 0 cross-device Flush!) with WGC fallback if needed.
                     dxgi_monitor_index = Some(*monitor_index);
+                    fullscreen_window_target = None;
                     primary_capture = self
                         .active_captures
                         .get(&layer.id)
                         .map(|c| c.consumer.clone());
                     primary_transform = tf;
                 }
-                LayerKind::WindowCapture { .. } => {
+                LayerKind::WindowCapture { hwnd, title } => {
                     if let Some(cap) = self.active_captures.get(&layer.id) {
                         dxgi_monitor_index = None;
+                        fullscreen_window_target = Some((*hwnd, title.clone()));
                         primary_capture = Some(cap.consumer.clone());
                         primary_transform = tf;
                     }
@@ -1700,6 +1658,7 @@ impl RustCastApp {
         GpuDirectSceneState {
             primary_capture,
             dxgi_monitor_index,
+            fullscreen_window_target,
             privacy_shield_enabled: self.privacy_shield.enabled,
             privacy_shield_allowed: self.privacy_shield.allowed_sources.clone(),
             primary_transform,
@@ -3247,8 +3206,41 @@ impl RustCastApp {
                 LayerKind::DisplayCapture { monitor_index } => {
                     CaptureSession::start_monitor(monitor_index, producer)
                 }
-                LayerKind::WindowCapture { hwnd, .. } => {
-                    CaptureSession::start_window(hwnd, producer)
+                LayerKind::WindowCapture { hwnd, title } => {
+                    let first_try = CaptureSession::start_window(hwnd, producer.clone());
+                    match first_try {
+                        Ok(s) => Ok(s),
+                        Err(orig_err) => {
+                            // Auto-rebind if the game (e.g. Minecraft) restarted or recreated its HWND
+                            let base = title.split(" - ").next().unwrap_or(&title).trim();
+                            let rebound = if base.len() >= 3 {
+                                let base_low = base.to_ascii_lowercase();
+                                list_windows().ok().and_then(|wins| {
+                                    wins.into_iter().find(|w| {
+                                        w.title.to_ascii_lowercase().contains(&base_low)
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(found) = rebound {
+                                if let Some(scene) = self.scenes.get_mut(self.active_scene)
+                                    && let Some(layer) =
+                                        scene.layers.iter_mut().find(|l| l.id == layer_id)
+                                    && let LayerKind::WindowCapture {
+                                        hwnd: ref mut h,
+                                        title: ref mut t,
+                                    } = layer.kind
+                                {
+                                    *h = found.hwnd;
+                                    *t = found.title.clone();
+                                }
+                                CaptureSession::start_window(found.hwnd, producer)
+                            } else {
+                                Err(orig_err)
+                            }
+                        }
+                    }
                 }
                 _ => continue,
             };

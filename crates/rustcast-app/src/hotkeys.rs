@@ -22,13 +22,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Studio actions triggered globally from any game or desktop window.
+/// Only Scene Switching is registered globally so Start Stream, Recording, Capture, Clip, and Mute
+/// can never be triggered accidentally while gaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     SwitchScene(usize),
-    ToggleMicMute,
-    ToggleRecording,
-    SaveLast30sClip,
-    ToggleGamingMode,
 }
 
 impl HotkeyAction {
@@ -38,24 +36,16 @@ impl HotkeyAction {
             2 => Some(Self::SwitchScene(1)),
             3 => Some(Self::SwitchScene(2)),
             4 => Some(Self::SwitchScene(3)),
-            10 => Some(Self::ToggleMicMute),
-            11 => Some(Self::ToggleRecording),
-            12 => Some(Self::SaveLast30sClip),
-            13 => Some(Self::ToggleGamingMode),
             _ => None,
         }
     }
 }
 
-/// Human-readable table of default global hotkeys displayed in Settings.
+/// Human-readable table of default shortcuts displayed in Settings.
 pub const HOTKEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl + Shift + F1..F4", "Switch Scenes 1 – 4"),
-    ("Ctrl + Shift + M", "Mute / Unmute Microphone"),
-    ("Ctrl + Shift + R", "Start / Stop Recording"),
-    ("Ctrl + Shift + S", "Save Last 30s Clip"),
-    ("Ctrl + Shift + G", "Toggle Gaming Mode (0% UI GPU)"),
-    ("Alt + Z / Ctrl + Z", "Undo Last Studio Change"),
-    ("Alt + Shift + Z / Ctrl + Y", "Redo Studio Change"),
+    ("Alt + Z / Ctrl + Z", "Undo Last Studio Change (in app)"),
+    ("Alt + Shift + Z / Ctrl + Y", "Redo Studio Change (in app)"),
 ];
 
 /// Background global hotkey listener using native Win32 `RegisterHotKey`.
@@ -86,15 +76,11 @@ impl GlobalHotkeyListener {
                     tid_bg.store(tid, Ordering::Release);
 
                     let mods: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-                    let bindings: [(i32, u32); 8] = [
+                    let bindings: [(i32, u32); 4] = [
                         (1, 0x70), // VK_F1
                         (2, 0x71), // VK_F2
                         (3, 0x72), // VK_F3
                         (4, 0x73), // VK_F4
-                        (10, b'M' as u32),
-                        (11, b'R' as u32),
-                        (12, b'S' as u32),
-                        (13, b'G' as u32),
                     ];
 
                     for &(id, vk) in &bindings {
@@ -221,10 +207,10 @@ mod tests {
     fn maps_hotkey_ids_to_expected_studio_actions() {
         assert_eq!(HotkeyAction::from_id(1), Some(HotkeyAction::SwitchScene(0)));
         assert_eq!(HotkeyAction::from_id(4), Some(HotkeyAction::SwitchScene(3)));
-        assert_eq!(HotkeyAction::from_id(10), Some(HotkeyAction::ToggleMicMute));
-        assert_eq!(HotkeyAction::from_id(11), Some(HotkeyAction::ToggleRecording));
-        assert_eq!(HotkeyAction::from_id(12), Some(HotkeyAction::SaveLast30sClip));
-        assert_eq!(HotkeyAction::from_id(13), Some(HotkeyAction::ToggleGamingMode));
+        assert_eq!(HotkeyAction::from_id(10), None);
+        assert_eq!(HotkeyAction::from_id(11), None);
+        assert_eq!(HotkeyAction::from_id(12), None);
+        assert_eq!(HotkeyAction::from_id(13), None);
         assert_eq!(HotkeyAction::from_id(999), None);
     }
 

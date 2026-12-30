@@ -447,6 +447,7 @@ fn run_suite(harness: &GpuGameHarness, title: &str, passes: u32, cpu_work_us: u6
     let scene = GpuDirectSceneState {
         primary_capture: None,
         dxgi_monitor_index: Some(0),
+        fullscreen_window_target: None,
         privacy_shield_enabled: false,
         privacy_shield_allowed: Vec::new(),
         primary_transform: LayerTransform::fullscreen_stretch(),

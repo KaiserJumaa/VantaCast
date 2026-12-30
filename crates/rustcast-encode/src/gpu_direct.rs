@@ -13,7 +13,7 @@ use crate::live_encoder::EncodedVideoPacket;
 use crate::mf_writer::Mp4EncoderConfig;
 use crate::sample_pool::{MfSessionGuard, com_refcount};
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HANDLE, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -30,13 +30,17 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-    IDXGIDevice1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIDevice1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW, SM_CXSCREEN, SM_CYSCREEN,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
@@ -222,6 +226,10 @@ pub struct GpuDirectH264Encoder {
     /// Single-device DXGI Desktop Duplication (`IDXGIOutputDuplication`) on our `-7` priority GPU device
     /// (ZERO WGC thread, ZERO cross-device Flush, ZERO 2nd D3D11 device!).
     dup: Option<(usize, IDXGIOutputDuplication)>,
+    /// Cooldown preventing `DuplicateOutput` spam during exclusive-fullscreen mode switches (e.g. Minecraft F11).
+    dup_retry_after: Option<std::time::Instant>,
+    /// Cached DXGI output monitor rectangles (0-based index matching `EnumOutputs`) for <0.5us fullscreen checks.
+    monitor_rects: Vec<RECT>,
     /// Same-device VRAM copy of latest DXGI Desktop Duplication scanout frame.
     dup_surface: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView, [u32; 2])>,
     /// Pre-baked obsidian VRAM Privacy Shield card swapped in <0.05 ms on Alt-Tab out of game.
@@ -410,6 +418,7 @@ impl GpuDirectH264Encoder {
             match unsafe { configure_dxgi_h264_mft(&act, &name, config, &dxgi_mgr) } {
                 Ok((mft, codec_api, event_gen, provides_samples, output_buf_size, reusable_out_sample)) => {
                     let gop_frames = (config.fps.max(1) as u64) * 2;
+                    let monitor_rects = unsafe { enumerate_dxgi_monitor_rects(&device) };
                     return Ok(Self {
                         device,
                         context,
@@ -425,6 +434,8 @@ impl GpuDirectH264Encoder {
                         max_input_streams,
                         cached_shared: HashMap::with_capacity(4),
                         dup: None,
+                        dup_retry_after: None,
+                        monitor_rects,
                         dup_surface: None,
                         privacy_card: None,
                         privacy_custom_frames: Vec::new(),
@@ -537,6 +548,82 @@ impl GpuDirectH264Encoder {
         self.vp_last_overlays.clear();
     }
 
+    /// Ultra-fast (<0.5 us, zero alloc) check for OpenGL/DirectX exclusive-fullscreen games
+    /// (e.g. Minecraft F11 via LWJGL/GLFW) whose HWND stops delivering WGC WindowCapture frames
+    /// while fullscreened: returns `Some(monitor_index)` ONLY while `target_hwnd` (or a window
+    /// matching `target_title`'s base name if the game recreated its HWND) is in the foreground
+    /// AND covers a monitor's full bounds. Returns `None` immediately on Alt-Tab or windowed mode.
+    pub fn fullscreen_monitor_for_window(
+        &self,
+        target_hwnd: isize,
+        target_title: &str,
+    ) -> Option<usize> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            let hwnd_matches = target_hwnd != 0 && (fg.0 as isize) == target_hwnd;
+            if !hwnd_matches {
+                // Fallback if a game (e.g. Minecraft/LWJGL) recreated its HWND or changed suffix after " - "
+                let base = target_title
+                    .split(" - ")
+                    .next()
+                    .unwrap_or(target_title)
+                    .trim();
+                if base.len() < 3 {
+                    return None;
+                }
+                let mut wbuf = [0u16; 256];
+                let len = GetWindowTextW(fg, &mut wbuf);
+                if len <= 0 {
+                    return None;
+                }
+                let fg_title = String::from_utf16_lossy(&wbuf[..len as usize]);
+                if !fg_title
+                    .to_ascii_lowercase()
+                    .contains(&base.to_ascii_lowercase())
+                {
+                    return None;
+                }
+            }
+
+            let mut wr = RECT::default();
+            if GetWindowRect(fg, &mut wr).is_err() {
+                return None;
+            }
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            if win_w < 640 || win_h < 480 {
+                return None;
+            }
+
+            for (idx, m) in self.monitor_rects.iter().enumerate() {
+                if wr.left <= m.left + 4
+                    && wr.top <= m.top + 4
+                    && wr.right >= m.right - 4
+                    && wr.bottom >= m.bottom - 4
+                {
+                    return Some(idx);
+                }
+            }
+
+            // Handle exclusive-fullscreen mode switches that temporarily alter primary monitor dimensions
+            let sm_w = GetSystemMetrics(SM_CXSCREEN);
+            let sm_h = GetSystemMetrics(SM_CYSCREEN);
+            if sm_w >= 640
+                && sm_h >= 480
+                && wr.left <= 4
+                && wr.top <= 4
+                && wr.right >= sm_w - 4
+                && wr.bottom >= sm_h - 4
+            {
+                return Some(0);
+            }
+            None
+        }
+    }
+
     /// Captures the latest scanout frame directly on this encoder's `-7`-priority `ID3D11Device`
     /// via `IDXGIOutputDuplication` (zero WGC thread, zero WinRT DWM FramePool, zero cross-device copy).
     ///
@@ -548,6 +635,12 @@ impl GpuDirectH264Encoder {
         monitor_index: usize,
         timeout_ms: u32,
     ) -> Result<Option<[u32; 2]>, EncodeError> {
+        if let Some(retry_at) = self.dup_retry_after
+            && std::time::Instant::now() < retry_at
+        {
+            return Ok(self.dup_surface.as_ref().map(|(_, _, sz)| *sz));
+        }
+
         // Lazily initialize or switch monitor duplicator
         let need_init = match &self.dup {
             Some((idx, _)) => *idx != monitor_index,
@@ -555,8 +648,36 @@ impl GpuDirectH264Encoder {
         };
         if need_init {
             self.dup = None;
-            let duplicator = unsafe { create_dxgi_output_duplication(&self.device, monitor_index)? };
-            self.dup = Some((monitor_index, duplicator));
+            match unsafe { create_dxgi_output_duplication(&self.device, monitor_index) } {
+                Ok(duplicator) => {
+                    self.dup_retry_after = None;
+                    self.dup = Some((monitor_index, duplicator));
+                }
+                Err(code)
+                    if code == DXGI_ERROR_ACCESS_LOST
+                        || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+                        || code == DXGI_ERROR_SESSION_DISCONNECTED
+                        || code == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+                        || code == E_ACCESSDENIED =>
+                {
+                    // Transient mode switch (e.g. Minecraft F11 exclusive fullscreen): retry shortly
+                    self.dup_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
+                    return Ok(self.dup_surface.as_ref().map(|(_, _, sz)| *sz));
+                }
+                Err(code) if code == DXGI_ERROR_UNSUPPORTED => {
+                    return Err(EncodeError::MediaFoundation(format!(
+                        "DuplicateOutput unsupported: {code:?}"
+                    )));
+                }
+                Err(code) => {
+                    self.dup_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                    return Err(EncodeError::MediaFoundation(format!(
+                        "DuplicateOutput failed: {code:?}"
+                    )));
+                }
+            }
         }
 
         let Some((_, dup)) = &self.dup else {
@@ -642,13 +763,22 @@ impl GpuDirectH264Encoder {
                 // Static desktop: keep encoding cached VRAM surface cleanly at 60 FPS
                 Ok(self.dup_surface.as_ref().map(|(_, _, sz)| *sz))
             }
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                // Mode switch (e.g. 1920x1080 <-> 1440x1080 Valorant Alt-Tab): drop & re-acquire next tick
+            Err(e)
+                if e.code() == DXGI_ERROR_ACCESS_LOST
+                    || e.code() == DXGI_ERROR_SESSION_DISCONNECTED
+                    || e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+                    || e.code() == E_ACCESSDENIED =>
+            {
+                // Mode switch (e.g. Minecraft F11 exclusive fullscreen or Valorant Alt-Tab): drop & re-acquire
                 self.dup = None;
+                self.dup_retry_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
                 Ok(self.dup_surface.as_ref().map(|(_, _, sz)| *sz))
             }
             Err(e) => {
                 self.dup = None;
+                self.dup_retry_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
                 Err(EncodeError::MediaFoundation(format!(
                     "DXGI AcquireNextFrame: {e}"
                 )))
@@ -1335,23 +1465,33 @@ impl Drop for GpuDirectH264Encoder {
     }
 }
 
+unsafe fn enumerate_dxgi_monitor_rects(device: &ID3D11Device) -> Vec<RECT> {
+    let mut rects = Vec::new();
+    let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
+        return rects;
+    };
+    let Ok(adapter) = (unsafe { dxgi_dev.GetAdapter() }) else {
+        return rects;
+    };
+    let mut idx = 0u32;
+    while let Ok(output) = unsafe { adapter.EnumOutputs(idx) } {
+        if let Ok(desc) = unsafe { output.GetDesc() } {
+            rects.push(desc.DesktopCoordinates);
+        }
+        idx += 1;
+    }
+    rects
+}
+
 unsafe fn create_dxgi_output_duplication(
     device: &ID3D11Device,
     monitor_index: usize,
-) -> Result<IDXGIOutputDuplication, EncodeError> {
-    let dxgi_dev: IDXGIDevice = device
-        .cast()
-        .map_err(|e| EncodeError::MediaFoundation(format!("IDXGIDevice: {e}")))?;
-    let adapter = unsafe { dxgi_dev.GetAdapter() }
-        .map_err(|e| EncodeError::MediaFoundation(format!("GetAdapter: {e}")))?;
-    let output = unsafe { adapter.EnumOutputs(monitor_index as u32) }.map_err(|e| {
-        EncodeError::MediaFoundation(format!("EnumOutputs({monitor_index}): {e}"))
-    })?;
-    let output1: IDXGIOutput1 = output
-        .cast()
-        .map_err(|e| EncodeError::MediaFoundation(format!("IDXGIOutput1: {e}")))?;
-    unsafe { output1.DuplicateOutput(device) }
-        .map_err(|e| EncodeError::MediaFoundation(format!("DuplicateOutput: {e}")))
+) -> Result<IDXGIOutputDuplication, windows::core::HRESULT> {
+    let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| e.code())?;
+    let adapter = unsafe { dxgi_dev.GetAdapter() }.map_err(|e| e.code())?;
+    let output = unsafe { adapter.EnumOutputs(monitor_index as u32) }.map_err(|e| e.code())?;
+    let output1: IDXGIOutput1 = output.cast().map_err(|e| e.code())?;
+    unsafe { output1.DuplicateOutput(device) }.map_err(|e| e.code())
 }
 
 unsafe fn create_video_processor(

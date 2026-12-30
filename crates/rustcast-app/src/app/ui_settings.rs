@@ -652,15 +652,15 @@ impl RustCastApp {
                         if ui
                             .checkbox(
                                 &mut hk_on,
-                                "Enable Global In-Game Hotkeys (works even while tabbed into fullscreen games)",
+                                "Enable Global Scene Hotkeys (Ctrl + Shift + F1..F4 only — Stream, Recording & Capture are click-only)",
                             )
                             .changed()
                         {
                             self.hotkeys.set_enabled(hk_on);
                             toast_msg = Some(if hk_on {
-                                "Global in-game hotkeys enabled".to_owned()
+                                "Global scene hotkeys enabled (Ctrl+Shift+F1..F4)".to_owned()
                             } else {
-                                "Global in-game hotkeys paused".to_owned()
+                                "Global scene hotkeys paused".to_owned()
                             });
                         }
                         if ui
